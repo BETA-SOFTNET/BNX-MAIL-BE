@@ -17,4 +17,7 @@ public class CashfreePanRequest {
 
     @JsonProperty("name")
     private String name;
+
+    @JsonProperty("gstin")
+    private String gstin;
 }
