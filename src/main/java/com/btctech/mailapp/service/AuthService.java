@@ -284,6 +284,41 @@ public class AuthService {
         return null;
     }
 
+    /**
+     * Resiliently resolve SMS Template ID specifically for Recovery Phone verification in Settings.
+     * 1. Checks dedicated recovery environment variables (SMS_PROVIDER_RECOVERYTEMPLATEID, etc.).
+     * 2. Reuses the active, verified SMS template ID (resolveSmsTemplateId(null)) used by working mobile verification.
+     * 3. Falls back to forgot password template only if no working registration template is configured.
+     */
+    private String resolveRecoveryContactSmsTemplateId() {
+        String[] candidateEnvVars = {
+            "SMS_PROVIDER_RECOVERYTEMPLATEID",
+            "SMS_PROVIDER_RECOVERY_TEMPLATE_ID",
+            "SMS_RECOVERY_TEMPLATE_ID",
+            "MSG91_RECOVERY_TEMPLATE_ID",
+            "sms.provider.recoveryTemplateId",
+            "sms.recovery.template.id"
+        };
+        for (String varName : candidateEnvVars) {
+            String val = System.getenv(varName);
+            if (val == null || val.trim().isEmpty()) {
+                val = System.getProperty(varName);
+            }
+            if (val != null && !val.trim().isEmpty()) {
+                log.info("[SMS CONFIG] Resolved dedicated Recovery SMS Template ID from '{}'", varName);
+                return val.trim();
+            }
+        }
+        // Reuse the verified active working SMS template ID (same MSG91 Flow ID powering mobile verification)
+        String workingTemplate = resolveSmsTemplateId(null);
+        if (workingTemplate != null && !workingTemplate.trim().isEmpty()) {
+            log.info("[SMS CONFIG] Reusing active working SMS template ID for recovery contact OTP");
+            return workingTemplate.trim();
+        }
+        // Fallback to forgot password template if registration template is absent
+        return resolveSmsForgotPasswordTemplateId();
+    }
+
     private void sendSmsViaMsg91(String cleanMobile, String otp, String specificTemplateId) {
         String templateIdToUse = resolveSmsTemplateId(specificTemplateId);
         String authKeyToUse = resolveSmsAuthKey();
@@ -462,12 +497,10 @@ public class AuthService {
                 throw new MailException("Failed to send verification email. Please check the email address or try again later.");
             }
         } else {
-            String recoveryTemplate = resolveSmsForgotPasswordTemplateId();
-            if (recoveryTemplate == null || recoveryTemplate.trim().isEmpty()) {
-                recoveryTemplate = resolveSmsTemplateId(null);
-            }
-            sendSmsViaMsg91(cleanContact, otp, recoveryTemplate);
-            log.info("Dispatched recovery verification OTP SMS to: {}", maskPhone(cleanContact));
+            String recoveryTemplate = resolveRecoveryContactSmsTemplateId();
+            String mobileToSend = normalizeMobileNumber(cleanContact);
+            sendSmsViaMsg91(mobileToSend, otp, recoveryTemplate);
+            log.info("Dispatched recovery verification OTP SMS to: {}", maskPhone(mobileToSend));
         }
 
         // Cache after successful dispatch so cooldown and verification only apply to delivered OTPs

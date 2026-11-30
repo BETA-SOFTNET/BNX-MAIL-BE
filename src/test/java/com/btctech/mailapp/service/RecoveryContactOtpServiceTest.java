@@ -147,4 +147,46 @@ class RecoveryContactOtpServiceTest {
         assertEquals("phone", req3.resolveTarget());
         assertEquals("123456", req3.resolveOtp());
     }
+
+    @Test
+    @DisplayName("Verify recovery phone OTP successfully updates user service")
+    void testVerifyPhoneOtpSuccess() {
+        String phone = "9876543210";
+        String otp = "654321";
+
+        // Seed cache directly to verify the phone verification logic without mocking external HTTP
+        java.util.Map<String, Object> cache = (java.util.Map<String, Object>) ReflectionTestUtils.getField(authService, "recoveryContactOtpCache");
+        assertNotNull(cache);
+
+        // Class RecoveryContactOtpData instantiated via reflection or constructor
+        String cacheKey = testUser.getId() + ":phone";
+        ReflectionTestUtils.setField(authService, "recoveryContactOtpCache", cache);
+
+        // Put test entry in cache
+        try {
+            Class<?> dataClass = Class.forName("com.btctech.mailapp.service.AuthService$RecoveryContactOtpData");
+            java.lang.reflect.Constructor<?> ctor = dataClass.getDeclaredConstructor(Long.class, String.class, String.class, String.class, int.class);
+            ctor.setAccessible(true);
+            Object dataObj = ctor.newInstance(testUser.getId(), "phone", phone, otp, 15);
+            cache.put(cacheKey, dataObj);
+        } catch (Exception e) {
+            fail("Failed to setup test cache entry: " + e.getMessage());
+        }
+
+        // Verify with matching OTP
+        authService.verifyRecoveryContactOtp(testUser, "phone", phone, otp);
+
+        // Verify user service updated recovery phone
+        verify(userService, times(1)).markRecoveryPhoneVerified(testUser, phone);
+    }
+
+    @Test
+    @DisplayName("resolveRecoveryContactSmsTemplateId reuses working SMS template instead of outdated forgot password template")
+    void testResolveRecoveryContactSmsTemplateIdReusesWorkingTemplate() {
+        ReflectionTestUtils.setField(authService, "smsTemplateId", "WORKING_REGISTRATION_FLOW_ID");
+        ReflectionTestUtils.setField(authService, "smsForgotPasswordTemplateId", "OUTDATED_FORGOT_FLOW_ID");
+
+        String resolved = ReflectionTestUtils.invokeMethod(authService, "resolveRecoveryContactSmsTemplateId");
+        assertEquals("WORKING_REGISTRATION_FLOW_ID", resolved, "Must reuse active working SMS template ID");
+    }
 }
