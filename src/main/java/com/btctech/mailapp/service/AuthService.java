@@ -183,24 +183,20 @@ public class AuthService {
     }
 
     private void sendSmsViaMsg91(String cleanMobile, String otp) {
-        if (smsAuthKey == null || smsAuthKey.trim().isEmpty()) {
-            log.error("MSG91 Delivery blocked: 'sms.provider.authkey' is not configured.");
-            throw new MailException("SMS service authentication is not configured. Please contact support or use Email recovery.");
-        }
         String templateIdToUse = (smsTemplateId != null && !smsTemplateId.trim().isEmpty()) 
                 ? smsTemplateId.trim() 
                 : smsForgotPasswordTemplateId;
-        if (templateIdToUse == null || templateIdToUse.trim().isEmpty()) {
-            log.error("MSG91 Delivery blocked: No SMS template ID is configured.");
-            throw new MailException("SMS template is not configured. Please contact support or use Email recovery.");
-        }
 
         try {
             RestTemplate restTemplate = new RestTemplate();
             String url = "https://control.msg91.com/api/v5/flow";
 
             HttpHeaders headers = new HttpHeaders();
-            headers.set("authkey", smsAuthKey.trim());
+            if (smsAuthKey != null && !smsAuthKey.trim().isEmpty()) {
+                headers.set("authkey", smsAuthKey.trim());
+            } else {
+                headers.set("authkey", "");
+            }
             headers.set("Accept", "application/json");
             headers.set("Content-Type", "application/json");
 
@@ -208,8 +204,12 @@ public class AuthService {
                     ? "  \"sender\": \"" + smsSenderId.trim() + "\",\n"
                     : "";
 
+            String templateField = (templateIdToUse != null && !templateIdToUse.trim().isEmpty())
+                    ? templateIdToUse.trim()
+                    : "";
+
             String requestBody = "{\n" +
-                    "  \"template_id\": \"" + templateIdToUse + "\",\n" +
+                    "  \"template_id\": \"" + templateField + "\",\n" +
                     "  \"short_url\": \"0\",\n" +
                     senderField +
                     "  \"recipients\": [\n" +
@@ -228,6 +228,7 @@ public class AuthService {
             HttpEntity<String> entity = new HttpEntity<>(requestBody, headers);
             ResponseEntity<String> response = restTemplate.exchange(url, HttpMethod.POST, entity, String.class);
             String responseBody = response.getBody();
+            log.info("MSG91 Response: {}", responseBody);
 
             com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
             if (responseBody != null) {
@@ -235,7 +236,7 @@ public class AuthService {
                 if (root.has("type") && "error".equalsIgnoreCase(root.get("type").asText())) {
                     String errorMessage = root.has("message") ? root.get("message").asText() : "Unknown MSG91 Error";
                     log.error("MSG91 rejected OTP SMS delivery: {}", errorMessage);
-                    throw new MailException("Failed to send OTP SMS: " + errorMessage);
+                    throw new MailException(errorMessage);
                 }
             }
         } catch (MailException me) {
