@@ -609,9 +609,19 @@ public class AuthController {
     }
 
     @PostMapping("/send-mobile-otp")
-    public ResponseEntity<ApiResponse<Void>> sendMobileOtp(@RequestBody java.util.Map<String, String> request) {
-        String mobile = request.get("mobile");
-        if (mobile == null || mobile.trim().isEmpty()) {
+    public ResponseEntity<ApiResponse<Void>> sendMobileOtp(@RequestBody(required = false) java.util.Map<String, Object> request) {
+        String mobile = null;
+        if (request != null) {
+            Object val = request.get("mobile");
+            if (val == null) val = request.get("mobileNumber");
+            if (val == null) val = request.get("phone");
+            if (val == null) val = request.get("phoneNumber");
+            if (val == null) val = request.get("contact");
+            if (val != null) {
+                mobile = String.valueOf(val).trim();
+            }
+        }
+        if (mobile == null || mobile.isEmpty()) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Mobile number is required"));
         }
         authService.sendMobileOtp(mobile);
@@ -619,10 +629,27 @@ public class AuthController {
     }
 
     @PostMapping("/verify-mobile-otp")
-    public ResponseEntity<ApiResponse<Void>> verifyMobileOtp(@RequestBody java.util.Map<String, String> request) {
-        String mobile = request.get("mobile");
-        String otp = request.get("otp");
-        if (mobile == null || mobile.trim().isEmpty() || otp == null || otp.trim().isEmpty()) {
+    public ResponseEntity<ApiResponse<Void>> verifyMobileOtp(@RequestBody(required = false) java.util.Map<String, Object> request) {
+        String mobile = null;
+        String otp = null;
+        if (request != null) {
+            Object mVal = request.get("mobile");
+            if (mVal == null) mVal = request.get("mobileNumber");
+            if (mVal == null) mVal = request.get("phone");
+            if (mVal == null) mVal = request.get("phoneNumber");
+            if (mVal == null) mVal = request.get("contact");
+            if (mVal != null) {
+                mobile = String.valueOf(mVal).trim();
+            }
+
+            Object oVal = request.get("otp");
+            if (oVal == null) oVal = request.get("code");
+            if (oVal == null) oVal = request.get("verificationCode");
+            if (oVal != null) {
+                otp = String.valueOf(oVal).trim();
+            }
+        }
+        if (mobile == null || mobile.isEmpty() || otp == null || otp.isEmpty()) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Mobile number and OTP are required"));
         }
         authService.verifyMobileOtp(mobile, otp);
