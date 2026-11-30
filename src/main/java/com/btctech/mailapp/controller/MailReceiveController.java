@@ -59,6 +59,10 @@ public class MailReceiveController {
             log.info("[MAIL DIAGNOSTIC] GET /api/mail/inbox | Auth subject: {} | Resolved mailbox: {}", 
                     authentication != null ? authentication.getName() : "null", email);
 
+            if (mailboxService != null) {
+                mailboxService.ensureMailboxProvisioned(email);
+            }
+
             // Get password from session
             String token = authHeader.substring(7);
             String password = sessionService.getPasswordFromSession(token);
@@ -284,6 +288,10 @@ public class MailReceiveController {
             String email = resolveEmail(authentication);
             log.info("[MAIL DIAGNOSTIC] GET /api/mail/sent | Auth subject: {} | Resolved mailbox: {}", 
                     authentication != null ? authentication.getName() : "null", email);
+
+            if (mailboxService != null) {
+                mailboxService.ensureMailboxProvisioned(email);
+            }
 
             // Get password from session
             String token = authHeader.substring(7);

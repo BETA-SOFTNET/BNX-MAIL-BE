@@ -38,6 +38,17 @@ public class MailboxService {
     @Value("${mail.storage.base-path:uploads/mail}")
     private String basePath;
     
+    public String resolveStorageBasePath() {
+        File vmailDir = new File("/var/mail/vmail");
+        if (vmailDir.exists() && vmailDir.isDirectory()) {
+            return "/var/mail/vmail";
+        }
+        if (basePath != null && !basePath.trim().isEmpty() && !basePath.trim().equalsIgnoreCase("uploads/mail")) {
+            return basePath.trim();
+        }
+        return "uploads/mail";
+    }
+
     @Transactional
     public MailAccount createCustomEmail(User user, CreateEmailRequest request, String plainPassword, String overrideDomain) {
         try {
@@ -70,7 +81,8 @@ public class MailboxService {
                 throw new MailException("Email already exists: " + fullEmail);
             }
             
-            String maildirPath = basePath + "/" + activeDomain + "/" + request.getEmailName();
+            String storageBase = resolveStorageBasePath();
+            String maildirPath = storageBase + "/" + activeDomain + "/" + request.getEmailName();
             
             boolean created = createMailboxDirectory(request.getEmailName(), activeDomain);
             if (!created) {
@@ -133,40 +145,96 @@ public class MailboxService {
         }
     }
     
-    private boolean createMailboxDirectory(String emailName, String activeDomain) {
+    public boolean createMailboxDirectory(String emailName, String activeDomain) {
         try {
-            String fullPath = basePath + "/" + activeDomain + "/" + emailName + "/Maildir";
-            File maildirBase = new File(basePath + "/" + activeDomain + "/" + emailName);
-            File maildir = new File(fullPath);
-            new File(maildir, "new").mkdirs();
-            new File(maildir, "cur").mkdirs();
-            new File(maildir, "tmp").mkdirs();
-            
+            String storageBase = resolveStorageBasePath();
+            File domainDir = new File(storageBase, activeDomain);
+            if (!domainDir.exists()) {
+                domainDir.mkdirs();
+            }
+
+            File maildirBase = new File(domainDir, emailName);
+            File maildir = new File(maildirBase, "Maildir");
+
+            // Create standard Maildir subdirectories in both locations to satisfy any Dovecot layout
+            String[] subdirs = {"new", "cur", "tmp"};
+            for (String sub : subdirs) {
+                new File(maildir, sub).mkdirs();
+                new File(maildirBase, sub).mkdirs();
+            }
+
             String[] folders = {"Sent", "Drafts", "Trash", "Spam", "Archive"};
             for (String folder : folders) {
-                new File(maildir, "." + folder + "/new").mkdirs();
-                new File(maildir, "." + folder + "/cur").mkdirs();
-                new File(maildir, "." + folder + "/tmp").mkdirs();
-            }
-            
-            String os = System.getProperty("os.name").toLowerCase();
-            if (!os.contains("mac")) {
-                try {
-                    String[] chownCmd = {"chown", "-R", "vmail:vmail", maildirBase.getAbsolutePath()};
-                    Process process = Runtime.getRuntime().exec(chownCmd);
-                    process.waitFor();
-                } catch (Exception e) {
-                    log.warn("⚠ Could not change ownership: {}", e.getMessage());
+                for (String sub : subdirs) {
+                    new File(maildir, "." + folder + "/" + sub).mkdirs();
+                    new File(maildirBase, "." + folder + "/" + sub).mkdirs();
                 }
             }
-            
+
+            String os = System.getProperty("os.name").toLowerCase();
+            if (!os.contains("mac") && !os.contains("win")) {
+                try {
+                    String[] chownDomainCmd = {"chown", "vmail:vmail", domainDir.getAbsolutePath()};
+                    Runtime.getRuntime().exec(chownDomainCmd).waitFor();
+
+                    String[] chownCmd = {"chown", "-R", "vmail:vmail", maildirBase.getAbsolutePath()};
+                    Runtime.getRuntime().exec(chownCmd).waitFor();
+
+                    String[] chmodCmd = {"chmod", "-R", "770", maildirBase.getAbsolutePath()};
+                    Runtime.getRuntime().exec(chmodCmd).waitFor();
+
+                    String[] chmodDomainCmd = {"chmod", "775", domainDir.getAbsolutePath()};
+                    Runtime.getRuntime().exec(chmodDomainCmd).waitFor();
+                } catch (Exception e) {
+                    log.warn("⚠ Could not change ownership/permissions for mailbox {}: {}", maildirBase.getAbsolutePath(), e.getMessage());
+                }
+            }
+
             maildirBase.setReadable(true, false);
             maildirBase.setWritable(true, false);
             maildirBase.setExecutable(true, false);
+
+            maildir.setReadable(true, false);
+            maildir.setWritable(true, false);
+            maildir.setExecutable(true, false);
             return true;
         } catch (Exception e) {
             log.error("Failed to create mailbox directory: {}", e.getMessage(), e);
             return false;
+        }
+    }
+
+    /**
+     * Idempotently ensure the user's virtual mailbox directory exists with proper permissions on the mail storage.
+     */
+    public void ensureMailboxProvisioned(String email) {
+        if (email == null || email.trim().isEmpty() || !email.contains("@")) return;
+        try {
+            String cleanEmail = email.trim().toLowerCase();
+            String emailName = cleanEmail.substring(0, cleanEmail.indexOf('@')).trim();
+            String domain = cleanEmail.substring(cleanEmail.indexOf('@') + 1).trim();
+
+            String storageBase = resolveStorageBasePath();
+            File mailboxDir = new File(storageBase + "/" + domain + "/" + emailName);
+            boolean hasCur = new File(mailboxDir, "Maildir/cur").exists() || new File(mailboxDir, "cur").exists();
+            if (!mailboxDir.exists() || !hasCur) {
+                log.info("[MAILBOX PROVISION] Initializing missing Maildir structure for: {}", cleanEmail);
+                createMailboxDirectory(emailName, domain);
+            }
+
+            // Ensure mailAccount in DB has correct absolute maildirPath on production systems
+            mailAccountRepository.findByEmail(cleanEmail).ifPresent(ma -> {
+                String expectedPath = storageBase + "/" + domain + "/" + emailName;
+                if (ma.getMaildirPath() == null || ma.getMaildirPath().startsWith("uploads/mail") || !ma.getMaildirPath().equals(expectedPath)) {
+                    if (new File("/var/mail/vmail").isDirectory()) {
+                        ma.setMaildirPath(expectedPath);
+                        mailAccountRepository.save(ma);
+                        log.info("[MAILBOX PROVISION] Healed maildir_path in DB for {} to {}", cleanEmail, expectedPath);
+                    }
+                }
+            });
+        } catch (Exception e) {
+            log.warn("[MAILBOX PROVISION] Note during mailbox provisioning check for {}: {}", email, e.getMessage());
         }
     }
     

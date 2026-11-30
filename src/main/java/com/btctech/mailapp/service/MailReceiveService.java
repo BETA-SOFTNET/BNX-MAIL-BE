@@ -317,6 +317,12 @@ public class MailReceiveService {
             return new FolderResult(emails, messageCount, unreadCount);
 
         } catch (MessagingException e) {
+            String msg = e.getMessage() != null ? e.getMessage() : "";
+            // If the folder is missing or not found on the IMAP store (common for new accounts without Sent/Trash/Spam), return an empty list gracefully
+            if (e instanceof FolderNotFoundException || msg.contains("does not exist") || msg.contains("Mailbox doesn't exist")) {
+                log.warn("Folder '{}' does not exist for user {}: {}. Returning empty result.", folderName, email, msg);
+                return new FolderResult(new ArrayList<>(), 0);
+            }
             log.error("Failed to fetch folder {}: {}", folderName, e.getMessage(), e);
             throw new MailException("Failed to fetch " + folderName + ": " + e.getMessage());
         } finally {
