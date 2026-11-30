@@ -32,7 +32,7 @@ public class MailboxService {
     private final JavaMailSender javaMailSender;
     private final WelcomeEmailService welcomeEmailService;
     
-    @Value("${mail.domain:btctech.shop}")
+    @Value("${mail.domain:bnxmail.com}")
     private String mailDomain;
     
     @Value("${mail.storage.base-path:uploads/mail}")
@@ -41,11 +41,15 @@ public class MailboxService {
     @Transactional
     public MailAccount createCustomEmail(User user, CreateEmailRequest request, String plainPassword, String overrideDomain) {
         try {
-            log.info("Creating email for user: {}, email_name: {}, domain: {}", 
-                user.getUsername(), request.getEmailName(), overrideDomain != null ? overrideDomain : mailDomain);
-            
             validateEmailName(request.getEmailName());
-            String activeDomain = (overrideDomain != null) ? overrideDomain : mailDomain;
+            String activeDomain = (overrideDomain != null && !overrideDomain.trim().isEmpty())
+                    ? overrideDomain.trim()
+                    : ((mailDomain != null && !mailDomain.trim().isEmpty() && !"btctech.shop".equalsIgnoreCase(mailDomain.trim()))
+                            ? mailDomain.trim()
+                            : "bnxmail.com");
+
+            log.info("Creating email for user: {}, email_name: {}, domain: {}", 
+                user.getUsername(), request.getEmailName(), activeDomain);
 
             Long domainId = 1L;
             try {
@@ -100,12 +104,14 @@ public class MailboxService {
             mailAccount.setStorageUsed(0L);
             mailAccount.setQuota(limitInBytes);
             
-            mailAccount.setIsPrimary(false);
+            List<MailAccount> existingAccounts = mailAccountRepository.findByUserId(user.getId());
+            boolean isFirst = existingAccounts == null || existingAccounts.isEmpty();
+            mailAccount.setIsPrimary(isFirst || Boolean.TRUE.equals(request.getIsPrimary()));
             mailAccount.setActive(true);
             
             mailAccount = mailAccountRepository.save(mailAccount);
             
-            if (user.getEmail() == null || user.getEmail().isEmpty()) {
+            if (user.getEmail() == null || user.getEmail().isEmpty() || user.getEmail().endsWith("@btctech.shop")) {
                 user.setEmail(fullEmail);
                 userRepository.save(user);
             }

@@ -146,4 +146,72 @@ class UserServiceTest {
         assertThrows(MailException.class, () -> userService.getUserByEmailOrUsername("   "));
         assertThrows(MailException.class, () -> userService.getUserByEmailOrUsername(null));
     }
+
+    @Test
+    @DisplayName("7. authenticate succeeds with valid email and password")
+    void testAuthenticate_Success_DirectEmail() {
+        sampleUser.setPassword("$2a$10$encodedPasswordHash");
+        when(userRepository.findByEmail("dilliprasath1225@gmail.com")).thenReturn(Optional.of(sampleUser));
+        when(passwordEncoder.matches("secret123", "$2a$10$encodedPasswordHash")).thenReturn(true);
+
+        UserService.LoginResult result = userService.authenticate("dilliprasath1225@gmail.com", "secret123");
+
+        assertNotNull(result);
+        assertEquals(sampleUser, result.getUser());
+        verify(userRepository, atLeastOnce()).save(sampleUser);
+    }
+
+    @Test
+    @DisplayName("8. authenticate succeeds via username fallback when newly registered user email domain is different or missing")
+    void testAuthenticate_Success_UsernameFallback() {
+        sampleUser.setPassword("$2a$10$encodedPasswordHash");
+        sampleUser.setEmail(null);
+
+        // All direct email lookups return empty
+        when(userRepository.findByEmail("dilliprasath1225@bnxmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findByMailAccountEmailIgnoreCase("dilliprasath1225@bnxmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findFirstByEmailIgnoreCase("dilliprasath1225@bnxmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findFirstByRecoveryEmailIgnoreCase("dilliprasath1225@bnxmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findByUsername("dilliprasath1225@bnxmail.com")).thenReturn(Optional.empty());
+
+        // Username fallback lookup finds the user by handle
+        when(userRepository.findByUsernameIgnoreCase("dilliprasath1225")).thenReturn(Optional.of(sampleUser));
+        when(passwordEncoder.matches("secret123", "$2a$10$encodedPasswordHash")).thenReturn(true);
+
+        UserService.LoginResult result = userService.authenticate("dilliprasath1225@bnxmail.com", "secret123");
+
+        assertNotNull(result);
+        assertEquals(sampleUser, result.getUser());
+        assertEquals("dilliprasath1225@bnxmail.com", sampleUser.getEmail(), "Must auto-heal email to bnxmail.com");
+    }
+
+    @Test
+    @DisplayName("9. authenticate rejects incorrect password with Invalid credentials")
+    void testAuthenticate_Fail_IncorrectPassword() {
+        sampleUser.setPassword("$2a$10$encodedPasswordHash");
+        when(userRepository.findByEmail("dilliprasath1225@gmail.com")).thenReturn(Optional.of(sampleUser));
+        when(passwordEncoder.matches("wrongpass", "$2a$10$encodedPasswordHash")).thenReturn(false);
+
+        MailException ex = assertThrows(MailException.class,
+                () -> userService.authenticate("dilliprasath1225@gmail.com", "wrongpass"));
+
+        assertEquals("Invalid credentials", ex.getMessage());
+    }
+
+    @Test
+    @DisplayName("10. authenticate rejects nonexistent user with Invalid credentials")
+    void testAuthenticate_Fail_NonexistentUser() {
+        when(userRepository.findByEmail("unknown@bnxmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findByMailAccountEmailIgnoreCase("unknown@bnxmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findFirstByEmailIgnoreCase("unknown@bnxmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findFirstByRecoveryEmailIgnoreCase("unknown@bnxmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findByUsername("unknown@bnxmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findByUsernameIgnoreCase("unknown")).thenReturn(Optional.empty());
+        when(userRepository.findByUsername("unknown")).thenReturn(Optional.empty());
+
+        MailException ex = assertThrows(MailException.class,
+                () -> userService.authenticate("unknown@bnxmail.com", "anypass"));
+
+        assertEquals("Invalid credentials", ex.getMessage());
+    }
 }

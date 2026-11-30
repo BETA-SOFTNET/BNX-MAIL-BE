@@ -58,6 +58,10 @@ public class BusinessRegistrationStrategy implements RegistrationStrategy {
         // 2. Create User (Owner)
         User user = new User();
         user.setUsername(request.getUsername());
+        String defaultBusinessEmail = request.getUsername().contains("@")
+                ? request.getUsername().toLowerCase().trim()
+                : request.getUsername().toLowerCase().trim() + "@" + domain;
+        user.setEmail(defaultBusinessEmail);
         user.setPassword(passwordEncoder.encode(request.getPassword()));
         user.setFirstName(request.getOwnerFirstName());
         user.setLastName(request.getOwnerLastName());

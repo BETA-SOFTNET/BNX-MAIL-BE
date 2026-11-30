@@ -22,6 +22,10 @@ public class PersonalRegistrationStrategy implements RegistrationStrategy {
     public User register(RegisterRequest request) {
         User user = new User();
         user.setUsername(request.getUsername());
+        String defaultEmail = request.getUsername().contains("@")
+                ? request.getUsername().toLowerCase().trim()
+                : request.getUsername().toLowerCase().trim() + "@bnxmail.com";
+        user.setEmail(defaultEmail);
         user.setPassword(passwordEncoder.encode(request.getPassword()));
         user.setFirstName(request.getFirstName());
         user.setLastName(request.getLastName());

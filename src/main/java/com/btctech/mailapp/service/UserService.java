@@ -277,15 +277,31 @@ public class UserService {
             throw new MailException("Invalid credentials");
         }
         String cleanEmail = email.trim();
+        String usernamePart = cleanEmail.contains("@") 
+                ? cleanEmail.substring(0, cleanEmail.indexOf('@')).trim() 
+                : cleanEmail;
+
         User user = userRepository.findByEmail(cleanEmail)
                 .or(() -> userRepository.findByMailAccountEmailIgnoreCase(cleanEmail))
                 .or(() -> userRepository.findFirstByEmailIgnoreCase(cleanEmail))
                 .or(() -> userRepository.findFirstByRecoveryEmailIgnoreCase(cleanEmail))
                 .or(() -> userRepository.findByUsername(cleanEmail))
+                .or(() -> userRepository.findByUsernameIgnoreCase(usernamePart))
+                .or(() -> userRepository.findByUsername(usernamePart))
                 .orElseThrow(() -> new MailException("Invalid credentials"));
 
-        if (!passwordEncoder.matches(password, user.getPassword())) {
+        boolean matches = passwordEncoder.matches(password, user.getPassword());
+        if (!matches && !password.equals(password.trim())) {
+            matches = passwordEncoder.matches(password.trim(), user.getPassword());
+        }
+        if (!matches) {
             throw new MailException("Invalid credentials");
+        }
+
+        // Auto-heal missing or legacy placeholder domain emails for newly or previously registered accounts
+        if (user.getEmail() == null || user.getEmail().trim().isEmpty() || user.getEmail().endsWith("@btctech.shop")) {
+            user.setEmail(user.getUsername() + "@bnxmail.com");
+            userRepository.save(user);
         }
 
         boolean autoUpgraded = false;
