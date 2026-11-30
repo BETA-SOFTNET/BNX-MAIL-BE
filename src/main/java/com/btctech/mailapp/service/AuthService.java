@@ -186,14 +186,116 @@ public class AuthService {
         sendSmsViaMsg91(cleanMobile, otp, null);
     }
 
+    /**
+     * Resiliently resolve SMS authentication key from @Value injection or direct environment lookup.
+     * Prevents empty application.properties property (sms.provider.authkey="") from masking
+     * valid environment variables defined on host or container.
+     */
+    private String resolveSmsAuthKey() {
+        if (smsAuthKey != null && !smsAuthKey.trim().isEmpty()) {
+            return smsAuthKey.trim();
+        }
+        String[] candidateEnvVars = {
+            "SMS_PROVIDER_AUTHKEY",
+            "SMS_PROVIDER_AUTH_KEY",
+            "SMS_AUTH_KEY",
+            "MSG91_AUTH_KEY",
+            "MSG91_AUTHKEY",
+            "MSG91_KEY",
+            "sms.provider.authkey",
+            "sms.auth.key",
+            "sms_auth_key"
+        };
+        for (String varName : candidateEnvVars) {
+            String val = System.getenv(varName);
+            if (val == null || val.trim().isEmpty()) {
+                val = System.getProperty(varName);
+            }
+            if (val != null && !val.trim().isEmpty()) {
+                log.info("[SMS CONFIG] Resolved SMS auth key from '{}'", varName);
+                return val.trim();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Resiliently resolve Registration SMS Template ID / Flow ID.
+     * Checks specificTemplateId, injected smsTemplateId, and queries OS environment variables directly
+     * to prevent empty application.properties property (sms.provider.templateId="") from overriding valid environment variables.
+     */
+    private String resolveSmsTemplateId(String specificTemplateId) {
+        if (specificTemplateId != null && !specificTemplateId.trim().isEmpty()) {
+            return specificTemplateId.trim();
+        }
+        if (smsTemplateId != null && !smsTemplateId.trim().isEmpty()) {
+            return smsTemplateId.trim();
+        }
+        String[] candidateEnvVars = {
+            "SMS_PROVIDER_TEMPLATEID",
+            "SMS_PROVIDER_TEMPLATE_ID",
+            "SMS_TEMPLATE_ID",
+            "MSG91_TEMPLATE_ID",
+            "MSG91_FLOW_TEMPLATE_ID",
+            "MSG91_FLOW_ID",
+            "sms.provider.templateId",
+            "sms.template.id",
+            "sms_template_id"
+        };
+        for (String varName : candidateEnvVars) {
+            String val = System.getenv(varName);
+            if (val == null || val.trim().isEmpty()) {
+                val = System.getProperty(varName);
+            }
+            if (val != null && !val.trim().isEmpty()) {
+                log.info("[SMS CONFIG] Resolved Registration SMS Template ID from '{}'", varName);
+                return val.trim();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Resiliently resolve Forgot Password / Recovery SMS Template ID.
+     */
+    private String resolveSmsForgotPasswordTemplateId() {
+        if (smsForgotPasswordTemplateId != null && !smsForgotPasswordTemplateId.trim().isEmpty()) {
+            return smsForgotPasswordTemplateId.trim();
+        }
+        String[] candidateEnvVars = {
+            "SMS_PROVIDER_FORGOTPASSWORDTEMPLATEID",
+            "SMS_PROVIDER_FORGOT_PASSWORD_TEMPLATE_ID",
+            "SMS_FORGOT_PASSWORD_TEMPLATE_ID",
+            "MSG91_FORGOT_PASSWORD_TEMPLATE_ID",
+            "sms.provider.forgotPasswordTemplateId",
+            "sms.forgot.password.template.id",
+            "sms_forgot_password_template_id"
+        };
+        for (String varName : candidateEnvVars) {
+            String val = System.getenv(varName);
+            if (val == null || val.trim().isEmpty()) {
+                val = System.getProperty(varName);
+            }
+            if (val != null && !val.trim().isEmpty()) {
+                log.info("[SMS CONFIG] Resolved Forgot Password SMS Template ID from '{}'", varName);
+                return val.trim();
+            }
+        }
+        return null;
+    }
+
     private void sendSmsViaMsg91(String cleanMobile, String otp, String specificTemplateId) {
-        String templateIdToUse = (specificTemplateId != null && !specificTemplateId.trim().isEmpty())
-                ? specificTemplateId.trim()
-                : (smsTemplateId != null ? smsTemplateId.trim() : "");
+        String templateIdToUse = resolveSmsTemplateId(specificTemplateId);
+        String authKeyToUse = resolveSmsAuthKey();
 
         if (templateIdToUse == null || templateIdToUse.trim().isEmpty()) {
-            log.error("MSG91 Delivery blocked: Template ID is not configured (sms.provider.templateId / SMS_PROVIDER_TEMPLATEID is empty).");
+            log.error("[MSG91 DIAGNOSTIC] MSG91 Delivery blocked: Template ID is not configured (checked sms.provider.templateId and environment variables [SMS_PROVIDER_TEMPLATEID, SMS_PROVIDER_TEMPLATE_ID, SMS_TEMPLATE_ID, MSG91_TEMPLATE_ID, MSG91_FLOW_TEMPLATE_ID, MSG91_FLOW_ID]).");
             throw new MailException("SMS template ID is missing. Please configure 'SMS_PROVIDER_TEMPLATEID' in the server environment.");
+        }
+
+        if (authKeyToUse == null || authKeyToUse.trim().isEmpty()) {
+            log.error("[MSG91 DIAGNOSTIC] MSG91 Delivery blocked: Auth key is not configured.");
+            throw new MailException("SMS service authentication is not configured. Please contact support or use Email recovery.");
         }
 
         try {
@@ -201,21 +303,16 @@ public class AuthService {
             String url = "https://control.msg91.com/api/v5/flow";
 
             HttpHeaders headers = new HttpHeaders();
-            if (smsAuthKey != null && !smsAuthKey.trim().isEmpty()) {
-                headers.set("authkey", smsAuthKey.trim());
-            } else {
-                headers.set("authkey", "");
-            }
+            headers.set("authkey", authKeyToUse);
             headers.set("Accept", "application/json");
             headers.set("Content-Type", "application/json");
 
-            String senderField = (smsSenderId != null && !smsSenderId.trim().isEmpty())
+            // Omit sender field if default "BNXML" or empty to allow MSG91 Flow's native approved sender ID to handle delivery without rejection
+            String senderField = (smsSenderId != null && !smsSenderId.trim().isEmpty() && !"BNXML".equalsIgnoreCase(smsSenderId.trim()))
                     ? "  \"sender\": \"" + smsSenderId.trim() + "\",\n"
                     : "";
 
-            String templateField = (templateIdToUse != null && !templateIdToUse.trim().isEmpty())
-                    ? templateIdToUse.trim()
-                    : "";
+            String templateField = templateIdToUse.trim();
 
             String requestBody = "{\n" +
                     "  \"template_id\": \"" + templateField + "\",\n" +
@@ -234,17 +331,20 @@ public class AuthService {
                     "  ]\n" +
                     "}";
 
+            log.info("[MSG91 DIAGNOSTIC] Dispatching Flow API request -> URL: {}, Template ID: {}, Mobile: {}, Sender: {}", 
+                    url, templateField, maskPhone(cleanMobile), (senderField.isEmpty() ? "Flow Native" : smsSenderId.trim()));
+
             HttpEntity<String> entity = new HttpEntity<>(requestBody, headers);
             ResponseEntity<String> response = restTemplate.exchange(url, HttpMethod.POST, entity, String.class);
             String responseBody = response.getBody();
-            log.info("MSG91 Response: {}", responseBody);
+            log.info("[MSG91 DIAGNOSTIC] MSG91 Flow Response -> Status: {}, Body: {}", response.getStatusCode(), responseBody);
 
             com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
             if (responseBody != null) {
                 com.fasterxml.jackson.databind.JsonNode root = mapper.readTree(responseBody);
                 if (root.has("type") && "error".equalsIgnoreCase(root.get("type").asText())) {
                     String errorMessage = root.has("message") ? root.get("message").asText() : "Unknown MSG91 Error";
-                    log.error("MSG91 rejected OTP SMS delivery: {}", errorMessage);
+                    log.error("[MSG91 DIAGNOSTIC] MSG91 rejected OTP SMS delivery: {}", errorMessage);
                     throw new MailException(errorMessage);
                 }
             }
@@ -252,7 +352,7 @@ public class AuthService {
         } catch (MailException me) {
             throw me;
         } catch (org.springframework.web.client.HttpStatusCodeException e) {
-            log.error("MSG91 HTTP Error: status {}", e.getStatusCode());
+            log.error("[MSG91 DIAGNOSTIC] MSG91 HTTP Error: status {}, body: {}", e.getStatusCode(), e.getResponseBodyAsString());
             try {
                 com.fasterxml.jackson.databind.JsonNode root = new com.fasterxml.jackson.databind.ObjectMapper().readTree(e.getResponseBodyAsString());
                 String errorMessage = root.has("message") ? root.get("message").asText() : "SMS Provider Error";
@@ -290,8 +390,9 @@ public class AuthService {
         int otpValue = 100000 + random.nextInt(900000);
         String otp = String.valueOf(otpValue);
 
-        // Registration OTP uses smsTemplateId directly as in commit 0ef70b6
-        sendSmsViaMsg91(cleanMobile, otp, smsTemplateId);
+        // Registration OTP uses resolved registration template ID directly as in commit 0ef70b6
+        String templateId = resolveSmsTemplateId(null);
+        sendSmsViaMsg91(cleanMobile, otp, templateId);
         mobileOtpCache.put(key, new MobileOtpData(otp, 15));
         log.info("✓ Mobile OTP generated and sent to: {}", maskPhone(cleanMobile));
     }
@@ -361,9 +462,10 @@ public class AuthService {
                 throw new MailException("Failed to send verification email. Please check the email address or try again later.");
             }
         } else {
-            String recoveryTemplate = (smsForgotPasswordTemplateId != null && !smsForgotPasswordTemplateId.trim().isEmpty())
-                    ? smsForgotPasswordTemplateId.trim()
-                    : smsTemplateId;
+            String recoveryTemplate = resolveSmsForgotPasswordTemplateId();
+            if (recoveryTemplate == null || recoveryTemplate.trim().isEmpty()) {
+                recoveryTemplate = resolveSmsTemplateId(null);
+            }
             sendSmsViaMsg91(cleanContact, otp, recoveryTemplate);
             log.info("Dispatched recovery verification OTP SMS to: {}", maskPhone(cleanContact));
         }
@@ -1079,9 +1181,10 @@ public class AuthService {
             throw new MailException("Invalid phone number format. Please provide a valid 10-digit mobile number.");
         }
 
-        String recoveryTemplate = (smsForgotPasswordTemplateId != null && !smsForgotPasswordTemplateId.trim().isEmpty())
-                ? smsForgotPasswordTemplateId.trim()
-                : smsTemplateId;
+        String recoveryTemplate = resolveSmsForgotPasswordTemplateId();
+        if (recoveryTemplate == null || recoveryTemplate.trim().isEmpty()) {
+            recoveryTemplate = resolveSmsTemplateId(null);
+        }
         sendSmsViaMsg91(cleanMobile, otp, recoveryTemplate);
     }
 
