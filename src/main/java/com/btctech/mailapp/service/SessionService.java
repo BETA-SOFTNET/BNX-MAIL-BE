@@ -29,12 +29,21 @@ public class SessionService {
     
     /**
      * Create session with encrypted password
-     * Each user gets their own session
+     * Each user gets their own session. Runs in REQUIRES_NEW so session persistence failures
+     * never abort or mark the outer transaction rollback-only.
      */
-    @Transactional
+    @Transactional(propagation = org.springframework.transaction.annotation.Propagation.REQUIRES_NEW)
     public UserSession createSession(Long userId, Long mailAccountId, 
                                      String password, String jwtToken) {
+        if (userId == null || mailAccountId == null || password == null || jwtToken == null) {
+            log.warn("[SESSION] Skipping session creation due to null argument(s) - userId: {}, mailAccountId: {}", userId, mailAccountId);
+            return null;
+        }
         try {
+            // Strip any Bearer prefix if present
+            if (jwtToken.startsWith("Bearer ")) {
+                jwtToken = jwtToken.substring(7).trim();
+            }
             // Safely remove any existing session for this token to prevent uniqueness violations
             try {
                 sessionRepository.findByJwtToken(jwtToken).ifPresent(existing -> {
@@ -134,8 +143,8 @@ public class SessionService {
             return session;
             
         } catch (Exception e) {
-            log.error("Failed to create session: {}", e.getMessage(), e);
-            throw new MailException("Failed to create session");
+            log.warn("[SESSION] Could not create session for user {}: {}", userId, e.getMessage());
+            return null;
         }
     }
     
@@ -144,6 +153,12 @@ public class SessionService {
      * Each user's password is isolated by their token
      */
     public String getPasswordFromSession(String jwtToken) {
+        if (jwtToken == null || jwtToken.trim().isEmpty()) {
+            return null;
+        }
+        if (jwtToken.startsWith("Bearer ")) {
+            jwtToken = jwtToken.substring(7).trim();
+        }
         try {
             java.util.Optional<UserSession> sessionOpt = sessionRepository.findByJwtToken(jwtToken);
             if (sessionOpt.isPresent()) {

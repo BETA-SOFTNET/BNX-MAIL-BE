@@ -8,6 +8,9 @@ import org.springframework.security.config.annotation.web.builders.HttpSecurity;
 import org.springframework.security.config.annotation.web.configuration.EnableWebSecurity;
 import org.springframework.security.config.http.SessionCreationPolicy;
 
+import org.springframework.boot.web.servlet.FilterRegistrationBean;
+import org.springframework.core.Ordered;
+import jakarta.servlet.http.HttpServletResponse;
 import org.springframework.security.web.SecurityFilterChain;
 import org.springframework.security.web.authentication.UsernamePasswordAuthenticationFilter;
 import org.springframework.web.cors.CorsConfiguration;
@@ -73,12 +76,41 @@ public class SecurityConfig {
                             boolean hasAuth = request.getHeader("Authorization") != null || request.getHeader("authorization") != null;
                             log.error("[AUTH DIAGNOSTIC] ✗ 401 UNAUTHORIZED for URI: {} | Method: {} | Auth Header Present: {} | Message: {}", 
                                     request.getRequestURI(), request.getMethod(), hasAuth, authException.getMessage());
-                            response.sendError(401, "Unauthorized: " + authException.getMessage());
+                            
+                            // Explicitly set CORS headers so browser clients receive proper CORS headers on 401 rejection
+                            String origin = request.getHeader("Origin");
+                            if (origin != null && !origin.trim().isEmpty()) {
+                                response.setHeader("Access-Control-Allow-Origin", origin);
+                                response.setHeader("Access-Control-Allow-Credentials", "true");
+                                response.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS");
+                                response.setHeader("Access-Control-Allow-Headers", "*");
+                            }
+
+                            response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+                            response.setContentType("application/json");
+                            response.setCharacterEncoding("UTF-8");
+                            String cleanMsg = authException.getMessage() != null ? authException.getMessage().replace("\"", "\\\"") : "Authentication required";
+                            response.getWriter().write("{\"success\":false,\"message\":\"Unauthorized: " + cleanMsg + "\"}");
+                            response.getWriter().flush();
                         })
                         .accessDeniedHandler((request, response, accessDeniedException) -> {
                             log.error("[AUTH DIAGNOSTIC] ✗ 403 ACCESS DENIED for URI: {} | Message: {}", 
                                     request.getRequestURI(), accessDeniedException.getMessage());
-                            response.sendError(403, "Access Denied: " + accessDeniedException.getMessage());
+                            
+                            String origin = request.getHeader("Origin");
+                            if (origin != null && !origin.trim().isEmpty()) {
+                                response.setHeader("Access-Control-Allow-Origin", origin);
+                                response.setHeader("Access-Control-Allow-Credentials", "true");
+                                response.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS");
+                                response.setHeader("Access-Control-Allow-Headers", "*");
+                            }
+
+                            response.setStatus(HttpServletResponse.SC_FORBIDDEN);
+                            response.setContentType("application/json");
+                            response.setCharacterEncoding("UTF-8");
+                            String cleanMsg = accessDeniedException.getMessage() != null ? accessDeniedException.getMessage().replace("\"", "\\\"") : "Access denied";
+                            response.getWriter().write("{\"success\":false,\"message\":\"Access Denied: " + cleanMsg + "\"}");
+                            response.getWriter().flush();
                         })
                 )
                 .addFilterBefore(jwtFilter, UsernamePasswordAuthenticationFilter.class);
@@ -156,7 +188,9 @@ public class SecurityConfig {
     }
 
     @Bean
-    public CorsFilter corsFilter() {
-        return new CorsFilter(corsConfigurationSource());
+    public FilterRegistrationBean<CorsFilter> corsFilterRegistrationBean() {
+        FilterRegistrationBean<CorsFilter> bean = new FilterRegistrationBean<>(new CorsFilter(corsConfigurationSource()));
+        bean.setOrder(Ordered.HIGHEST_PRECEDENCE);
+        return bean;
     }
 }

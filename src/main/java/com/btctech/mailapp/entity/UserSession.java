@@ -21,7 +21,7 @@ public class UserSession {
     @Column(name = "encrypted_password", nullable = false, columnDefinition = "TEXT")
     private String encryptedPassword;
     
-    @Column(name = "jwt_token", unique = true, nullable = false, length = 500)
+    @Column(name = "jwt_token", unique = true, nullable = false, length = 768)
     private String jwtToken;
     
     @Column(name = "expires_at", nullable = false)

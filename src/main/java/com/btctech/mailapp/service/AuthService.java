@@ -774,9 +774,12 @@ public class AuthService {
                 })
                 .map(token -> {
                     User user = token.getUser();
+                    if (user == null) {
+                        throw new MailException("User not associated with refresh token");
+                    }
                     String canonicalRefreshToken = token.getToken();
                     // Identify the primary mailbox account for token subject and IMAP password migration
-                    List<MailAccount> userMailboxes = mailboxService.getUserEmails(user.getId());
+                    List<MailAccount> userMailboxes = user.getId() != null ? mailboxService.getUserEmails(user.getId()) : null;
                     MailAccount primaryAccount = userMailboxes != null ? userMailboxes.stream()
                             .filter(a -> Boolean.TRUE.equals(a.getIsPrimary()))
                             .findFirst()
@@ -790,7 +793,7 @@ public class AuthService {
                     
                     // Migrate password session to new access token
                     try {
-                        String password = sessionService.getPasswordByUserId(user.getId());
+                        String password = user.getId() != null ? sessionService.getPasswordByUserId(user.getId()) : null;
                         
                         // Fallback 1: check primaryAccount persistent encrypted password
                         if (password == null && primaryAccount != null && primaryAccount.getEncryptedPassword() != null) {
@@ -816,7 +819,7 @@ public class AuthService {
                             }
                         }
 
-                        if (password != null && primaryAccount != null) {
+                        if (password != null && primaryAccount != null && primaryAccount.getId() != null && user.getId() != null) {
                             sessionService.createSession(user.getId(), primaryAccount.getId(), password, accessToken);
                             log.info("✓ Migrated session to new access token for user: {} (account: {})", user.getUsername(), primaryAccount.getEmail());
                         } else {
@@ -832,8 +835,8 @@ public class AuthService {
     }
 
     private RefreshToken verifyExpiration(RefreshToken token) {
-        if (Boolean.FALSE.equals(token.getUser().getActive())) {
-            throw new com.btctech.mailapp.exception.MailSecurityException("Account suspended");
+        if (token.getUser() == null || Boolean.FALSE.equals(token.getUser().getActive())) {
+            throw new com.btctech.mailapp.exception.MailSecurityException("Account suspended or user not found");
         }
         if (token.isExpired() || token.isRevoked()) {
             refreshTokenRepository.delete(token);

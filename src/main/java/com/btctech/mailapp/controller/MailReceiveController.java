@@ -384,7 +384,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Get starred emails request from: {}", email);
 
             // Get password from session
@@ -392,7 +392,8 @@ public class MailReceiveController {
             String password = sessionService.getPasswordFromSession(token);
 
             if (password == null) {
-                return ResponseEntity.badRequest()
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/starred: Session password is null for user: {}", email);
+                return ResponseEntity.status(401)
                         .body(ApiResponse.error("Session expired. Please login again."));
             }
 
@@ -416,17 +417,14 @@ public class MailReceiveController {
 
         } catch (Throwable e) {
             String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            if (isAuthenticationOrSessionError(e)) {
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/starred: Session/auth expired during starred fetch for {}: {}", userEmail, e.getMessage());
+                return ResponseEntity.status(401)
+                        .body(ApiResponse.error("Session expired or invalid credentials. Please login again."));
+            }
             log.error("CRITICAL error fetching starred emails for {}: {}", userEmail, e.getMessage(), e);
-            
-            // Temporary verbose error for remote debugging
-            String stackTrace = java.util.Arrays.toString(e.getStackTrace());
-            String debugMessage = String.format("[%s] %s | Stack: %s", 
-                e.getClass().getSimpleName(), 
-                e.getMessage(), 
-                stackTrace.substring(0, Math.min(stackTrace.length(), 200)));
-
             return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Debug Error: " + debugMessage));
+                    .body(ApiResponse.error("Failed to fetch starred emails: " + e.getMessage()));
         }
     }
 
@@ -485,14 +483,15 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Get important emails request from: {}", email);
 
             String token = authHeader.substring(7);
             String password = sessionService.getPasswordFromSession(token);
 
             if (password == null) {
-                return ResponseEntity.badRequest()
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/important: Session password is null for user: {}", email);
+                return ResponseEntity.status(401)
                         .body(ApiResponse.error("Session expired. Please login again."));
             }
 
@@ -515,6 +514,11 @@ public class MailReceiveController {
 
         } catch (Throwable e) {
             String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            if (isAuthenticationOrSessionError(e)) {
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/important: Session/auth expired during important fetch for {}: {}", userEmail, e.getMessage());
+                return ResponseEntity.status(401)
+                        .body(ApiResponse.error("Session expired or invalid credentials. Please login again."));
+            }
             log.error("CRITICAL error fetching important emails for {}: {}", userEmail, e.getMessage(), e);
             return ResponseEntity.status(500)
                     .body(ApiResponse.error("Failed to fetch important emails: " + e.getMessage()));
@@ -568,14 +572,15 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Get trash emails request from: {}", email);
 
             String token = authHeader.substring(7);
             String password = sessionService.getPasswordFromSession(token);
 
             if (password == null) {
-                return ResponseEntity.badRequest()
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/trash: Session password is null for user: {}", email);
+                return ResponseEntity.status(401)
                         .body(ApiResponse.error("Session expired. Please login again."));
             }
 
@@ -597,6 +602,11 @@ public class MailReceiveController {
 
         } catch (Throwable e) {
             String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            if (isAuthenticationOrSessionError(e)) {
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/trash: Session/auth expired during trash fetch for {}: {}", userEmail, e.getMessage());
+                return ResponseEntity.status(401)
+                        .body(ApiResponse.error("Session expired or invalid credentials. Please login again."));
+            }
             log.error("CRITICAL error fetching trash emails for {}: {}", userEmail, e.getMessage(), e);
             return ResponseEntity.status(500)
                     .body(ApiResponse.error("Failed to fetch trash emails: " + e.getMessage()));
@@ -614,14 +624,15 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Get spam emails request from: {}", email);
 
             String token = authHeader.substring(7);
             String password = sessionService.getPasswordFromSession(token);
 
             if (password == null) {
-                return ResponseEntity.badRequest()
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/spam: Session password is null for user: {}", email);
+                return ResponseEntity.status(401)
                         .body(ApiResponse.error("Session expired. Please login again."));
             }
 
@@ -643,6 +654,11 @@ public class MailReceiveController {
 
         } catch (Throwable e) {
             String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            if (isAuthenticationOrSessionError(e)) {
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/spam: Session/auth expired during spam fetch for {}: {}", userEmail, e.getMessage());
+                return ResponseEntity.status(401)
+                        .body(ApiResponse.error("Session expired or invalid credentials. Please login again."));
+            }
             log.error("CRITICAL error fetching spam emails for {}: {}", userEmail, e.getMessage(), e);
             return ResponseEntity.status(500)
                     .body(ApiResponse.error("Failed to fetch spam emails: " + e.getMessage()));
@@ -660,14 +676,15 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Get snoozed emails request from: {}", email);
 
             String token = authHeader.substring(7);
             String password = sessionService.getPasswordFromSession(token);
 
             if (password == null) {
-                return ResponseEntity.badRequest()
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/snoozed: Session password is null for user: {}", email);
+                return ResponseEntity.status(401)
                         .body(ApiResponse.error("Session expired. Please login again."));
             }
 
@@ -689,6 +706,11 @@ public class MailReceiveController {
 
         } catch (Throwable e) {
             String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            if (isAuthenticationOrSessionError(e)) {
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/snoozed: Session/auth expired during snoozed fetch for {}: {}", userEmail, e.getMessage());
+                return ResponseEntity.status(401)
+                        .body(ApiResponse.error("Session expired or invalid credentials. Please login again."));
+            }
             log.error("CRITICAL error fetching snoozed emails for {}: {}", userEmail, e.getMessage(), e);
             return ResponseEntity.status(500)
                     .body(ApiResponse.error("Failed to fetch snoozed emails: " + e.getMessage()));
@@ -706,14 +728,15 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Get archive emails request from: {}", email);
 
             String token = authHeader.substring(7);
             String password = sessionService.getPasswordFromSession(token);
 
             if (password == null) {
-                return ResponseEntity.badRequest()
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/archive: Session password is null for user: {}", email);
+                return ResponseEntity.status(401)
                         .body(ApiResponse.error("Session expired. Please login again."));
             }
 
@@ -735,6 +758,11 @@ public class MailReceiveController {
 
         } catch (Throwable e) {
             String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            if (isAuthenticationOrSessionError(e)) {
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/archive: Session/auth expired during archive fetch for {}: {}", userEmail, e.getMessage());
+                return ResponseEntity.status(401)
+                        .body(ApiResponse.error("Session expired or invalid credentials. Please login again."));
+            }
             log.error("CRITICAL error fetching archived emails for {}: {}", userEmail, e.getMessage(), e);
             return ResponseEntity.status(500)
                     .body(ApiResponse.error("Failed to fetch archived emails: " + e.getMessage()));
@@ -752,14 +780,15 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Get drafts request from: {}", email);
 
             String token = authHeader.substring(7);
             String password = sessionService.getPasswordFromSession(token);
 
             if (password == null) {
-                return ResponseEntity.badRequest()
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/draft: Session password is null for user: {}", email);
+                return ResponseEntity.status(401)
                         .body(ApiResponse.error("Session expired. Please login again."));
             }
 
@@ -781,6 +810,11 @@ public class MailReceiveController {
 
         } catch (Throwable e) {
             String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            if (isAuthenticationOrSessionError(e)) {
+                log.warn("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/draft: Session/auth expired during draft fetch for {}: {}", userEmail, e.getMessage());
+                return ResponseEntity.status(401)
+                        .body(ApiResponse.error("Session expired or invalid credentials. Please login again."));
+            }
             log.error("CRITICAL error fetching drafts for {}: {}", userEmail, e.getMessage(), e);
             return ResponseEntity.status(500)
                     .body(ApiResponse.error("Failed to fetch drafts: " + e.getMessage()));
