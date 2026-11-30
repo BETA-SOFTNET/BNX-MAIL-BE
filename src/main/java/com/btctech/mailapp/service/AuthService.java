@@ -183,9 +183,15 @@ public class AuthService {
     }
 
     private void sendSmsViaMsg91(String cleanMobile, String otp) {
-        String templateIdToUse = (smsTemplateId != null && !smsTemplateId.trim().isEmpty()) 
-                ? smsTemplateId.trim() 
-                : smsForgotPasswordTemplateId;
+        sendSmsViaMsg91(cleanMobile, otp, null);
+    }
+
+    private void sendSmsViaMsg91(String cleanMobile, String otp, String specificTemplateId) {
+        String templateIdToUse = (specificTemplateId != null && !specificTemplateId.trim().isEmpty())
+                ? specificTemplateId.trim()
+                : ((smsTemplateId != null && !smsTemplateId.trim().isEmpty())
+                        ? smsTemplateId.trim()
+                        : smsForgotPasswordTemplateId);
 
         try {
             RestTemplate restTemplate = new RestTemplate();
@@ -239,6 +245,7 @@ public class AuthService {
                     throw new MailException(errorMessage);
                 }
             }
+            log.info("✓ OTP SMS successfully dispatched via MSG91 to: {}", maskPhone(cleanMobile));
         } catch (MailException me) {
             throw me;
         } catch (org.springframework.web.client.HttpStatusCodeException e) {
