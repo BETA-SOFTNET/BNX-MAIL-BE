@@ -125,10 +125,12 @@ public class AuthService {
     private static class MobileOtpData {
         private final String otp;
         private final java.time.LocalDateTime expiryTime;
+        private final java.time.Instant createdAt;
 
         public MobileOtpData(String otp, int minutesToLive) {
             this.otp = otp;
             this.expiryTime = java.time.LocalDateTime.now().plusMinutes(minutesToLive);
+            this.createdAt = java.time.Instant.now();
         }
 
         public boolean isExpired() {
@@ -254,14 +256,32 @@ public class AuthService {
     }
 
     public void sendMobileOtp(String mobileNumber) {
+        if (mobileNumber == null || mobileNumber.trim().isEmpty()) {
+            throw new MailException("Mobile number is required");
+        }
+        String cleanMobile = normalizeMobileNumber(mobileNumber);
+        if (cleanMobile.length() < 10) {
+            throw new MailException("Invalid phone number format. Please provide a valid 10-digit mobile number.");
+        }
+
+        // Enforce 60-second cooldown per mobile number
+        String key = cleanMobile;
+        MobileOtpData existing = mobileOtpCache.get(key);
+        if (existing != null && !existing.isExpired()) {
+            long secondsPassed = java.time.Duration.between(existing.createdAt, java.time.Instant.now()).getSeconds();
+            if (secondsPassed < 60) {
+                long waitTime = 60 - secondsPassed;
+                throw new MailException("Please wait " + waitTime + " seconds before requesting a new code.");
+            }
+        }
+
         java.security.SecureRandom random = new java.security.SecureRandom();
         int otpValue = 100000 + random.nextInt(900000);
         String otp = String.valueOf(otpValue);
 
-        String cleanMobile = mobileNumber.replaceAll("[^0-9]", "");
         sendSmsViaMsg91(cleanMobile, otp);
-        mobileOtpCache.put(mobileNumber.trim(), new MobileOtpData(otp, 15));
-        log.info("✓ Mobile OTP generated and sent to: {}", maskPhone(mobileNumber));
+        mobileOtpCache.put(key, new MobileOtpData(otp, 15));
+        log.info("✓ Mobile OTP generated and sent to: {}", maskPhone(cleanMobile));
     }
 
     public void sendRecoveryContactOtp(User user, String target, String contact) {
@@ -407,19 +427,28 @@ public class AuthService {
     }
 
     public boolean verifyMobileOtp(String mobileNumber, String otp) {
-        String key = mobileNumber.trim();
+        if (mobileNumber == null || mobileNumber.trim().isEmpty()) {
+            throw new MailException("Mobile number is required");
+        }
+        String key = normalizeMobileNumber(mobileNumber);
         MobileOtpData data = mobileOtpCache.get(key);
+        if (data == null) {
+            // Fallback for backwards compatibility with raw numbers in cache
+            data = mobileOtpCache.get(mobileNumber.trim());
+        }
         if (data == null) {
             throw new MailException("OTP not found or expired");
         }
         if (data.isExpired()) {
             mobileOtpCache.remove(key);
+            mobileOtpCache.remove(mobileNumber.trim());
             throw new MailException("OTP has expired");
         }
-        if (!data.otp.equals(otp)) {
+        if (!data.otp.equals(otp != null ? otp.trim() : "")) {
             throw new MailException("Invalid OTP code");
         }
         mobileOtpCache.remove(key);
+        mobileOtpCache.remove(mobileNumber.trim());
         return true;
     }
 
