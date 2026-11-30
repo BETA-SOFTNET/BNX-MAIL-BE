@@ -191,6 +191,11 @@ public class AuthService {
                 ? specificTemplateId.trim()
                 : (smsTemplateId != null ? smsTemplateId.trim() : "");
 
+        if (templateIdToUse == null || templateIdToUse.trim().isEmpty()) {
+            log.error("MSG91 Delivery blocked: Template ID is not configured (sms.provider.templateId / SMS_PROVIDER_TEMPLATEID is empty).");
+            throw new MailException("SMS template ID is missing. Please configure 'SMS_PROVIDER_TEMPLATEID' in the server environment.");
+        }
+
         try {
             RestTemplate restTemplate = new RestTemplate();
             String url = "https://control.msg91.com/api/v5/flow";
