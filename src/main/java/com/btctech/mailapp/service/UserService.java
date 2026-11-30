@@ -274,12 +274,15 @@ public class UserService {
      */
     public LoginResult authenticate(String email, String password) {
         if (email == null || email.trim().isEmpty() || password == null) {
+            log.warn("[AUTH DIAGNOSTIC] Rejected authentication: email or password is null/empty");
             throw new MailException("Invalid credentials");
         }
         String cleanEmail = email.trim();
         String usernamePart = cleanEmail.contains("@") 
                 ? cleanEmail.substring(0, cleanEmail.indexOf('@')).trim() 
                 : cleanEmail;
+
+        log.info("[AUTH DIAGNOSTIC] Authenticating identifier: '{}', usernamePart: '{}'", cleanEmail, usernamePart);
 
         User user = userRepository.findByEmail(cleanEmail)
                 .or(() -> userRepository.findByMailAccountEmailIgnoreCase(cleanEmail))
@@ -288,13 +291,24 @@ public class UserService {
                 .or(() -> userRepository.findByUsername(cleanEmail))
                 .or(() -> userRepository.findByUsernameIgnoreCase(usernamePart))
                 .or(() -> userRepository.findByUsername(usernamePart))
-                .orElseThrow(() -> new MailException("Invalid credentials"));
+                .or(() -> userRepository.findByIdentifierIgnoreCase(cleanEmail).stream().findFirst())
+                .or(() -> userRepository.findByIdentifierIgnoreCase(usernamePart).stream().findFirst())
+                .orElse(null);
+
+        if (user == null) {
+            log.warn("[AUTH DIAGNOSTIC] User lookup failed for identifier: '{}', usernamePart: '{}'", cleanEmail, usernamePart);
+            throw new MailException("Invalid credentials");
+        }
+
+        log.info("[AUTH DIAGNOSTIC] User found: id={}, username='{}', email='{}', active={}, accountType={}",
+                user.getId(), user.getUsername(), user.getEmail(), user.getActive(), user.getAccountType());
 
         boolean matches = passwordEncoder.matches(password, user.getPassword());
         if (!matches && !password.equals(password.trim())) {
             matches = passwordEncoder.matches(password.trim(), user.getPassword());
         }
         if (!matches) {
+            log.warn("[AUTH DIAGNOSTIC] Password verification failed for user id={}", user.getId());
             throw new MailException("Invalid credentials");
         }
 
@@ -302,6 +316,25 @@ public class UserService {
         if (user.getEmail() == null || user.getEmail().trim().isEmpty() || user.getEmail().endsWith("@btctech.shop")) {
             user.setEmail(user.getUsername() + "@bnxmail.com");
             userRepository.save(user);
+            log.info("[AUTH DIAGNOSTIC] Auto-healed User {} email to {}", user.getId(), user.getEmail());
+        }
+
+        try {
+            List<MailAccount> accounts = mailAccountRepository.findByUserId(user.getId());
+            if (accounts != null) {
+                for (MailAccount ma : accounts) {
+                    if (ma.getEmail() != null && ma.getEmail().endsWith("@btctech.shop")) {
+                        String healed = (ma.getEmailName() != null ? ma.getEmailName() : user.getUsername()) + "@bnxmail.com";
+                        if (!mailAccountRepository.existsByEmail(healed)) {
+                            ma.setEmail(healed);
+                            mailAccountRepository.save(ma);
+                            log.info("[AUTH DIAGNOSTIC] Auto-healed MailAccount {} to {}", ma.getId(), healed);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ex) {
+            log.warn("[AUTH DIAGNOSTIC] MailAccount heal check encountered exception: {}", ex.getMessage());
         }
 
         boolean autoUpgraded = false;
