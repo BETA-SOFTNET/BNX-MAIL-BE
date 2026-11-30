@@ -189,9 +189,7 @@ public class AuthService {
     private void sendSmsViaMsg91(String cleanMobile, String otp, String specificTemplateId) {
         String templateIdToUse = (specificTemplateId != null && !specificTemplateId.trim().isEmpty())
                 ? specificTemplateId.trim()
-                : ((smsTemplateId != null && !smsTemplateId.trim().isEmpty())
-                        ? smsTemplateId.trim()
-                        : smsForgotPasswordTemplateId);
+                : (smsTemplateId != null ? smsTemplateId.trim() : "");
 
         try {
             RestTemplate restTemplate = new RestTemplate();
@@ -287,7 +285,8 @@ public class AuthService {
         int otpValue = 100000 + random.nextInt(900000);
         String otp = String.valueOf(otpValue);
 
-        sendSmsViaMsg91(cleanMobile, otp);
+        // Registration OTP uses smsTemplateId directly as in commit 0ef70b6
+        sendSmsViaMsg91(cleanMobile, otp, smsTemplateId);
         mobileOtpCache.put(key, new MobileOtpData(otp, 15));
         log.info("✓ Mobile OTP generated and sent to: {}", maskPhone(cleanMobile));
     }
@@ -357,7 +356,10 @@ public class AuthService {
                 throw new MailException("Failed to send verification email. Please check the email address or try again later.");
             }
         } else {
-            sendSmsViaMsg91(cleanContact, otp);
+            String recoveryTemplate = (smsForgotPasswordTemplateId != null && !smsForgotPasswordTemplateId.trim().isEmpty())
+                    ? smsForgotPasswordTemplateId.trim()
+                    : smsTemplateId;
+            sendSmsViaMsg91(cleanContact, otp, recoveryTemplate);
             log.info("Dispatched recovery verification OTP SMS to: {}", maskPhone(cleanContact));
         }
 
@@ -1069,7 +1071,10 @@ public class AuthService {
             throw new MailException("Invalid phone number format. Please provide a valid 10-digit mobile number.");
         }
 
-        sendSmsViaMsg91(cleanMobile, otp);
+        String recoveryTemplate = (smsForgotPasswordTemplateId != null && !smsForgotPasswordTemplateId.trim().isEmpty())
+                ? smsForgotPasswordTemplateId.trim()
+                : smsTemplateId;
+        sendSmsViaMsg91(cleanMobile, otp, recoveryTemplate);
     }
 
     /**
