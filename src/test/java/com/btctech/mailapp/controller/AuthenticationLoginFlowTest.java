@@ -1,0 +1,447 @@
+package com.btctech.mailapp.controller;
+
+import com.btctech.mailapp.config.JwtUtil;
+import com.btctech.mailapp.dto.CreateEmailRequest;
+import com.btctech.mailapp.dto.RegisterRequest;
+import com.btctech.mailapp.entity.AccountType;
+import com.btctech.mailapp.entity.Domain;
+import com.btctech.mailapp.entity.MailAccount;
+import com.btctech.mailapp.entity.RefreshToken;
+import com.btctech.mailapp.entity.User;
+import com.btctech.mailapp.exception.GlobalExceptionHandler;
+import com.btctech.mailapp.repository.ActivityLogRepository;
+import com.btctech.mailapp.repository.AppealRepository;
+import com.btctech.mailapp.repository.BusinessProfileRepository;
+import com.btctech.mailapp.repository.DomainRepository;
+import com.btctech.mailapp.repository.ExternalAppSessionRepository;
+import com.btctech.mailapp.repository.MailAccountRepository;
+import com.btctech.mailapp.repository.PasswordResetTokenRepository;
+import com.btctech.mailapp.repository.RefreshTokenRepository;
+import com.btctech.mailapp.repository.SystemSettingRepository;
+import com.btctech.mailapp.repository.UserRepository;
+import com.btctech.mailapp.repository.UserSettingsRepository;
+import com.btctech.mailapp.service.AuthService;
+import com.btctech.mailapp.service.MailboxService;
+import com.btctech.mailapp.service.SessionService;
+import com.btctech.mailapp.service.TwoFactorService;
+import com.btctech.mailapp.service.UserService;
+import com.btctech.mailapp.service.WelcomeEmailService;
+import com.btctech.mailapp.strategy.PersonalRegistrationStrategy;
+import com.fasterxml.jackson.databind.JsonNode;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.BeforeEach;
+import org.junit.jupiter.api.DisplayName;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.springframework.http.MediaType;
+import org.springframework.mail.javamail.JavaMailSender;
+import org.springframework.messaging.simp.SimpMessagingTemplate;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
+import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.test.util.ReflectionTestUtils;
+import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
+import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+
+import java.lang.reflect.Proxy;
+import java.nio.file.Path;
+import java.time.LocalDate;
+import java.util.List;
+import java.util.Map;
+import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
+
+import static org.junit.jupiter.api.Assertions.*;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
+
+class AuthenticationLoginFlowTest {
+
+    @TempDir
+    Path tempMailRoot;
+
+    private MockMvc mockMvc;
+    private ObjectMapper objectMapper;
+    private PasswordEncoder passwordEncoder;
+    private JwtUtil jwtUtil;
+    private UserService userService;
+    private MailboxService mailboxService;
+    private AuthService authService;
+
+    private final Map<Long, User> usersById = new ConcurrentHashMap<>();
+    private final Map<Long, MailAccount> mailAccountsById = new ConcurrentHashMap<>();
+    private final Map<String, RefreshToken> refreshTokens = new ConcurrentHashMap<>();
+    private final Map<Long, String> activeSessionPasswords = new ConcurrentHashMap<>();
+    private final AtomicLong userIdSeq = new AtomicLong(100L);
+    private final AtomicLong mailAccountIdSeq = new AtomicLong(1000L);
+    private final AtomicLong tokenIdSeq = new AtomicLong(1L);
+
+    @BeforeEach
+    void setUp() throws Exception {
+        objectMapper = new ObjectMapper();
+        passwordEncoder = new BCryptPasswordEncoder();
+        jwtUtil = new JwtUtil();
+        ReflectionTestUtils.setField(jwtUtil, "secret", "bnxmailSuperSecretKey2026ForTestingJwtGenerationWithHS256Algorithm");
+        ReflectionTestUtils.setField(jwtUtil, "jwtExpiration", 3600000L);
+        ReflectionTestUtils.setField(jwtUtil, "refreshExpiration", 2592000000L);
+
+        UserRepository userRepo = createUserRepositoryProxy();
+        MailAccountRepository mailAccountRepo = createMailAccountRepositoryProxy();
+        RefreshTokenRepository refreshTokenRepo = createRefreshTokenRepositoryProxy();
+
+        DomainRepository domainRepo = mock(DomainRepository.class);
+        Domain defaultDomain = new Domain();
+        defaultDomain.setId(1L);
+        defaultDomain.setDomain("bnxmail.com");
+        when(domainRepo.findByDomain("bnxmail.com")).thenReturn(Optional.of(defaultDomain));
+
+        SessionService sessionService = mock(SessionService.class);
+        when(sessionService.encrypt(anyString())).thenAnswer(inv -> "ENC:" + inv.getArgument(0));
+        when(sessionService.decrypt(anyString())).thenAnswer(inv -> {
+            String raw = inv.getArgument(0);
+            return raw != null && raw.startsWith("ENC:") ? raw.substring(4) : raw;
+        });
+        when(sessionService.getPasswordByUserId(anyLong())).thenAnswer(inv -> activeSessionPasswords.get((Long) inv.getArgument(0)));
+        org.mockito.Mockito.doAnswer(inv -> {
+            activeSessionPasswords.put((Long) inv.getArgument(0), (String) inv.getArgument(2));
+            return null;
+        }).when(sessionService).createSession(anyLong(), anyLong(), anyString(), anyString());
+
+        WelcomeEmailService welcomeEmailService = mock(WelcomeEmailService.class);
+        JavaMailSender mailSender = mock(JavaMailSender.class);
+
+        mailboxService = new MailboxService(
+                mailAccountRepo, domainRepo, userRepo, passwordEncoder, sessionService, mailSender, welcomeEmailService);
+        ReflectionTestUtils.setField(mailboxService, "mailDomain", "bnxmail.com");
+        ReflectionTestUtils.setField(mailboxService, "basePath", tempMailRoot.toAbsolutePath().toString());
+
+        PersonalRegistrationStrategy personalStrategy = new PersonalRegistrationStrategy(userRepo, passwordEncoder);
+        userService = new UserService(
+                userRepo,
+                passwordEncoder,
+                mailAccountRepo,
+                mock(UserSettingsRepository.class),
+                mock(ActivityLogRepository.class),
+                List.of(personalStrategy),
+                sessionService
+        );
+
+        SystemSettingRepository settingRepo = mock(SystemSettingRepository.class);
+        when(settingRepo.findById(anyString())).thenReturn(Optional.empty());
+
+        authService = new AuthService(
+                refreshTokenRepo,
+                mock(AppealRepository.class),
+                jwtUtil,
+                mailboxService,
+                sessionService,
+                userService,
+                userRepo,
+                mailAccountRepo,
+                mock(PasswordResetTokenRepository.class),
+                mailSender,
+                mock(BusinessProfileRepository.class),
+                mock(ExternalAppSessionRepository.class),
+                mock(SimpMessagingTemplate.class)
+        );
+
+        AuthController authController = new AuthController(
+                userService,
+                mailboxService,
+                jwtUtil,
+                sessionService,
+                authService,
+                mock(TwoFactorService.class),
+                settingRepo,
+                mock(BusinessProfileRepository.class),
+                userRepo
+        );
+
+        mockMvc = MockMvcBuilders.standaloneSetup(authController)
+                .setControllerAdvice(new GlobalExceptionHandler())
+                .build();
+    }
+
+    @Test
+    @DisplayName("Full HTTP login, refresh, and mailbox isolation flow works for existing and newly registered users")
+    void testEndToEndLoginRefreshAndIsolation() throws Exception {
+        // 1. Seed an existing account using Dovecot {BLF-CRYPT}-prefixed hash
+        User existing = new User();
+        existing.setUsername("existing.alpha");
+        existing.setEmail("existing.alpha@bnxmail.com");
+        existing.setPassword("{BLF-CRYPT}" + passwordEncoder.encode("AlphaSecret1!"));
+        existing.setAccountType(AccountType.PUBLIC);
+        existing.setActive(true);
+        existing.setTwoFactorEnabled(false);
+        existing.setWelcomeEmailSent(true);
+        User savedExisting = saveUser(existing);
+
+        CreateEmailRequest existingBoxReq = new CreateEmailRequest();
+        existingBoxReq.setEmailName("existing.alpha");
+        existingBoxReq.setIsPrimary(true);
+        mailboxService.createCustomEmail(savedExisting, existingBoxReq, "AlphaSecret1!", "bnxmail.com");
+
+        // 2. Register a brand-new personal account and provision its mailbox
+        RegisterRequest registerReq = new RegisterRequest();
+        registerReq.setUsername("newuser.beta");
+        registerReq.setPassword("BetaSecret2!");
+        registerReq.setMode("PERSONAL");
+        registerReq.setFirstName("New");
+        registerReq.setLastName("Beta");
+        registerReq.setDob(LocalDate.of(1995, 5, 10));
+        registerReq.setPhoneNumber("+15551234567");
+        User registeredNew = userService.createUser(registerReq);
+
+        CreateEmailRequest newBoxReq = new CreateEmailRequest();
+        newBoxReq.setEmailName("newuser.beta");
+        newBoxReq.setIsPrimary(true);
+        mailboxService.createCustomEmail(registeredNew, newBoxReq, "BetaSecret2!", "bnxmail.com");
+
+        // 3. Wrong password & unknown account MUST return 400 Invalid credentials
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "newuser.beta@bnxmail.com",
+                                "password", "WrongPassword!"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.message").value("Invalid credentials"));
+
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "nobody@bnxmail.com",
+                                "password", "BetaSecret2!"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.success").value(false))
+                .andExpect(jsonPath("$.message").value("Invalid credentials"));
+
+        // 4. Existing user logs in (even with leading/trailing spaces & mixed case)
+        MvcResult existingLoginResult = mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "  Existing.Alpha@BnxMail.com ",
+                                "password", "AlphaSecret1!"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andReturn();
+
+        JsonNode existingData = objectMapper.readTree(existingLoginResult.getResponse().getContentAsString()).get("data");
+        assertEquals(savedExisting.getId(), existingData.get("userId").asLong());
+        assertEquals("existing.alpha@bnxmail.com", existingData.get("email").asText());
+        String existingAccess = existingData.get("accessToken").asText();
+        String existingRefresh = existingData.get("refreshToken").asText();
+        assertEquals(savedExisting.getId(), jwtUtil.extractUserId(existingAccess));
+        assertEquals("existing.alpha@bnxmail.com", jwtUtil.extractEmail(existingAccess));
+
+        // 5. Newly registered user logs in with full email and then bare username
+        MvcResult newLoginResult = mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "newuser.beta@bnxmail.com",
+                                "password", "BetaSecret2!"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andReturn();
+
+        JsonNode newData = objectMapper.readTree(newLoginResult.getResponse().getContentAsString()).get("data");
+        assertEquals(registeredNew.getId(), newData.get("userId").asLong());
+        assertEquals("newuser.beta@bnxmail.com", newData.get("email").asText());
+        String newAccess = newData.get("accessToken").asText();
+        String newRefresh = newData.get("refreshToken").asText();
+        assertEquals(registeredNew.getId(), jwtUtil.extractUserId(newAccess));
+        assertEquals("newuser.beta@bnxmail.com", jwtUtil.extractEmail(newAccess));
+        assertNotEquals(existingRefresh, newRefresh);
+
+        // Bare username login also succeeds and resolves to the exact same account
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "newuser.beta",
+                                "password", "BetaSecret2!"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.userId").value(registeredNew.getId()))
+                .andExpect(jsonPath("$.data.email").value("newuser.beta@bnxmail.com"));
+
+        // 6. Token refresh keeps each account strictly isolated and resolves exact mailboxes
+        MvcResult refreshedExistingRes = mockMvc.perform(post("/api/auth/refresh")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("refreshToken", existingRefresh))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.userId").value(savedExisting.getId()))
+                .andExpect(jsonPath("$.data.email").value("existing.alpha@bnxmail.com"))
+                .andReturn();
+        String refreshedExistingAccess = objectMapper.readTree(refreshedExistingRes.getResponse().getContentAsString())
+                .get("data").get("accessToken").asText();
+        assertEquals(savedExisting.getId(), jwtUtil.extractUserId(refreshedExistingAccess));
+        assertEquals("existing.alpha@bnxmail.com", jwtUtil.extractEmail(refreshedExistingAccess));
+
+        MvcResult refreshedNewRes = mockMvc.perform(post("/api/auth/refresh")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("refreshToken", newRefresh))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.userId").value(registeredNew.getId()))
+                .andExpect(jsonPath("$.data.email").value("newuser.beta@bnxmail.com"))
+                .andReturn();
+        String refreshedNewAccess = objectMapper.readTree(refreshedNewRes.getResponse().getContentAsString())
+                .get("data").get("accessToken").asText();
+        assertEquals(registeredNew.getId(), jwtUtil.extractUserId(refreshedNewAccess));
+        assertEquals("newuser.beta@bnxmail.com", jwtUtil.extractEmail(refreshedNewAccess));
+
+        // 7. Claims validation rejects cross-account identity mixing
+        assertEquals(savedExisting.getId(),
+                userService.resolveUserFromClaims(savedExisting.getId(), jwtUtil.extractEmail(refreshedExistingAccess)).getId());
+        assertEquals(registeredNew.getId(),
+                userService.resolveUserFromClaims(registeredNew.getId(), jwtUtil.extractEmail(refreshedNewAccess)).getId());
+        assertThrows(com.btctech.mailapp.exception.MailException.class,
+                () -> userService.resolveUserFromClaims(registeredNew.getId(), "existing.alpha@bnxmail.com"));
+        assertEquals("existing.alpha@bnxmail.com", mailboxService.resolveMailboxEmail("existing.alpha@bnxmail.com"));
+        assertEquals("newuser.beta@bnxmail.com", mailboxService.resolveMailboxEmail("newuser.beta@bnxmail.com"));
+    }
+
+    private User saveUser(User u) {
+        if (u.getId() == null) {
+            u.setId(userIdSeq.getAndIncrement());
+        }
+        usersById.put(u.getId(), u);
+        return u;
+    }
+
+    private UserRepository createUserRepositoryProxy() {
+        return (UserRepository) Proxy.newProxyInstance(
+                UserRepository.class.getClassLoader(),
+                new Class<?>[]{UserRepository.class},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "save":
+                            return saveUser((User) args[0]);
+                        case "findById":
+                            return Optional.ofNullable(usersById.get((Long) args[0]));
+                        case "existsByUsername": {
+                            String uname = (String) args[0];
+                            return usersById.values().stream()
+                                    .anyMatch(u -> u.getUsername() != null && u.getUsername().equalsIgnoreCase(uname));
+                        }
+                        case "findByEmail":
+                        case "findByMailAccountEmailIgnoreCase": {
+                            String email = ((String) args[0]).trim();
+                            return mailAccountsById.values().stream()
+                                    .filter(m -> m.getEmail() != null && m.getEmail().equalsIgnoreCase(email))
+                                    .findFirst()
+                                    .flatMap(m -> Optional.ofNullable(usersById.get(m.getUserId())));
+                        }
+                        case "findFirstByEmailIgnoreCase": {
+                            String email = ((String) args[0]).trim();
+                            return usersById.values().stream()
+                                    .filter(u -> u.getEmail() != null && u.getEmail().equalsIgnoreCase(email))
+                                    .findFirst();
+                        }
+                        case "findByUsername":
+                        case "findByUsernameIgnoreCase": {
+                            String uname = ((String) args[0]).trim();
+                            return usersById.values().stream()
+                                    .filter(u -> u.getUsername() != null && u.getUsername().equalsIgnoreCase(uname))
+                                    .findFirst();
+                        }
+                        case "findByIdentifierIgnoreCase": {
+                            String id = ((String) args[0]).trim();
+                            return usersById.values().stream()
+                                    .filter(u -> (u.getEmail() != null && u.getEmail().equalsIgnoreCase(id))
+                                            || (u.getUsername() != null && u.getUsername().equalsIgnoreCase(id))
+                                            || (u.getRecoveryEmail() != null && u.getRecoveryEmail().equalsIgnoreCase(id)))
+                                    .toList();
+                        }
+                        case "findFirstByRecoveryEmailIgnoreCase": {
+                            String rec = ((String) args[0]).trim();
+                            return usersById.values().stream()
+                                    .filter(u -> u.getRecoveryEmail() != null && u.getRecoveryEmail().equalsIgnoreCase(rec))
+                                    .findFirst();
+                        }
+                        default:
+                            return null;
+                    }
+                }
+        );
+    }
+
+    private MailAccountRepository createMailAccountRepositoryProxy() {
+        return (MailAccountRepository) Proxy.newProxyInstance(
+                MailAccountRepository.class.getClassLoader(),
+                new Class<?>[]{MailAccountRepository.class},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "save": {
+                            MailAccount ma = (MailAccount) args[0];
+                            if (ma.getId() == null) {
+                                ma.setId(mailAccountIdSeq.getAndIncrement());
+                            }
+                            mailAccountsById.put(ma.getId(), ma);
+                            return ma;
+                        }
+                        case "findByUserId": {
+                            Long uid = (Long) args[0];
+                            return mailAccountsById.values().stream()
+                                    .filter(m -> uid.equals(m.getUserId()))
+                                    .toList();
+                        }
+                        case "findByUserIdAndIsPrimary": {
+                            Long uid = (Long) args[0];
+                            Boolean primary = (Boolean) args[1];
+                            return mailAccountsById.values().stream()
+                                    .filter(m -> uid.equals(m.getUserId()) && primary.equals(m.getIsPrimary()))
+                                    .findFirst();
+                        }
+                        case "findByEmail": {
+                            String email = ((String) args[0]).trim();
+                            return mailAccountsById.values().stream()
+                                    .filter(m -> m.getEmail() != null && m.getEmail().equalsIgnoreCase(email))
+                                    .findFirst();
+                        }
+                        case "existsByEmail": {
+                            String email = ((String) args[0]).trim();
+                            return mailAccountsById.values().stream()
+                                    .anyMatch(m -> m.getEmail() != null && m.getEmail().equalsIgnoreCase(email));
+                        }
+                        default:
+                            return null;
+                    }
+                }
+        );
+    }
+
+    private RefreshTokenRepository createRefreshTokenRepositoryProxy() {
+        return (RefreshTokenRepository) Proxy.newProxyInstance(
+                RefreshTokenRepository.class.getClassLoader(),
+                new Class<?>[]{RefreshTokenRepository.class},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "save": {
+                            RefreshToken rt = (RefreshToken) args[0];
+                            if (rt.getId() == null) {
+                                rt.setId(tokenIdSeq.getAndIncrement());
+                            }
+                            refreshTokens.put(rt.getToken(), rt);
+                            return rt;
+                        }
+                        case "findByToken":
+                            return Optional.ofNullable(refreshTokens.get((String) args[0]));
+                        case "findAllByUserAndRevokedFalse": {
+                            User u = (User) args[0];
+                            return refreshTokens.values().stream()
+                                    .filter(t -> t.getUser() != null && t.getUser().getId().equals(u.getId()) && !t.isRevoked())
+                                    .toList();
+                        }
+                        default:
+                            return null;
+                    }
+                }
+        );
+    }
+}

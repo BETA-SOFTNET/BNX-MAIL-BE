@@ -288,4 +288,125 @@ class UserServiceTest {
         assertEquals(22L, result.getUser().getId());
         assertEquals("accttwo123@bnxmail.com", result.getUser().getEmail());
     }
+
+    @Test
+    @DisplayName("14. authenticate matches secondary MailAccount password and case-insensitive Dovecot prefixes")
+    void testAuthenticate_MailboxPasswordAndDovecotPrefixes() {
+        org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder realEncoder =
+                new org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder();
+        UserService realUserService = new UserService(
+                userRepository,
+                realEncoder,
+                mailAccountRepository,
+                userSettingsRepository,
+                activityLogRepository,
+                Collections.emptyList(),
+                sessionService
+        );
+
+        String primaryHash = realEncoder.encode("PrimaryPass1!");
+        String secondaryHash = realEncoder.encode("SecondaryPass2!");
+
+        User owner = new User();
+        owner.setId(31L);
+        owner.setUsername("alice");
+        owner.setEmail("alice@bnxmail.com");
+        owner.setPassword("{blf-crypt}" + primaryHash);
+
+        MailAccount primaryBox = new MailAccount();
+        primaryBox.setId(301L);
+        primaryBox.setUserId(31L);
+        primaryBox.setEmail("alice@bnxmail.com");
+        primaryBox.setIsPrimary(true);
+        primaryBox.setActive(true);
+        primaryBox.setPassword("{BCRYPT}" + primaryHash);
+
+        MailAccount secondaryBox = new MailAccount();
+        secondaryBox.setId(302L);
+        secondaryBox.setUserId(31L);
+        secondaryBox.setEmail("alice.work@bnxmail.com");
+        secondaryBox.setIsPrimary(false);
+        secondaryBox.setActive(true);
+        secondaryBox.setPassword("{BLF-CRYPT}" + secondaryHash);
+
+        when(userRepository.findByEmail("alice.work@bnxmail.com")).thenReturn(Optional.of(owner));
+        when(userRepository.findByEmail("alice@bnxmail.com")).thenReturn(Optional.of(owner));
+        when(mailAccountRepository.findByUserId(31L)).thenReturn(List.of(primaryBox, secondaryBox));
+
+        UserService.LoginResult primaryRes = realUserService.authenticate("alice@bnxmail.com", "PrimaryPass1!");
+        assertEquals(31L, primaryRes.getUser().getId());
+
+        UserService.LoginResult secondaryRes = realUserService.authenticate("alice.work@bnxmail.com", "SecondaryPass2!");
+        assertEquals(31L, secondaryRes.getUser().getId());
+
+        // Secondary password must NOT unlock primary mailbox directly
+        MailException crossEx = assertThrows(MailException.class,
+                () -> realUserService.authenticate("alice@bnxmail.com", "SecondaryPass2!"));
+        assertEquals("Invalid credentials", crossEx.getMessage());
+    }
+
+    @Test
+    @DisplayName("15. authenticate handles custom Organization domain fallback without leaking external domains")
+    void testAuthenticate_CustomOrgDomainVsExternalDomain() {
+        com.btctech.mailapp.entity.Organization org = new com.btctech.mailapp.entity.Organization();
+        org.setId(5L);
+        org.setDomain("acme.com");
+
+        User bizUser = new User();
+        bizUser.setId(41L);
+        bizUser.setUsername("ceo");
+        bizUser.setEmail("ceo@bnxmail.com");
+        bizUser.setOrganization(org);
+        bizUser.setPassword("$2a$10$bizHash");
+
+        when(userRepository.findByEmail("ceo@acme.com")).thenReturn(Optional.empty());
+        when(userRepository.findByMailAccountEmailIgnoreCase("ceo@acme.com")).thenReturn(Optional.empty());
+        when(mailAccountRepository.findByEmail("ceo@acme.com")).thenReturn(Optional.empty());
+        when(userRepository.findFirstByEmailIgnoreCase("ceo@acme.com")).thenReturn(Optional.empty());
+        when(userRepository.findByUsername("ceo@acme.com")).thenReturn(Optional.empty());
+        when(userRepository.findByUsernameIgnoreCase("ceo")).thenReturn(Optional.of(bizUser));
+        when(userRepository.findByIdentifierIgnoreCase("ceo")).thenReturn(List.of(bizUser));
+        when(passwordEncoder.matches("BizSecret1!", "$2a$10$bizHash")).thenReturn(true);
+
+        UserService.LoginResult orgRes = userService.authenticate("ceo@acme.com", "BizSecret1!");
+        assertEquals(41L, orgRes.getUser().getId());
+
+        // External gmail domain must NOT match bizUser by usernamePart
+        when(userRepository.findByEmail("ceo@gmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findByMailAccountEmailIgnoreCase("ceo@gmail.com")).thenReturn(Optional.empty());
+        when(mailAccountRepository.findByEmail("ceo@gmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findFirstByEmailIgnoreCase("ceo@gmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findByUsername("ceo@gmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findByIdentifierIgnoreCase("ceo@gmail.com")).thenReturn(Collections.emptyList());
+        when(userRepository.findFirstByRecoveryEmailIgnoreCase("ceo@gmail.com")).thenReturn(Optional.empty());
+
+        MailException extEx = assertThrows(MailException.class,
+                () -> userService.authenticate("ceo@gmail.com", "BizSecret1!"));
+        assertEquals("Invalid credentials", extEx.getMessage());
+    }
+
+    @Test
+    @DisplayName("16. authenticate safely falls back when case-insensitive single-row query encounters duplicates")
+    void testAuthenticate_DuplicateUsernameCaseFallback() {
+        User u1 = new User();
+        u1.setId(51L);
+        u1.setUsername("Sam");
+        u1.setEmail("sam1@bnxmail.com");
+        u1.setPassword("$2a$10$hashSam1");
+
+        User u2 = new User();
+        u2.setId(52L);
+        u2.setUsername("sam");
+        u2.setEmail("sam2@bnxmail.com");
+        u2.setPassword("$2a$10$hashSam2");
+
+        when(userRepository.findByUsernameIgnoreCase("sam"))
+                .thenThrow(new org.springframework.dao.IncorrectResultSizeDataAccessException(1, 2));
+        when(userRepository.findByIdentifierIgnoreCase("sam")).thenReturn(List.of(u1, u2));
+        when(passwordEncoder.matches("SamTwoPass!", "$2a$10$hashSam1")).thenReturn(false);
+        when(passwordEncoder.matches("SamTwoPass!", "$2a$10$hashSam2")).thenReturn(true);
+
+        UserService.LoginResult res = userService.authenticate("sam", "SamTwoPass!");
+        assertEquals(52L, res.getUser().getId());
+    }
 }
