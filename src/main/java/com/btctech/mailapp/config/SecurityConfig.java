@@ -133,6 +133,8 @@ public class SecurityConfig {
             "https://cliks.beta-softnet.com",
             "https://www.cliks.beta-softnet.com",
             "http://cliks.beta-softnet.com",
+            "https://test-cliks.beta-softnet.com",
+            "http://test-cliks.beta-softnet.com",
             "https://cliksbusiness.com",
             "https://www.cliksbusiness.com",
             "http://cliksbusiness.com",

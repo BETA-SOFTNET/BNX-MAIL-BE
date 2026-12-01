@@ -37,6 +37,8 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         "https://www.b2auth.com",
         "https://b2auth.com",
         "https://cliks.beta-softnet.com",
+        "https://test-cliks.beta-softnet.com",
+        "http://test-cliks.beta-softnet.com",
         "https://cliksbusiness.com",
         "https://account.beta-softnet.com",
         "https://www.beta-softnet.com",
