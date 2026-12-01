@@ -257,4 +257,35 @@ class UserServiceTest {
                 () -> userService.resolveUserFromClaims(2L, "usera12345@bnxmail.com"));
         assertEquals("Token identity mismatch", mismatchEx.getMessage());
     }
+
+    @Test
+    @DisplayName("13. authenticate handles {BLF-CRYPT}-prefixed password hashes and shared recoveryEmail lookup")
+    void testAuthenticate_BlfCryptPrefixAndSharedRecoveryEmail() {
+        User user1 = new User();
+        user1.setId(21L);
+        user1.setUsername("acctone123");
+        user1.setEmail("acctone123@bnxmail.com");
+        user1.setRecoveryEmail("shared.recovery@gmail.com");
+        user1.setPassword("{BLF-CRYPT}$2a$10$hash1");
+
+        User user2 = new User();
+        user2.setId(22L);
+        user2.setUsername("accttwo123");
+        user2.setEmail("accttwo123@bnxmail.com");
+        user2.setRecoveryEmail("shared.recovery@gmail.com");
+        user2.setPassword("{BLF-CRYPT}$2a$10$hash2");
+
+        when(userRepository.findByEmail("shared.recovery@gmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findByMailAccountEmailIgnoreCase("shared.recovery@gmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findFirstByEmailIgnoreCase("shared.recovery@gmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findByUsername("shared.recovery@gmail.com")).thenReturn(Optional.empty());
+        when(userRepository.findByIdentifierIgnoreCase("shared.recovery@gmail.com")).thenReturn(List.of(user1, user2));
+        when(passwordEncoder.matches("PassTwo!", "$2a$10$hash1")).thenReturn(false);
+        when(passwordEncoder.matches("PassTwo!", "$2a$10$hash2")).thenReturn(true);
+
+        UserService.LoginResult result = userService.authenticate("shared.recovery@gmail.com", "PassTwo!");
+        assertNotNull(result);
+        assertEquals(22L, result.getUser().getId());
+        assertEquals("accttwo123@bnxmail.com", result.getUser().getEmail());
+    }
 }

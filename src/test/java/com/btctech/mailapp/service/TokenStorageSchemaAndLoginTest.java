@@ -171,6 +171,34 @@ class TokenStorageSchemaAndLoginTest {
         assertEquals(500, genericRes.getStatusCode().value());
         assertNotNull(genericRes.getBody());
         assertFalse(genericRes.getBody().getMessage().contains("jdbc:mysql"));
+
+        ResponseEntity<ApiResponse<Object>> badJsonRes = handler.handleUnreadableMessage(
+                new org.springframework.http.converter.HttpMessageNotReadableException(
+                        "JSON parse error", new org.springframework.mock.http.MockHttpInputMessage(new byte[0])));
+        assertEquals(400, badJsonRes.getStatusCode().value());
+        assertNotNull(badJsonRes.getBody());
+        assertEquals("Invalid request body format", badJsonRes.getBody().getMessage());
+    }
+
+    @Test
+    @DisplayName("LoginRequest accepts bare username and untrimmed email while rejecting blanks")
+    void testLoginRequestValidationAllowsUsernameAndUntrimmedEmail() {
+        jakarta.validation.Validator validator = jakarta.validation.Validation.buildDefaultValidatorFactory().getValidator();
+
+        LoginRequest usernameReq = new LoginRequest();
+        usernameReq.setEmail("johndoe123");
+        usernameReq.setPassword("Secret123!");
+        assertTrue(validator.validate(usernameReq).isEmpty());
+
+        LoginRequest spacedEmailReq = new LoginRequest();
+        spacedEmailReq.setEmail("  johndoe123@bnxmail.com  ");
+        spacedEmailReq.setPassword("Secret123!");
+        assertTrue(validator.validate(spacedEmailReq).isEmpty());
+
+        LoginRequest blankReq = new LoginRequest();
+        blankReq.setEmail("   ");
+        blankReq.setPassword("");
+        assertEquals(2, validator.validate(blankReq).size());
     }
 
     @Test

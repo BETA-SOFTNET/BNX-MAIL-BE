@@ -39,13 +39,13 @@ public class UserService {
     private final SessionService sessionService;
 
     @Autowired
-    public UserService(UserRepository userRepository, 
-                       PasswordEncoder passwordEncoder,
-                       MailAccountRepository mailAccountRepository,
-                       UserSettingsRepository userSettingsRepository,
-                       com.btctech.mailapp.repository.ActivityLogRepository activityLogRepository,
-                       List<RegistrationStrategy> strategies,
-                       SessionService sessionService) {
+    public UserService(UserRepository userRepository,
+            PasswordEncoder passwordEncoder,
+            MailAccountRepository mailAccountRepository,
+            UserSettingsRepository userSettingsRepository,
+            com.btctech.mailapp.repository.ActivityLogRepository activityLogRepository,
+            List<RegistrationStrategy> strategies,
+            SessionService sessionService) {
         this.userRepository = userRepository;
         this.passwordEncoder = passwordEncoder;
         this.mailAccountRepository = mailAccountRepository;
@@ -86,7 +86,7 @@ public class UserService {
                     } catch (org.springframework.dao.DataIntegrityViolationException e) {
                         log.warn("Settings already exist for user {} (race condition handled)", user.getEmail());
                         return userSettingsRepository.findByUserId(user.getId())
-                            .orElseThrow(() -> new MailException("Failed to retrieve or create user settings"));
+                                .orElseThrow(() -> new MailException("Failed to retrieve or create user settings"));
                     }
                 });
     }
@@ -97,46 +97,73 @@ public class UserService {
     @Transactional
     public UserSettings updateSettings(User user, UserSettings newSettings) {
         UserSettings existing = getSettings(user);
-        
+
         // Update User entity for recovery info (Sync phone number)
         if (newSettings.getPhoneNumber() != null) {
             existing.setPhoneNumber(newSettings.getPhoneNumber());
             user.setPhoneNumber(newSettings.getPhoneNumber());
             userRepository.save(user);
         }
-        
-        if (newSettings.getLocation() != null) existing.setLocation(newSettings.getLocation());
-        if (newSettings.getJobTitle() != null) existing.setJobTitle(newSettings.getJobTitle());
-        
-        if (newSettings.getInboxNotifications() != null) existing.setInboxNotifications(newSettings.getInboxNotifications());
-        if (newSettings.getSentNotifications() != null) existing.setSentNotifications(newSettings.getSentNotifications());
-        if (newSettings.getStarredNotifications() != null) existing.setStarredNotifications(newSettings.getStarredNotifications());
-        if (newSettings.getSnoozedNotifications() != null) existing.setSnoozedNotifications(newSettings.getSnoozedNotifications());
-        if (newSettings.getSoundEnabled() != null) existing.setSoundEnabled(newSettings.getSoundEnabled());
-        if (newSettings.getVibrationEnabled() != null) existing.setVibrationEnabled(newSettings.getVibrationEnabled());
-        if (newSettings.getQuietHoursEnabled() != null) existing.setQuietHoursEnabled(newSettings.getQuietHoursEnabled());
-        if (newSettings.getQuietHoursStart() != null) existing.setQuietHoursStart(newSettings.getQuietHoursStart());
-        if (newSettings.getQuietHoursEnd() != null) existing.setQuietHoursEnd(newSettings.getQuietHoursEnd());
-        
-        if (newSettings.getThemeMode() != null) existing.setThemeMode(newSettings.getThemeMode());
-        if (newSettings.getAccentColor() != null) existing.setAccentColor(newSettings.getAccentColor());
-        if (newSettings.getFontSize() != null) existing.setFontSize(newSettings.getFontSize());
-        if (newSettings.getDensity() != null) existing.setDensity(newSettings.getDensity());
-        if (newSettings.getWallpaper() != null) existing.setWallpaper(newSettings.getWallpaper());
-        if (newSettings.getUndoSendDelay() != null) existing.setUndoSendDelay(newSettings.getUndoSendDelay());
-        if (newSettings.getSpellingCheckEnabled() != null) existing.setSpellingCheckEnabled(newSettings.getSpellingCheckEnabled());
-        if (newSettings.getGrammarCheckEnabled() != null) existing.setGrammarCheckEnabled(newSettings.getGrammarCheckEnabled());
-        if (newSettings.getAutoCorrectEnabled() != null) existing.setAutoCorrectEnabled(newSettings.getAutoCorrectEnabled());
-        if (newSettings.getSmartComposeEnabled() != null) existing.setSmartComposeEnabled(newSettings.getSmartComposeEnabled());
-        
+
+        if (newSettings.getLocation() != null)
+            existing.setLocation(newSettings.getLocation());
+        if (newSettings.getJobTitle() != null)
+            existing.setJobTitle(newSettings.getJobTitle());
+
+        if (newSettings.getInboxNotifications() != null)
+            existing.setInboxNotifications(newSettings.getInboxNotifications());
+        if (newSettings.getSentNotifications() != null)
+            existing.setSentNotifications(newSettings.getSentNotifications());
+        if (newSettings.getStarredNotifications() != null)
+            existing.setStarredNotifications(newSettings.getStarredNotifications());
+        if (newSettings.getSnoozedNotifications() != null)
+            existing.setSnoozedNotifications(newSettings.getSnoozedNotifications());
+        if (newSettings.getSoundEnabled() != null)
+            existing.setSoundEnabled(newSettings.getSoundEnabled());
+        if (newSettings.getVibrationEnabled() != null)
+            existing.setVibrationEnabled(newSettings.getVibrationEnabled());
+        if (newSettings.getQuietHoursEnabled() != null)
+            existing.setQuietHoursEnabled(newSettings.getQuietHoursEnabled());
+        if (newSettings.getQuietHoursStart() != null)
+            existing.setQuietHoursStart(newSettings.getQuietHoursStart());
+        if (newSettings.getQuietHoursEnd() != null)
+            existing.setQuietHoursEnd(newSettings.getQuietHoursEnd());
+
+        if (newSettings.getThemeMode() != null)
+            existing.setThemeMode(newSettings.getThemeMode());
+        if (newSettings.getAccentColor() != null)
+            existing.setAccentColor(newSettings.getAccentColor());
+        if (newSettings.getFontSize() != null)
+            existing.setFontSize(newSettings.getFontSize());
+        if (newSettings.getDensity() != null)
+            existing.setDensity(newSettings.getDensity());
+        if (newSettings.getWallpaper() != null)
+            existing.setWallpaper(newSettings.getWallpaper());
+        if (newSettings.getUndoSendDelay() != null)
+            existing.setUndoSendDelay(newSettings.getUndoSendDelay());
+        if (newSettings.getSpellingCheckEnabled() != null)
+            existing.setSpellingCheckEnabled(newSettings.getSpellingCheckEnabled());
+        if (newSettings.getGrammarCheckEnabled() != null)
+            existing.setGrammarCheckEnabled(newSettings.getGrammarCheckEnabled());
+        if (newSettings.getAutoCorrectEnabled() != null)
+            existing.setAutoCorrectEnabled(newSettings.getAutoCorrectEnabled());
+        if (newSettings.getSmartComposeEnabled() != null)
+            existing.setSmartComposeEnabled(newSettings.getSmartComposeEnabled());
+
         // Maintain 2FA synchronization strictly from the authoritative User entity
         existing.setTwoFactorEnabled(Boolean.TRUE.equals(user.getTwoFactorEnabled()));
-        if (newSettings.getBiometricsEnabled() != null) existing.setBiometricsEnabled(newSettings.getBiometricsEnabled());
-        if (newSettings.getLanguage() != null) existing.setLanguage(newSettings.getLanguage());
-        if (newSettings.getReadingPaneMode() != null) existing.setReadingPaneMode(newSettings.getReadingPaneMode());
-        if (newSettings.getFontFamily() != null) existing.setFontFamily(newSettings.getFontFamily());
-        if (newSettings.getTextStyleFontSize() != null) existing.setTextStyleFontSize(newSettings.getTextStyleFontSize());
-        if (newSettings.getTextColor() != null) existing.setTextColor(newSettings.getTextColor());
+        if (newSettings.getBiometricsEnabled() != null)
+            existing.setBiometricsEnabled(newSettings.getBiometricsEnabled());
+        if (newSettings.getLanguage() != null)
+            existing.setLanguage(newSettings.getLanguage());
+        if (newSettings.getReadingPaneMode() != null)
+            existing.setReadingPaneMode(newSettings.getReadingPaneMode());
+        if (newSettings.getFontFamily() != null)
+            existing.setFontFamily(newSettings.getFontFamily());
+        if (newSettings.getTextStyleFontSize() != null)
+            existing.setTextStyleFontSize(newSettings.getTextStyleFontSize());
+        if (newSettings.getTextColor() != null)
+            existing.setTextColor(newSettings.getTextColor());
         if (newSettings.getCasboxAccepted() != null) {
             if (existing.getCasboxAccepted() == null) {
                 existing.setCasboxAccepted(new java.util.ArrayList<>());
@@ -144,12 +171,13 @@ public class UserService {
             existing.getCasboxAccepted().clear();
             existing.getCasboxAccepted().addAll(newSettings.getCasboxAccepted());
         }
-        
+
         return userSettingsRepository.save(existing);
     }
 
     /**
-     * Reset ONLY the wallpaper preference to the application's default value for the user.
+     * Reset ONLY the wallpaper preference to the application's default value for
+     * the user.
      */
     @Transactional
     public UserSettings resetWallpaper(User user) {
@@ -278,8 +306,8 @@ public class UserService {
             throw new MailException("Invalid credentials");
         }
         String cleanEmail = email.trim();
-        String usernamePart = cleanEmail.contains("@") 
-                ? cleanEmail.substring(0, cleanEmail.indexOf('@')).trim() 
+        String usernamePart = cleanEmail.contains("@")
+                ? cleanEmail.substring(0, cleanEmail.indexOf('@')).trim()
                 : cleanEmail;
 
         log.info("[AUTH DIAGNOSTIC] Authenticating identifier: '{}', usernamePart: '{}'", cleanEmail, usernamePart);
@@ -291,29 +319,43 @@ public class UserService {
                 .or(() -> userRepository.findByMailAccountEmailIgnoreCase(cleanEmail))
                 .or(() -> userRepository.findFirstByEmailIgnoreCase(cleanEmail))
                 .or(() -> userRepository.findByUsername(cleanEmail))
-                .or(() -> allowUsernameFallback ? userRepository.findByUsernameIgnoreCase(usernamePart) : Optional.empty())
+                .or(() -> allowUsernameFallback ? userRepository.findByUsernameIgnoreCase(usernamePart)
+                        : Optional.empty())
                 .or(() -> allowUsernameFallback ? userRepository.findByUsername(usernamePart) : Optional.empty())
-                .or(() -> userRepository.findFirstByRecoveryEmailIgnoreCase(cleanEmail))
                 .orElse(null);
 
         if (user == null) {
-            log.warn("[AUTH DIAGNOSTIC] User lookup failed for identifier: '{}', usernamePart: '{}'", cleanEmail, usernamePart);
+            // Only fall back to recovery email when no direct email/mailbox/username owner exists.
+            // Check all users sharing that recovery email to avoid failing when multiple accounts share one recovery email.
+            List<User> recoveryCandidates = userRepository.findByIdentifierIgnoreCase(cleanEmail).stream()
+                    .filter(u -> u.getRecoveryEmail() != null && u.getRecoveryEmail().trim().equalsIgnoreCase(cleanEmail))
+                    .toList();
+            if (!recoveryCandidates.isEmpty()) {
+                user = recoveryCandidates.stream()
+                        .filter(candidate -> matchesStoredPassword(password, candidate.getPassword()))
+                        .findFirst()
+                        .orElse(recoveryCandidates.get(0));
+            } else {
+                user = userRepository.findFirstByRecoveryEmailIgnoreCase(cleanEmail).orElse(null);
+            }
+        }
+
+        if (user == null) {
+            log.warn("[AUTH DIAGNOSTIC] User lookup failed for identifier: '{}', usernamePart: '{}'", cleanEmail,
+                    usernamePart);
             throw new MailException("Invalid credentials");
         }
 
         log.info("[AUTH DIAGNOSTIC] User found: id={}, username='{}', email='{}', active={}, accountType={}",
                 user.getId(), user.getUsername(), user.getEmail(), user.getActive(), user.getAccountType());
 
-        boolean matches = passwordEncoder.matches(password, user.getPassword());
-        if (!matches && !password.equals(password.trim())) {
-            matches = passwordEncoder.matches(password.trim(), user.getPassword());
-        }
-        if (!matches) {
+        if (!matchesStoredPassword(password, user.getPassword())) {
             log.warn("[AUTH DIAGNOSTIC] Password verification failed for user id={}", user.getId());
             throw new MailException("Invalid credentials");
         }
 
-        // Auto-heal missing or legacy placeholder domain emails for newly or previously registered accounts
+        // Auto-heal missing or legacy placeholder domain emails for newly or previously
+        // registered accounts
         if (user.getEmail() == null || user.getEmail().trim().isEmpty() || user.getEmail().endsWith("@btctech.shop")) {
             user.setEmail(user.getUsername() + "@bnxmail.com");
             userRepository.save(user);
@@ -325,7 +367,8 @@ public class UserService {
             if (accounts != null) {
                 for (MailAccount ma : accounts) {
                     if (ma.getEmail() != null && ma.getEmail().endsWith("@btctech.shop")) {
-                        String healed = (ma.getEmailName() != null ? ma.getEmailName() : user.getUsername()) + "@bnxmail.com";
+                        String healed = (ma.getEmailName() != null ? ma.getEmailName() : user.getUsername())
+                                + "@bnxmail.com";
                         if (!mailAccountRepository.existsByEmail(healed)) {
                             ma.setEmail(healed);
                             mailAccountRepository.save(ma);
@@ -358,6 +401,27 @@ public class UserService {
 
         log.info("User authenticated: {}", email);
         return new LoginResult(user, autoUpgraded);
+    }
+
+    /**
+     * Verifies raw password against BCrypt hash, normalizing optional Dovecot/Spring prefixes
+     * such as {BLF-CRYPT} or {bcrypt} and whitespace edge cases.
+     */
+    private boolean matchesStoredPassword(String rawPassword, String storedHash) {
+        if (rawPassword == null || storedHash == null || storedHash.trim().isEmpty()) {
+            return false;
+        }
+        String normalizedHash = storedHash.trim();
+        if (normalizedHash.startsWith("{BLF-CRYPT}")) {
+            normalizedHash = normalizedHash.substring("{BLF-CRYPT}".length());
+        } else if (normalizedHash.startsWith("{bcrypt}")) {
+            normalizedHash = normalizedHash.substring("{bcrypt}".length());
+        }
+        if (passwordEncoder.matches(rawPassword, normalizedHash)) {
+            return true;
+        }
+        return !rawPassword.equals(rawPassword.trim())
+                && passwordEncoder.matches(rawPassword.trim(), normalizedHash);
     }
 
     /**
@@ -397,7 +461,8 @@ public class UserService {
                     cleanId = cleanId.substring(5).trim();
                 }
                 boolean matchesEmail = user.getEmail() != null && user.getEmail().trim().equalsIgnoreCase(cleanId);
-                boolean matchesUsername = user.getUsername() != null && user.getUsername().trim().equalsIgnoreCase(cleanId);
+                boolean matchesUsername = user.getUsername() != null
+                        && user.getUsername().trim().equalsIgnoreCase(cleanId);
                 boolean matchesMailbox = false;
                 if (!matchesEmail && !matchesUsername) {
                     List<MailAccount> mailboxes = mailAccountRepository.findByUserId(user.getId());
@@ -423,7 +488,8 @@ public class UserService {
 
     /**
      * Get user by email or username
-     * This handles cases where the identifier is a username, personal email, recovery email,
+     * This handles cases where the identifier is a username, personal email,
+     * recovery email,
      * or mail account address.
      */
     public User getUserByEmailOrUsername(String identifier) {
@@ -432,20 +498,24 @@ public class UserService {
         }
         String cleanId = identifier.trim();
 
-        // 1. Direct match on User.email, User.recoveryEmail, or User.username (case-insensitive)
+        // 1. Direct match on User.email, User.recoveryEmail, or User.username
+        // (case-insensitive)
         List<User> directMatches = userRepository.findByIdentifierIgnoreCase(cleanId);
         if (directMatches.isEmpty() && !cleanId.equals(cleanId.toLowerCase())) {
             directMatches = userRepository.findByIdentifierIgnoreCase(cleanId.toLowerCase());
         }
         if (!directMatches.isEmpty()) {
-            // Strictly prioritize primary email or username matches over recoveryEmail matches
+            // Strictly prioritize primary email or username matches over recoveryEmail
+            // matches
             for (User candidate : directMatches) {
                 if ((candidate.getEmail() != null && candidate.getEmail().trim().equalsIgnoreCase(cleanId))
-                        || (candidate.getUsername() != null && candidate.getUsername().trim().equalsIgnoreCase(cleanId))) {
+                        || (candidate.getUsername() != null
+                                && candidate.getUsername().trim().equalsIgnoreCase(cleanId))) {
                     return candidate;
                 }
             }
-            // Before returning a recoveryEmail-only match, check if a MailAccount explicitly owns this email
+            // Before returning a recoveryEmail-only match, check if a MailAccount
+            // explicitly owns this email
             Optional<User> maOwner = userRepository.findByMailAccountEmailIgnoreCase(cleanId);
             if (maOwner.isPresent()) {
                 return maOwner.get();
@@ -468,7 +538,8 @@ public class UserService {
             }
         }
 
-        // 4. If identifier contains '@', check if the username part matches User.username
+        // 4. If identifier contains '@', check if the username part matches
+        // User.username
         if (cleanId.contains("@")) {
             String usernamePart = cleanId.substring(0, cleanId.indexOf('@')).trim();
             if (!usernamePart.isEmpty()) {
@@ -488,32 +559,33 @@ public class UserService {
     @Transactional
     public void updateUserPassword(User user, String newPlainPassword) {
         log.info("Performing atomic password update for user: {}", user.getUsername());
-        
+
         // 1. Update User password (Hashed for Spring Auth)
         String userHash = passwordEncoder.encode(newPlainPassword);
         user.setPassword(userHash);
         userRepository.save(user);
-        
-        // 2. Update all associated MailAccount passwords (Hashed with {BLF-CRYPT} for Dovecot)
+
+        // 2. Update all associated MailAccount passwords (Hashed with {BLF-CRYPT} for
+        // Dovecot)
         String dovecotHash = "{BLF-CRYPT}" + userHash; // BCrypt hash is the same, just prefix it
-        
+
         List<MailAccount> accounts = mailAccountRepository.findByUserId(user.getId());
         for (MailAccount account : accounts) {
             log.debug("Updating mail account: {}", account.getEmail());
             account.setPassword(dovecotHash);
-            
+
             // 3. Store reversible encrypted password for background/app tasks (SMTP)
             try {
                 account.setEncryptedPassword(sessionService.encrypt(newPlainPassword));
             } catch (Exception e) {
                 log.error("Failed to encrypt SMTP password for account {}: {}", account.getEmail(), e.getMessage());
             }
-            
+
             mailAccountRepository.save(account);
         }
-        
-        log.info("✓ Atomic password update complete for {} ({} mailboxes updated)", 
-            user.getUsername(), accounts.size());
+
+        log.info("✓ Atomic password update complete for {} ({} mailboxes updated)",
+                user.getUsername(), accounts.size());
     }
 
     /**
@@ -551,11 +623,11 @@ public class UserService {
         child.setApproved(true);
         child.setApprovedBy(parent.getId());
         child.setApprovedAt(LocalDateTime.now());
-        
+
         User savedChild = userRepository.save(child);
-        
+
         log.info("✓ CHILD account approved: {} by parent: {}", savedChild.getUsername(), parent.getUsername());
-        
+
         return savedChild;
     }
 
@@ -564,11 +636,16 @@ public class UserService {
      */
     @Transactional
     public User updateProfile(User user, UserProfileDTO profileDto) {
-        if (profileDto.getFirstName() != null) user.setFirstName(profileDto.getFirstName());
-        if (profileDto.getLastName() != null) user.setLastName(profileDto.getLastName());
-        if (profileDto.getNickname() != null) user.setNickname(profileDto.getNickname());
-        if (profileDto.getDisplayName() != null) user.setDisplayName(profileDto.getDisplayName());
-        if (profileDto.getGender() != null) user.setGender(profileDto.getGender());
+        if (profileDto.getFirstName() != null)
+            user.setFirstName(profileDto.getFirstName());
+        if (profileDto.getLastName() != null)
+            user.setLastName(profileDto.getLastName());
+        if (profileDto.getNickname() != null)
+            user.setNickname(profileDto.getNickname());
+        if (profileDto.getDisplayName() != null)
+            user.setDisplayName(profileDto.getDisplayName());
+        if (profileDto.getGender() != null)
+            user.setGender(profileDto.getGender());
         if (profileDto.getDob() != null && !profileDto.getDob().trim().isEmpty()) {
             try {
                 user.setDob(LocalDate.parse(profileDto.getDob()));
@@ -583,12 +660,17 @@ public class UserService {
             settings.setPhoneNumber(profileDto.getPhoneNumber());
             userSettingsRepository.save(settings);
         }
-        if (profileDto.getRecoveryEmail() != null) user.setRecoveryEmail(profileDto.getRecoveryEmail());
-        if (profileDto.getHomeAddress() != null) user.setHomeAddress(profileDto.getHomeAddress());
-        if (profileDto.getWorkAddress() != null) user.setWorkAddress(profileDto.getWorkAddress());
-        if (profileDto.getOccupation() != null) user.setOccupation(profileDto.getOccupation());
-        if (profileDto.getBio() != null) user.setBio(profileDto.getBio());
-        
+        if (profileDto.getRecoveryEmail() != null)
+            user.setRecoveryEmail(profileDto.getRecoveryEmail());
+        if (profileDto.getHomeAddress() != null)
+            user.setHomeAddress(profileDto.getHomeAddress());
+        if (profileDto.getWorkAddress() != null)
+            user.setWorkAddress(profileDto.getWorkAddress());
+        if (profileDto.getOccupation() != null)
+            user.setOccupation(profileDto.getOccupation());
+        if (profileDto.getBio() != null)
+            user.setBio(profileDto.getBio());
+
         return userRepository.save(user);
     }
 }

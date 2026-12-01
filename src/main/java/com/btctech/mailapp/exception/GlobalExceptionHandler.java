@@ -60,6 +60,17 @@ public class GlobalExceptionHandler {
     }
 
     /**
+     * Handle malformed or unreadable JSON request bodies → 400 Bad Request
+     */
+    @ExceptionHandler(org.springframework.http.converter.HttpMessageNotReadableException.class)
+    public ResponseEntity<ApiResponse<Object>> handleUnreadableMessage(
+            org.springframework.http.converter.HttpMessageNotReadableException ex) {
+        log.warn("Malformed request payload: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
+                .body(ApiResponse.error("Invalid request body format"));
+    }
+
+    /**
      * Handle transaction commit and JPA rollback errors → 500 without exposing internal DB details
      */
     @ExceptionHandler(org.springframework.transaction.TransactionSystemException.class)
