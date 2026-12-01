@@ -74,11 +74,13 @@ class AuthenticationLoginFlowTest {
     private UserService userService;
     private MailboxService mailboxService;
     private AuthService authService;
+    private com.btctech.mailapp.service.MailReceiveService mailReceiveService;
 
     private final Map<Long, User> usersById = new ConcurrentHashMap<>();
     private final Map<Long, MailAccount> mailAccountsById = new ConcurrentHashMap<>();
     private final Map<String, RefreshToken> refreshTokens = new ConcurrentHashMap<>();
     private final Map<Long, String> activeSessionPasswords = new ConcurrentHashMap<>();
+    private final Map<String, String> tokenSessionPasswords = new ConcurrentHashMap<>();
     private final AtomicLong userIdSeq = new AtomicLong(100L);
     private final AtomicLong mailAccountIdSeq = new AtomicLong(1000L);
     private final AtomicLong tokenIdSeq = new AtomicLong(1L);
@@ -109,8 +111,10 @@ class AuthenticationLoginFlowTest {
             return raw != null && raw.startsWith("ENC:") ? raw.substring(4) : raw;
         });
         when(sessionService.getPasswordByUserId(anyLong())).thenAnswer(inv -> activeSessionPasswords.get((Long) inv.getArgument(0)));
+        when(sessionService.getPasswordFromSession(anyString())).thenAnswer(inv -> tokenSessionPasswords.get((String) inv.getArgument(0)));
         org.mockito.Mockito.doAnswer(inv -> {
             activeSessionPasswords.put((Long) inv.getArgument(0), (String) inv.getArgument(2));
+            tokenSessionPasswords.put((String) inv.getArgument(3), (String) inv.getArgument(2));
             return null;
         }).when(sessionService).createSession(anyLong(), anyLong(), anyString(), anyString());
 
@@ -164,7 +168,22 @@ class AuthenticationLoginFlowTest {
                 userRepo
         );
 
-        mockMvc = MockMvcBuilders.standaloneSetup(authController)
+        EmailManagementController emailController = new EmailManagementController(
+                mailboxService,
+                userService,
+                sessionService,
+                jwtUtil
+        );
+
+        mailReceiveService = mock(com.btctech.mailapp.service.MailReceiveService.class);
+        MailReceiveController mailReceiveController = new MailReceiveController(
+                mailReceiveService,
+                sessionService,
+                mock(com.btctech.mailapp.service.RecipientSuggestionService.class),
+                mailboxService
+        );
+
+        mockMvc = MockMvcBuilders.standaloneSetup(authController, emailController, mailReceiveController)
                 .setControllerAdvice(new GlobalExceptionHandler())
                 .build();
     }
@@ -304,6 +323,190 @@ class AuthenticationLoginFlowTest {
                 () -> userService.resolveUserFromClaims(registeredNew.getId(), "existing.alpha@bnxmail.com"));
         assertEquals("existing.alpha@bnxmail.com", mailboxService.resolveMailboxEmail("existing.alpha@bnxmail.com"));
         assertEquals("newuser.beta@bnxmail.com", mailboxService.resolveMailboxEmail("newuser.beta@bnxmail.com"));
+    }
+
+    @Test
+    @DisplayName("HTTP register -> createEmail -> logout -> login -> Inbox/Sent retrieval and mislinked/missing mailbox recovery")
+    void testRegistrationEndToEndWithMailboxAndRecovery() throws Exception {
+        // Seed existing User A with a primary mailbox
+        User existingA = new User();
+        existingA.setUsername("existingone123");
+        existingA.setEmail("existingone123@bnxmail.com");
+        existingA.setPassword(passwordEncoder.encode("ExistingPass1!"));
+        existingA.setAccountType(AccountType.PUBLIC);
+        existingA.setActive(true);
+        existingA.setTwoFactorEnabled(false);
+        existingA.setWelcomeEmailSent(true);
+        User savedExistingA = saveUser(existingA);
+
+        CreateEmailRequest boxAReq = new CreateEmailRequest();
+        boxAReq.setEmailName("existingone123");
+        boxAReq.setIsPrimary(true);
+        mailboxService.createCustomEmail(savedExistingA, boxAReq, "ExistingPass1!", "bnxmail.com");
+
+        // 1. Register brand-new account via HTTP POST /api/auth/register (mixed-case + spacing normalized)
+        MvcResult regRes = mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "mode", "PERSONAL",
+                                "username", "  FreshUser123  ",
+                                "password", "FreshPass!99",
+                                "firstName", "Fresh",
+                                "lastName", "Tester",
+                                "dob", "1996-03-14",
+                                "phoneNumber", "+15550001111"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.username").value("freshuser123"))
+                .andReturn();
+
+        JsonNode regData = objectMapper.readTree(regRes.getResponse().getContentAsString()).get("data");
+        long freshUserId = regData.get("userId").asLong();
+        String tempToken = regData.get("tempToken").asText();
+        assertNotNull(tempToken);
+
+        // 2. Provision mailbox via HTTP POST /api/emails/create using tempToken
+        mockMvc.perform(post("/api/emails/create")
+                        .header("Authorization", "Bearer " + tempToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "emailName", "FreshUser123",
+                                "password", "FreshPass!99"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.email").value("freshuser123@bnxmail.com"));
+
+        // 3. Log in with the newly registered account & password -> succeeds immediately
+        MvcResult freshLoginRes = mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "freshuser123@bnxmail.com",
+                                "password", "FreshPass!99"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.data.userId").value(freshUserId))
+                .andExpect(jsonPath("$.data.email").value("freshuser123@bnxmail.com"))
+                .andReturn();
+
+        JsonNode freshLoginData = objectMapper.readTree(freshLoginRes.getResponse().getContentAsString()).get("data");
+        String freshAccess = freshLoginData.get("accessToken").asText();
+        String freshRefresh = freshLoginData.get("refreshToken").asText();
+
+        // Logout then re-login
+        mockMvc.perform(post("/api/auth/logout")
+                        .header("Authorization", "Bearer " + freshAccess)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("refreshToken", freshRefresh))))
+                .andExpect(status().isOk());
+
+        MvcResult reloginRes = mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "freshuser123@bnxmail.com",
+                                "password", "FreshPass!99"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.userId").value(freshUserId))
+                .andReturn();
+        String reloginAccess = objectMapper.readTree(reloginRes.getResponse().getContentAsString())
+                .get("data").get("accessToken").asText();
+
+        // 4. Verify Inbox & Sent retrieval for newly registered account uses only its own mailbox
+        when(mailReceiveService.getInbox("freshuser123@bnxmail.com", "FreshPass!99", 1, 20))
+                .thenReturn(com.btctech.mailapp.dto.FolderResult.builder()
+                        .totalCount(1).unreadCount(1).emails(List.of()).build());
+        when(mailReceiveService.getSent("freshuser123@bnxmail.com", "FreshPass!99", 1, 20))
+                .thenReturn(com.btctech.mailapp.dto.FolderResult.builder()
+                        .totalCount(0).unreadCount(0).emails(List.of()).build());
+
+        org.springframework.security.core.Authentication freshAuth =
+                new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                        "freshuser123@bnxmail.com", null, List.of());
+
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/mail/inbox?page=1&limit=20")
+                        .header("Authorization", "Bearer " + reloginAccess)
+                        .principal(freshAuth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.email").value("freshuser123@bnxmail.com"))
+                .andExpect(jsonPath("$.data.totalCount").value(1));
+
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/mail/sent?page=1&limit=20")
+                        .header("Authorization", "Bearer " + reloginAccess)
+                        .principal(freshAuth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.email").value("freshuser123@bnxmail.com"));
+
+        // 5. Recovery Scenario A: Previously inaccessible new User B whose MailAccount was mislinked to User A
+        User stuckUserB = new User();
+        stuckUserB.setUsername("stucknew999");
+        stuckUserB.setEmail("stucknew999@bnxmail.com");
+        stuckUserB.setPassword(passwordEncoder.encode("StuckPass!22"));
+        stuckUserB.setAccountType(AccountType.PUBLIC);
+        stuckUserB.setActive(true);
+        stuckUserB.setTwoFactorEnabled(false);
+        User savedStuckB = saveUser(stuckUserB);
+
+        // Simulate earlier FE tempToken overwrite bug: MailAccount created under savedExistingA instead of savedStuckB
+        MailAccount mislinkedBox = new MailAccount();
+        mislinkedBox.setId(mailAccountIdSeq.getAndIncrement());
+        mislinkedBox.setUserId(savedExistingA.getId());
+        mislinkedBox.setDomainId(1L);
+        mislinkedBox.setEmailName("stucknew999");
+        mislinkedBox.setEmail("stucknew999@bnxmail.com");
+        mislinkedBox.setMaildirPath(tempMailRoot.toAbsolutePath() + "/bnxmail.com/stucknew999");
+        mislinkedBox.setPassword("{BLF-CRYPT}" + passwordEncoder.encode("ExistingPass1!"));
+        mislinkedBox.setIsPrimary(false);
+        mislinkedBox.setActive(true);
+        mailAccountsById.put(mislinkedBox.getId(), mislinkedBox);
+
+        // Wrong password for stucknew999 must still fail 400 Invalid credentials
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "stucknew999@bnxmail.com",
+                                "password", "ExistingPass1!"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Invalid credentials"));
+
+        // Correct password for stucknew999 succeeds and safely recovers MailAccount ownership to User B
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "stucknew999@bnxmail.com",
+                                "password", "StuckPass!22"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.userId").value(savedStuckB.getId()))
+                .andExpect(jsonPath("$.data.email").value("stucknew999@bnxmail.com"));
+        assertEquals(savedStuckB.getId(), mislinkedBox.getUserId());
+
+        // Existing User A still logs in cleanly with its own credentials
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "existingone123@bnxmail.com",
+                                "password", "ExistingPass1!"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.userId").value(savedExistingA.getId()));
+
+        // 6. Recovery Scenario B: Registered User C missing a MailAccount auto-provisions on login
+        User missingBoxUserC = new User();
+        missingBoxUserC.setUsername("missingbox123");
+        missingBoxUserC.setEmail("missingbox123@bnxmail.com");
+        missingBoxUserC.setPassword(passwordEncoder.encode("MissingPass!33"));
+        missingBoxUserC.setAccountType(AccountType.PUBLIC);
+        missingBoxUserC.setActive(true);
+        missingBoxUserC.setTwoFactorEnabled(false);
+        User savedC = saveUser(missingBoxUserC);
+
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "missingbox123@bnxmail.com",
+                                "password", "MissingPass!33"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.userId").value(savedC.getId()))
+                .andExpect(jsonPath("$.data.mailboxes[0].email").value("missingbox123@bnxmail.com"));
+        assertEquals("freshuser123@bnxmail.com", mailboxService.resolveMailboxEmail("freshuser123@bnxmail.com"));
+        assertNotNull(freshAccess);
     }
 
     private User saveUser(User u) {

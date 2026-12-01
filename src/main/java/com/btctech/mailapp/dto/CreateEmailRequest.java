@@ -13,6 +13,10 @@ public class CreateEmailRequest {
     @Pattern(regexp = "^[a-z0-9._-]+$", 
              message = "Email name can only contain lowercase letters, numbers, dots, hyphens and underscores")
     private String emailName;
+
+    public void setEmailName(String emailName) {
+        this.emailName = emailName != null ? emailName.trim().toLowerCase(java.util.Locale.ROOT) : null;
+    }
     
     // Optional: If not provided, the password from Step 1 registration will be used.
     @Size(min = 8, message = "Password must be at least 8 characters")

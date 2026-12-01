@@ -44,22 +44,28 @@ public class AuthController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> register(
             @Valid @RequestBody RegisterRequest request) {
 
+        if (request.getUsername() != null) {
+            request.setUsername(request.getUsername().trim().toLowerCase(java.util.Locale.ROOT));
+        }
         log.info("Registration request for username: {}", request.getUsername());
 
         SystemSetting pauseSetting = systemSettingRepository.findById("registration_paused").orElse(null);
         if (pauseSetting != null && "true".equalsIgnoreCase(pauseSetting.getSettingValue())) {
-            return ResponseEntity.status(503).body(ApiResponse.error("Registration is currently paused by the administrator."));
+            return ResponseEntity.status(503)
+                    .body(ApiResponse.error("Registration is currently paused by the administrator."));
         }
 
         if ("PERSONAL".equalsIgnoreCase(request.getMode()) || "CHILD".equalsIgnoreCase(request.getMode())) {
             String username = request.getUsername();
             if (username == null || username.length() < 10) {
-                return ResponseEntity.badRequest().body(ApiResponse.error("Email handle must be exactly 10 characters long."));
+                return ResponseEntity.badRequest()
+                        .body(ApiResponse.error("Email handle must be exactly 10 characters long."));
             }
             long digits = username.chars().filter(Character::isDigit).count();
             long letters = username.chars().filter(Character::isLetter).count();
             if (digits < 3 || letters < 7) {
-                return ResponseEntity.badRequest().body(ApiResponse.error("Email handle must contain exactly 7 letters and 3 numbers."));
+                return ResponseEntity.badRequest()
+                        .body(ApiResponse.error("Email handle must contain exactly 7 letters and 3 numbers."));
             }
         }
 
@@ -76,9 +82,10 @@ public class AuthController {
         data.put("accountType", user.getAccountType());
         data.put("organizationId", user.getOrganization() != null ? user.getOrganization().getId() : null);
         data.put("tempToken", tempToken);
-        data.put("message", "Registration successful! " + 
-                (user.getAccountType().equals(com.btctech.mailapp.entity.AccountType.BUSINESS) ? 
-                        "Now initialize your domain verification." : "Now create your email address."));
+        data.put("message", "Registration successful! " +
+                (user.getAccountType().equals(com.btctech.mailapp.entity.AccountType.BUSINESS)
+                        ? "Now initialize your domain verification."
+                        : "Now create your email address."));
 
         return ResponseEntity.ok(
                 ApiResponse.success(data, "User registered successfully"));
@@ -90,13 +97,15 @@ public class AuthController {
         log.info("Publicly fetching active GSTINs for PAN: {}", pan);
         try {
             // Using VerificationService to fetch GSTINs
-            java.util.List<com.btctech.mailapp.dto.cashfree.GstinData> activeGstins = 
-                com.btctech.mailapp.service.VerificationService.class.cast(
-                    org.springframework.web.context.support.WebApplicationContextUtils.getRequiredWebApplicationContext(
-                        ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder.currentRequestAttributes()).getRequest().getServletContext()
-                    ).getBean(com.btctech.mailapp.service.VerificationService.class)
-                ).fetchActiveGstins(pan);
-            
+            java.util.List<com.btctech.mailapp.dto.cashfree.GstinData> activeGstins = com.btctech.mailapp.service.VerificationService.class
+                    .cast(
+                            org.springframework.web.context.support.WebApplicationContextUtils
+                                    .getRequiredWebApplicationContext(
+                                            ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder
+                                                    .currentRequestAttributes()).getRequest().getServletContext())
+                                    .getBean(com.btctech.mailapp.service.VerificationService.class))
+                    .fetchActiveGstins(pan);
+
             return ResponseEntity.ok(ApiResponse.success(activeGstins, "Success"));
         } catch (Exception e) {
             log.error("Failed to fetch GSTINs: {}", e.getMessage(), e);
@@ -115,74 +124,88 @@ public class AuthController {
                 if (request.getGstin() == null || request.getGstin().trim().isEmpty()) {
                     return ResponseEntity.badRequest().body(ApiResponse.error("GSTIN is required"));
                 }
-                
+
                 // Fail fast if GSTIN already registered in business profile
                 if (businessProfileRepository.existsByGstin(request.getGstin())) {
-                    return ResponseEntity.badRequest().body(ApiResponse.error("This GSTIN is already verified with another business"));
+                    return ResponseEntity.badRequest()
+                            .body(ApiResponse.error("This GSTIN is already verified with another business"));
                 }
                 // Fail fast if GSTIN already registered in User table
-                com.btctech.mailapp.repository.UserRepository userRepository = 
-                    com.btctech.mailapp.repository.UserRepository.class.cast(
-                        org.springframework.web.context.support.WebApplicationContextUtils.getRequiredWebApplicationContext(
-                            ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder.currentRequestAttributes()).getRequest().getServletContext()
-                        ).getBean(com.btctech.mailapp.repository.UserRepository.class)
-                    );
+                com.btctech.mailapp.repository.UserRepository userRepository = com.btctech.mailapp.repository.UserRepository.class
+                        .cast(
+                                org.springframework.web.context.support.WebApplicationContextUtils
+                                        .getRequiredWebApplicationContext(
+                                                ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder
+                                                        .currentRequestAttributes()).getRequest().getServletContext())
+                                        .getBean(com.btctech.mailapp.repository.UserRepository.class));
                 if (userRepository.findByGstin(request.getGstin()).isPresent()) {
-                    return ResponseEntity.badRequest().body(ApiResponse.error("This GSTIN is already registered to another account"));
+                    return ResponseEntity.badRequest()
+                            .body(ApiResponse.error("This GSTIN is already registered to another account"));
                 }
-                
+
                 // Fetch GSTIN details via Masters India API
-                com.btctech.mailapp.service.MastersIndiaGstService mastersIndiaGstService = 
-                        com.btctech.mailapp.service.MastersIndiaGstService.class.cast(
-                                org.springframework.web.context.support.WebApplicationContextUtils.getRequiredWebApplicationContext(
-                                    ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder.currentRequestAttributes()).getRequest().getServletContext()
-                                ).getBean(com.btctech.mailapp.service.MastersIndiaGstService.class)
-                        );
-                
-                com.btctech.mailapp.dto.mastersindia.MastersIndiaGstResponse gstinResponse = mastersIndiaGstService.verifyGstin(request.getGstin());
-                
-                if (gstinResponse != null && gstinResponse.getData() != null && "Active".equalsIgnoreCase(gstinResponse.getData().getSts())) {
+                com.btctech.mailapp.service.MastersIndiaGstService mastersIndiaGstService = com.btctech.mailapp.service.MastersIndiaGstService.class
+                        .cast(
+                                org.springframework.web.context.support.WebApplicationContextUtils
+                                        .getRequiredWebApplicationContext(
+                                                ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder
+                                                        .currentRequestAttributes()).getRequest().getServletContext())
+                                        .getBean(com.btctech.mailapp.service.MastersIndiaGstService.class));
+
+                com.btctech.mailapp.dto.mastersindia.MastersIndiaGstResponse gstinResponse = mastersIndiaGstService
+                        .verifyGstin(request.getGstin());
+
+                if (gstinResponse != null && gstinResponse.getData() != null
+                        && "Active".equalsIgnoreCase(gstinResponse.getData().getSts())) {
                     return ResponseEntity.ok(ApiResponse.success(gstinResponse, "GSTIN verified successfully"));
                 } else {
-                    return ResponseEntity.badRequest().body(ApiResponse.error("Failed to verify GSTIN or GSTIN is invalid/inactive"));
+                    return ResponseEntity.badRequest()
+                            .body(ApiResponse.error("Failed to verify GSTIN or GSTIN is invalid/inactive"));
                 }
             } else if ("LARGE_BUSINESS".equalsIgnoreCase(request.getType())) {
                 if (request.getPan() == null || request.getGstin() == null) {
                     return ResponseEntity.badRequest().body(ApiResponse.error("PAN and GSTIN are required"));
                 }
-                
+
                 // Fail fast if GSTIN already registered in business profile
                 if (businessProfileRepository.existsByGstin(request.getGstin())) {
-                    return ResponseEntity.badRequest().body(ApiResponse.error("This GSTIN is already verified with another business"));
+                    return ResponseEntity.badRequest()
+                            .body(ApiResponse.error("This GSTIN is already verified with another business"));
                 }
-                com.btctech.mailapp.repository.UserRepository userRepository = 
-                    com.btctech.mailapp.repository.UserRepository.class.cast(
-                        org.springframework.web.context.support.WebApplicationContextUtils.getRequiredWebApplicationContext(
-                            ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder.currentRequestAttributes()).getRequest().getServletContext()
-                        ).getBean(com.btctech.mailapp.repository.UserRepository.class)
-                    );
+                com.btctech.mailapp.repository.UserRepository userRepository = com.btctech.mailapp.repository.UserRepository.class
+                        .cast(
+                                org.springframework.web.context.support.WebApplicationContextUtils
+                                        .getRequiredWebApplicationContext(
+                                                ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder
+                                                        .currentRequestAttributes()).getRequest().getServletContext())
+                                        .getBean(com.btctech.mailapp.repository.UserRepository.class));
                 if (userRepository.findByGstin(request.getGstin()).isPresent()) {
-                    return ResponseEntity.badRequest().body(ApiResponse.error("This GSTIN is already registered to another account"));
+                    return ResponseEntity.badRequest()
+                            .body(ApiResponse.error("This GSTIN is already registered to another account"));
                 }
-                
+
                 // Allow a strict test bypass if the sandbox is broken
                 if ("TESTPAN123".equals(request.getPan()) && "TESTGSTIN123456".equals(request.getGstin())) {
                     return ResponseEntity.ok(ApiResponse.success(null, "Business verified successfully (TEST BYPASS)"));
                 }
-                
-                com.btctech.mailapp.service.MastersIndiaGstService mastersIndiaGstService = 
-                        com.btctech.mailapp.service.MastersIndiaGstService.class.cast(
-                                org.springframework.web.context.support.WebApplicationContextUtils.getRequiredWebApplicationContext(
-                                    ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder.currentRequestAttributes()).getRequest().getServletContext()
-                                ).getBean(com.btctech.mailapp.service.MastersIndiaGstService.class)
-                        );
-                
-                com.btctech.mailapp.dto.mastersindia.MastersIndiaGstResponse gstinResponse = mastersIndiaGstService.verifyGstin(request.getGstin());
-                
-                if (gstinResponse != null && gstinResponse.getData() != null && "Active".equalsIgnoreCase(gstinResponse.getData().getSts())) {
+
+                com.btctech.mailapp.service.MastersIndiaGstService mastersIndiaGstService = com.btctech.mailapp.service.MastersIndiaGstService.class
+                        .cast(
+                                org.springframework.web.context.support.WebApplicationContextUtils
+                                        .getRequiredWebApplicationContext(
+                                                ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder
+                                                        .currentRequestAttributes()).getRequest().getServletContext())
+                                        .getBean(com.btctech.mailapp.service.MastersIndiaGstService.class));
+
+                com.btctech.mailapp.dto.mastersindia.MastersIndiaGstResponse gstinResponse = mastersIndiaGstService
+                        .verifyGstin(request.getGstin());
+
+                if (gstinResponse != null && gstinResponse.getData() != null
+                        && "Active".equalsIgnoreCase(gstinResponse.getData().getSts())) {
                     return ResponseEntity.ok(ApiResponse.success(gstinResponse, "Business verified successfully"));
                 } else {
-                    return ResponseEntity.badRequest().body(ApiResponse.error("Failed to verify GSTIN or GSTIN is invalid/inactive"));
+                    return ResponseEntity.badRequest()
+                            .body(ApiResponse.error("Failed to verify GSTIN or GSTIN is invalid/inactive"));
                 }
             } else {
                 return ResponseEntity.badRequest().body(ApiResponse.error("Invalid verification type"));
@@ -213,15 +236,16 @@ public class AuthController {
     @GetMapping("/system-status")
     public ResponseEntity<ApiResponse<Map<String, Boolean>>> getSystemStatus() {
         SystemSetting maintenanceSetting = systemSettingRepository.findById("maintenance_mode").orElse(null);
-        boolean isMaintenance = maintenanceSetting != null && "true".equalsIgnoreCase(maintenanceSetting.getSettingValue());
-        
+        boolean isMaintenance = maintenanceSetting != null
+                && "true".equalsIgnoreCase(maintenanceSetting.getSettingValue());
+
         SystemSetting pauseSetting = systemSettingRepository.findById("registration_paused").orElse(null);
         boolean registrationPaused = pauseSetting != null && "true".equalsIgnoreCase(pauseSetting.getSettingValue());
-        
+
         Map<String, Boolean> status = new HashMap<>();
         status.put("maintenanceMode", isMaintenance);
         status.put("registrationPaused", registrationPaused);
-        
+
         return ResponseEntity.ok(ApiResponse.success(status, "Status fetched"));
     }
 
@@ -232,14 +256,15 @@ public class AuthController {
     public ResponseEntity<ApiResponse<String>> submitAppeal(@RequestBody Map<String, String> payload) {
         String email = payload.get("email");
         String message = payload.get("message");
-        
+
         if (email == null || message == null || message.trim().isEmpty()) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Email and appeal message are required"));
         }
-        
+
         try {
             authService.submitAppeal(email, message);
-            return ResponseEntity.ok(ApiResponse.success("Appeal submitted", "Your appeal has been successfully submitted for review."));
+            return ResponseEntity.ok(
+                    ApiResponse.success("Appeal submitted", "Your appeal has been successfully submitted for review."));
         } catch (Exception e) {
             log.error("Failed to submit appeal: ", e);
             return ResponseEntity.badRequest().body(ApiResponse.error("Failed to submit appeal."));
@@ -261,12 +286,14 @@ public class AuthController {
         if (maintenanceSetting != null && "true".equalsIgnoreCase(maintenanceSetting.getSettingValue())) {
             // Check if user is admin trying to login
             if (!request.getEmail().contains("admin")) { // Simple fallback, ideally check role
-                return ResponseEntity.status(503).body(ApiResponse.error("Platform is currently in maintenance mode. Please try again later."));
+                return ResponseEntity.status(503)
+                        .body(ApiResponse.error("Platform is currently in maintenance mode. Please try again later."));
             }
         }
 
         // 1. Authenticate & Detect Upgrade
-        com.btctech.mailapp.service.UserService.LoginResult result = userService.authenticate(request.getEmail(), request.getPassword());
+        com.btctech.mailapp.service.UserService.LoginResult result = userService.authenticate(request.getEmail(),
+                request.getPassword());
         User user = result.getUser();
 
         // Mark existing user so they never receive duplicate welcome emails
@@ -281,7 +308,8 @@ public class AuthController {
             Map<String, Object> banData = new HashMap<>();
             banData.put("status", "ACCOUNT_SUSPENDED");
             banData.put("bannedEmail", request.getEmail());
-            return ResponseEntity.status(403).body(ApiResponse.error("Your account has been suspended due to abuse reports. Please submit an appeal.", banData));
+            return ResponseEntity.status(403).body(ApiResponse
+                    .error("Your account has been suspended due to abuse reports. Please submit an appeal.", banData));
         }
 
         // 2. Extract Metadata
@@ -289,7 +317,8 @@ public class AuthController {
         if (ipAddress == null || ipAddress.isEmpty()) {
             ipAddress = httpRequest.getRemoteAddr();
         } else {
-            // If there are multiple IPs (e.g., through multiple proxies), take the first one
+            // If there are multiple IPs (e.g., through multiple proxies), take the first
+            // one
             ipAddress = ipAddress.split(",")[0].trim();
         }
 
@@ -303,11 +332,12 @@ public class AuthController {
                 claims.put("purpose", "2fa_challenge");
             } catch (Exception e) {
                 log.error("Failed to encrypt password for 2FA token: {}", e.getMessage());
-                return ResponseEntity.internalServerError().body(ApiResponse.error("Internal server error during login"));
+                return ResponseEntity.internalServerError()
+                        .body(ApiResponse.error("Internal server error during login"));
             }
             // Generate temporary restricted challenge token
             String tempToken = jwtUtil.generateTokenWithClaims(claims, "2fa_" + request.getEmail());
-            
+
             Map<String, Object> challengeData = new HashMap<>();
             challengeData.put("status", "2FA_REQUIRED");
             challengeData.put("tempToken", tempToken);
@@ -323,12 +353,36 @@ public class AuthController {
         if (mailAccount == null) {
             try {
                 mailAccount = mailboxService.getMailAccountByEmail(request.getEmail().trim().toLowerCase());
-            } catch (Exception ignored) {}
+            } catch (Exception ignored) {
+            }
+        }
+        if (mailAccount == null && (userMailboxes == null || userMailboxes.isEmpty())) {
+            try {
+                String fallbackEmailName = (user.getUsername() != null && !user.getUsername().trim().isEmpty())
+                        ? user.getUsername().trim().toLowerCase(java.util.Locale.ROOT)
+                        : (user.getEmail() != null && user.getEmail().contains("@")
+                                ? user.getEmail().substring(0, user.getEmail().indexOf('@')).trim().toLowerCase(java.util.Locale.ROOT)
+                                : null);
+                if (fallbackEmailName != null && !fallbackEmailName.isEmpty()) {
+                    CreateEmailRequest autoCreateReq = new CreateEmailRequest();
+                    autoCreateReq.setEmailName(fallbackEmailName);
+                    autoCreateReq.setIsPrimary(true);
+                    String overrideDomain = (com.btctech.mailapp.entity.AccountType.BUSINESS.equals(user.getAccountType())
+                            && user.getOrganization() != null)
+                            ? user.getOrganization().getDomain()
+                            : null;
+                    mailAccount = mailboxService.createCustomEmail(user, autoCreateReq, request.getPassword(), overrideDomain);
+                    log.info("[AUTH DIAGNOSTIC] Auto-provisioned missing MailAccount {} for user {}", mailAccount.getEmail(), user.getUsername());
+                }
+            } catch (Exception ex) {
+                log.warn("[AUTH DIAGNOSTIC] Could not auto-provision missing MailAccount for user {}: {}", user.getUsername(), ex.getMessage());
+            }
         }
 
         String identifier = (mailAccount != null && mailAccount.getEmail() != null)
                 ? mailAccount.getEmail().trim().toLowerCase()
-                : (user.getEmail() != null && !user.getEmail().trim().isEmpty() ? user.getEmail().trim().toLowerCase() : user.getUsername().trim().toLowerCase());
+                : (user.getEmail() != null && !user.getEmail().trim().isEmpty() ? user.getEmail().trim().toLowerCase()
+                        : user.getUsername().trim().toLowerCase());
 
         // 5. Generate Dual Tokens with consistent identifier
         String accessToken = jwtUtil.generateTokenForUser(user, identifier);
@@ -339,8 +393,10 @@ public class AuthController {
             sessionService.createSession(user.getId(), mailAccount.getId(),
                     request.getPassword(), accessToken);
 
-            // 7. BACKFILL: Ensure MailAccount has an encrypted_password for Always-On sending & session recovery
-            if (mailAccount.getEncryptedPassword() == null || mailAccount.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
+            // 7. BACKFILL: Ensure MailAccount has an encrypted_password for Always-On
+            // sending & session recovery
+            if (mailAccount.getEncryptedPassword() == null
+                    || mailAccount.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
                 try {
                     mailAccount.setEncryptedPassword(sessionService.encrypt(request.getPassword()));
                     mailboxService.saveMailAccount(mailAccount);
@@ -352,7 +408,8 @@ public class AuthController {
         }
 
         // 8. Build Rich SaaS Response
-        com.btctech.mailapp.dto.LoginResponseData data = authService.buildLoginResponse(user, result.isAutoUpgraded(), accessToken, refreshToken);
+        com.btctech.mailapp.dto.LoginResponseData data = authService.buildLoginResponse(user, result.isAutoUpgraded(),
+                accessToken, refreshToken);
 
         return ResponseEntity.ok(
                 ApiResponse.success(data, "Login successful"));
@@ -362,11 +419,13 @@ public class AuthController {
      * Final STEP: Verify 2FA code (or single-use recovery code) and complete login
      */
     @PostMapping("/login/2fa")
-    public ResponseEntity<?> verifyLogin2fa(@RequestBody Map<String, String> body, jakarta.servlet.http.HttpServletRequest httpRequest) {
+    public ResponseEntity<?> verifyLogin2fa(@RequestBody Map<String, String> body,
+            jakarta.servlet.http.HttpServletRequest httpRequest) {
         String tempToken = body.get("tempToken");
         String code = body.get("code");
         if (tempToken == null || code == null || code.trim().isEmpty()) {
-            return ResponseEntity.badRequest().body(ApiResponse.error("Temporary token and verification code are required"));
+            return ResponseEntity.badRequest()
+                    .body(ApiResponse.error("Temporary token and verification code are required"));
         }
 
         String subject = null;
@@ -423,16 +482,19 @@ public class AuthController {
             if (mailAccount == null) {
                 try {
                     mailAccount = mailboxService.getMailAccountByEmail(email.trim().toLowerCase());
-                } catch (Exception ignored) {}
+                } catch (Exception ignored) {
+                }
             }
 
             String identifier = (mailAccount != null && mailAccount.getEmail() != null)
                     ? mailAccount.getEmail().trim().toLowerCase()
-                    : (user.getEmail() != null && !user.getEmail().trim().isEmpty() ? user.getEmail().trim().toLowerCase() : user.getUsername().trim().toLowerCase());
+                    : (user.getEmail() != null && !user.getEmail().trim().isEmpty()
+                            ? user.getEmail().trim().toLowerCase()
+                            : user.getUsername().trim().toLowerCase());
 
             String accessToken = jwtUtil.generateTokenForUser(user, identifier);
             String refreshToken = authService.createRefreshToken(user, ipAddress, userAgent);
-            
+
             try {
                 // Recover the password from the tempToken claims
                 io.jsonwebtoken.Claims claims = jwtUtil.extractAllClaims(tempToken);
@@ -443,20 +505,24 @@ public class AuthController {
                         sessionService.createSession(user.getId(), mailAccount.getId(), password, accessToken);
 
                         // Backfill encrypted password if needed
-                        if (mailAccount.getEncryptedPassword() == null || mailAccount.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
+                        if (mailAccount.getEncryptedPassword() == null
+                                || mailAccount.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
                             try {
                                 mailAccount.setEncryptedPassword(sessionService.encrypt(password));
                                 mailboxService.saveMailAccount(mailAccount);
-                            } catch (Exception ignored) {}
+                            } catch (Exception ignored) {
+                            }
                         }
                     }
                 }
             } catch (Exception e) {
                 log.error("Failed to recover password from 2FA token: {}", e.getMessage());
             }
-            
-            com.btctech.mailapp.dto.LoginResponseData data = authService.buildLoginResponse(user, false, accessToken, refreshToken);
-            log.info("[AUTH DIAGNOSTIC] ✓ 2FA Login success for user: {} | Token subject: {}", user.getUsername(), identifier);
+
+            com.btctech.mailapp.dto.LoginResponseData data = authService.buildLoginResponse(user, false, accessToken,
+                    refreshToken);
+            log.info("[AUTH DIAGNOSTIC] ✓ 2FA Login success for user: {} | Token subject: {}", user.getUsername(),
+                    identifier);
             return ResponseEntity.ok(ApiResponse.success(data, "Login successful"));
         } else {
             return ResponseEntity.badRequest().body(ApiResponse.error("Invalid 2FA code or recovery code"));
@@ -470,7 +536,7 @@ public class AuthController {
     public ResponseEntity<ApiResponse<java.util.List<com.btctech.mailapp.dto.SessionResponse>>> getSessions(
             @RequestHeader("Authorization") String authHeader,
             jakarta.servlet.http.HttpServletRequest httpRequest) {
-        
+
         String token = authHeader.substring(7);
         String email = jwtUtil.extractEmail(token);
         User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), email);
@@ -484,7 +550,8 @@ public class AuthController {
         String userAgent = httpRequest.getHeader("User-Agent");
 
         log.info("Fetching sessions for user: {}", user.getUsername());
-        java.util.List<com.btctech.mailapp.dto.SessionResponse> sessions = authService.getActiveSessions(user, ipAddress, userAgent);
+        java.util.List<com.btctech.mailapp.dto.SessionResponse> sessions = authService.getActiveSessions(user,
+                ipAddress, userAgent);
 
         return ResponseEntity.ok(
                 ApiResponse.success(sessions, "Sessions retrieved successfully"));
@@ -497,7 +564,7 @@ public class AuthController {
     public ResponseEntity<ApiResponse<Void>> revokeSession(
             @PathVariable Long sessionId,
             @RequestHeader("Authorization") String authHeader) {
-        
+
         String token = authHeader.substring(7);
         String email = jwtUtil.extractEmail(token);
         User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), email);
@@ -515,13 +582,13 @@ public class AuthController {
     @PostMapping("/refresh")
     public ResponseEntity<ApiResponse<com.btctech.mailapp.dto.LoginResponseData>> refresh(
             @Valid @RequestBody com.btctech.mailapp.dto.TokenRefreshRequest request) {
-        
+
         try {
             log.info("[AUTH DIAGNOSTIC] Token rotation/refresh request received");
             com.btctech.mailapp.dto.LoginResponseData data = authService.refreshToken(request);
-            log.info("[AUTH DIAGNOSTIC] ✓ Token refreshed successfully for user: {} | New token subject: {}", 
+            log.info("[AUTH DIAGNOSTIC] ✓ Token refreshed successfully for user: {} | New token subject: {}",
                     data.getUsername(), data.getEmail());
-            
+
             return ResponseEntity.ok(
                     ApiResponse.success(data, "Token refreshed successfully"));
         } catch (com.btctech.mailapp.exception.MailSecurityException e) {
@@ -546,7 +613,7 @@ public class AuthController {
     public ResponseEntity<ApiResponse<Void>> logout(
             @RequestHeader("Authorization") String authHeader,
             @Valid @RequestBody com.btctech.mailapp.dto.TokenRefreshRequest request) {
-        
+
         String accessToken = authHeader.substring(7);
         String refreshToken = request.getRefreshToken();
 
@@ -570,7 +637,7 @@ public class AuthController {
     public ResponseEntity<ApiResponse<Void>> changePassword(
             @RequestHeader("Authorization") String authHeader,
             @Valid @RequestBody ChangePasswordRequest request) {
-        
+
         String token = authHeader.substring(7);
         String email = jwtUtil.extractEmail(token);
         User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), email);
@@ -609,14 +676,19 @@ public class AuthController {
     }
 
     @PostMapping("/send-mobile-otp")
-    public ResponseEntity<ApiResponse<Void>> sendMobileOtp(@RequestBody(required = false) java.util.Map<String, Object> request) {
+    public ResponseEntity<ApiResponse<Void>> sendMobileOtp(
+            @RequestBody(required = false) java.util.Map<String, Object> request) {
         String mobile = null;
         if (request != null) {
             Object val = request.get("mobile");
-            if (val == null) val = request.get("mobileNumber");
-            if (val == null) val = request.get("phone");
-            if (val == null) val = request.get("phoneNumber");
-            if (val == null) val = request.get("contact");
+            if (val == null)
+                val = request.get("mobileNumber");
+            if (val == null)
+                val = request.get("phone");
+            if (val == null)
+                val = request.get("phoneNumber");
+            if (val == null)
+                val = request.get("contact");
             if (val != null) {
                 mobile = String.valueOf(val).trim();
             }
@@ -629,22 +701,29 @@ public class AuthController {
     }
 
     @PostMapping("/verify-mobile-otp")
-    public ResponseEntity<ApiResponse<Void>> verifyMobileOtp(@RequestBody(required = false) java.util.Map<String, Object> request) {
+    public ResponseEntity<ApiResponse<Void>> verifyMobileOtp(
+            @RequestBody(required = false) java.util.Map<String, Object> request) {
         String mobile = null;
         String otp = null;
         if (request != null) {
             Object mVal = request.get("mobile");
-            if (mVal == null) mVal = request.get("mobileNumber");
-            if (mVal == null) mVal = request.get("phone");
-            if (mVal == null) mVal = request.get("phoneNumber");
-            if (mVal == null) mVal = request.get("contact");
+            if (mVal == null)
+                mVal = request.get("mobileNumber");
+            if (mVal == null)
+                mVal = request.get("phone");
+            if (mVal == null)
+                mVal = request.get("phoneNumber");
+            if (mVal == null)
+                mVal = request.get("contact");
             if (mVal != null) {
                 mobile = String.valueOf(mVal).trim();
             }
 
             Object oVal = request.get("otp");
-            if (oVal == null) oVal = request.get("code");
-            if (oVal == null) oVal = request.get("verificationCode");
+            if (oVal == null)
+                oVal = request.get("code");
+            if (oVal == null)
+                oVal = request.get("verificationCode");
             if (oVal != null) {
                 otp = String.valueOf(oVal).trim();
             }
@@ -707,13 +786,14 @@ public class AuthController {
     @GetMapping("/sessions/external")
     public ResponseEntity<ApiResponse<java.util.List<com.btctech.mailapp.dto.ExternalSessionResponse>>> getExternalSessions(
             @RequestHeader("Authorization") String authHeader) {
-        
+
         String token = authHeader.substring(7);
         String email = jwtUtil.extractEmail(token);
         User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), email);
 
         log.info("Fetching external sessions for user: {}", user.getUsername());
-        java.util.List<com.btctech.mailapp.dto.ExternalSessionResponse> sessions = authService.getExternalSessions(user);
+        java.util.List<com.btctech.mailapp.dto.ExternalSessionResponse> sessions = authService
+                .getExternalSessions(user);
 
         return ResponseEntity.ok(
                 ApiResponse.success(sessions, "External sessions retrieved successfully"));
@@ -726,7 +806,7 @@ public class AuthController {
     public ResponseEntity<ApiResponse<Void>> revokeExternalSession(
             @PathVariable Long sessionId,
             @RequestHeader("Authorization") String authHeader) {
-        
+
         String token = authHeader.substring(7);
         String email = jwtUtil.extractEmail(token);
         User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), email);
@@ -744,7 +824,7 @@ public class AuthController {
     @PostMapping("/login/2fa/send-otp")
     public ResponseEntity<ApiResponse<Map<String, String>>> send2faRecoveryOtp(
             @RequestBody Map<String, String> request) {
-        
+
         String tempToken = request.get("tempToken");
         if (tempToken == null) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Missing temporary token"));
@@ -753,20 +833,21 @@ public class AuthController {
         try {
             String subject = jwtUtil.extractEmail(tempToken);
             String email = subject.startsWith("2fa_") ? subject.substring(4) : subject;
-            
+
             // Re-use SendOtpRequest DTO logic
             com.btctech.mailapp.dto.SendOtpRequest otpRequest = new com.btctech.mailapp.dto.SendOtpRequest();
             otpRequest.setIdentifier(email);
             otpRequest.setMethod("EMAIL");
-            
+
             authService.sendRecoveryOtp(otpRequest);
-            
+
             log.info("✓ 2FA recovery OTP sent to {}", email);
             return ResponseEntity.ok(ApiResponse.success(null, "Recovery code sent to your email"));
-            
+
         } catch (Exception e) {
             log.error("Failed to send 2FA recovery OTP: {}", e.getMessage());
-            return ResponseEntity.badRequest().body(ApiResponse.error("Failed to send recovery code: " + e.getMessage()));
+            return ResponseEntity.badRequest()
+                    .body(ApiResponse.error("Failed to send recovery code: " + e.getMessage()));
         }
     }
 
@@ -777,10 +858,10 @@ public class AuthController {
     public ResponseEntity<ApiResponse<LoginResponseData>> verify2faRecoveryOtp(
             @RequestBody Map<String, String> request,
             jakarta.servlet.http.HttpServletRequest httpRequest) {
-        
+
         String tempToken = request.get("tempToken");
         String otp = request.get("otp");
-        
+
         if (tempToken == null || otp == null) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Missing token or OTP"));
         }
@@ -788,11 +869,11 @@ public class AuthController {
         try {
             String subject = jwtUtil.extractEmail(tempToken);
             String email = subject.startsWith("2fa_") ? subject.substring(4) : subject;
-            
+
             // 1. Verify OTP
             authService.verifyOtp(email, otp);
             authService.consumeOtp(email, otp);
-            
+
             // 2. OTP is valid! Proceed with login (Bypass 2FA)
             User user = userService.getUserByEmailOrUsername(email);
 
@@ -805,13 +886,16 @@ public class AuthController {
             if (mailAccount == null) {
                 try {
                     mailAccount = mailboxService.getMailAccountByEmail(email.trim().toLowerCase());
-                } catch (Exception ignored) {}
+                } catch (Exception ignored) {
+                }
             }
 
             String identifier = (mailAccount != null && mailAccount.getEmail() != null)
                     ? mailAccount.getEmail().trim().toLowerCase()
-                    : (user.getEmail() != null && !user.getEmail().trim().isEmpty() ? user.getEmail().trim().toLowerCase() : user.getUsername().trim().toLowerCase());
-            
+                    : (user.getEmail() != null && !user.getEmail().trim().isEmpty()
+                            ? user.getEmail().trim().toLowerCase()
+                            : user.getUsername().trim().toLowerCase());
+
             // Standard login metadata extraction
             String ipAddress = httpRequest.getHeader("X-Forwarded-For");
             if (ipAddress == null || ipAddress.isEmpty()) {
@@ -839,9 +923,9 @@ public class AuthController {
 
             LoginResponseData data = authService.buildLoginResponse(user, false, accessToken, refreshToken);
             log.info("✓ User {} logged in via 2FA Email Recovery", email);
-            
+
             return ResponseEntity.ok(ApiResponse.success(data, "Login successful via recovery"));
-            
+
         } catch (Exception e) {
             log.error("2FA OTP verification failed: {}", e.getMessage());
             return ResponseEntity.badRequest().body(ApiResponse.error("Verification failed: " + e.getMessage()));

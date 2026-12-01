@@ -39,6 +39,9 @@ public class EmailManagementController {
             @RequestHeader("Authorization") String authHeader) {
 
         try {
+            if (request.getEmailName() != null) {
+                request.setEmailName(request.getEmailName().trim().toLowerCase(java.util.Locale.ROOT));
+            }
             // Extract token
             String token = authHeader.substring(7);
             String tokenSubject = jwtUtil.extractEmail(token);
