@@ -241,9 +241,52 @@ public class DatabaseTableInitializer implements CommandLineRunner {
                 // Ignore if columns already exist
             }
 
+            ensureVarcharColumnMinLength("refresh_tokens", "token", 768);
+            ensureVarcharColumnMinLength("user_sessions", "jwt_token", 768);
+
             log.info("Database tables contact_aliases, connections, processed_emails, chat_admins, system_label_settings, user_recovery_codes, important_emails, user_sender_activity, and read_receipts are verified and ready.");
         } catch (Exception e) {
             log.error("Could not automatically create/verify tables: {}", e.getMessage());
+        }
+    }
+
+    /**
+     * Safely and non-destructively widens legacy VARCHAR token columns so full JWTs never truncate.
+     * Existing rows, values, and UNIQUE constraints/indexes are preserved; larger or TEXT columns are untouched.
+     */
+    void ensureVarcharColumnMinLength(String tableName, String columnName, int minLength) {
+        if (tableName == null || columnName == null
+                || !tableName.matches("[a-zA-Z0-9_]+")
+                || !columnName.matches("[a-zA-Z0-9_]+")) {
+            return;
+        }
+        try {
+            java.util.List<java.util.Map<String, Object>> rows = jdbcTemplate.queryForList(
+                    "SELECT DATA_TYPE, CHARACTER_MAXIMUM_LENGTH FROM INFORMATION_SCHEMA.COLUMNS " +
+                    "WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? AND COLUMN_NAME = ?",
+                    tableName, columnName);
+            if (rows.isEmpty()) {
+                return;
+            }
+            java.util.Map<String, Object> col = rows.get(0);
+            Object dataTypeObj = col.containsKey("DATA_TYPE") ? col.get("DATA_TYPE") : col.get("data_type");
+            Object maxLenObj = col.containsKey("CHARACTER_MAXIMUM_LENGTH")
+                    ? col.get("CHARACTER_MAXIMUM_LENGTH")
+                    : col.get("character_maximum_length");
+            if (dataTypeObj == null || maxLenObj == null) {
+                return;
+            }
+            String dataType = dataTypeObj.toString().toLowerCase(java.util.Locale.ROOT);
+            long currentLength = ((Number) maxLenObj).longValue();
+            if ("varchar".equals(dataType) && currentLength < minLength) {
+                jdbcTemplate.execute(String.format(
+                        "ALTER TABLE %s MODIFY COLUMN %s VARCHAR(%d) NOT NULL",
+                        tableName, columnName, minLength));
+                log.info("Non-destructively widened {}.{} from VARCHAR({}) to VARCHAR({})",
+                        tableName, columnName, currentLength, minLength);
+            }
+        } catch (Exception e) {
+            log.warn("Could not verify/widen {}.{}: {}", tableName, columnName, e.getMessage());
         }
     }
 }
