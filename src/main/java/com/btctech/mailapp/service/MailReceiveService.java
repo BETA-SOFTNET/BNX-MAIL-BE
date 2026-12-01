@@ -222,29 +222,13 @@ public class MailReceiveService {
 
             if (messageCount == 0) return new FolderResult(new ArrayList<>(), 0, unreadCount);
 
-            int endIndex = messageCount - (page - 1) * limit;
-            int startIndex = Math.max(1, endIndex - limit + 1);
+            int safePage = Math.max(1, page);
+            int safeLimit = Math.max(1, limit);
+            int endIndex = messageCount - (safePage - 1) * safeLimit;
+            int startIndex = Math.max(1, endIndex - safeLimit + 1);
 
             if (endIndex < 1) {
                 return new FolderResult(new ArrayList<>(), messageCount, unreadCount);
-            }
-
-            Message[] messages = folder.getMessages(startIndex, endIndex);
-
-            // Pre-fetch all message headers, envelopes, flags, sizes, and UIDs in ONE bulk IMAP round-trip
-            try {
-                FetchProfile fp = new FetchProfile();
-                fp.add(FetchProfile.Item.ENVELOPE);
-                fp.add(FetchProfile.Item.FLAGS);
-                fp.add(FetchProfile.Item.CONTENT_INFO);
-                if (folder instanceof UIDFolder) {
-                    fp.add(UIDFolder.FetchProfileItem.UID);
-                }
-                fp.add("Message-ID");
-                fp.add("Date");
-                folder.fetch(messages, fp);
-            } catch (Exception fetchEx) {
-                log.debug("FetchProfile prefetch note for {}: {}", folderName, fetchEx.getMessage());
             }
 
             Map<String, LocalDateTime> blockedMap = new HashMap<>();
@@ -254,65 +238,13 @@ public class MailReceiveService {
                 );
             }
 
-            List<EmailDTO> emails = new ArrayList<>();
-            for (int i = messages.length - 1; i >= 0; i--) {
-                try {
-                    Message msg = messages[i];
-                    if (msg.isExpunged() || msg.isSet(Flags.Flag.DELETED)) {
-                        continue;
-                    }
-                    String subject = msg.getSubject();
-                    if (subject != null && subject.toLowerCase().contains("[colab#")) {
-                        continue;
-                    }
-                    if ("INBOX".equalsIgnoreCase(folderName) && !blockedMap.isEmpty()) {
-                        Address[] from = msg.getFrom();
-                        if (from != null && from.length > 0) {
-                            String cleanFrom = extractEmailAddress(from[0].toString());
-                            if (cleanFrom != null) {
-                                String cleanLower = cleanFrom.toLowerCase();
-                                if (blockedMap.containsKey(cleanLower)) {
-                                    LocalDateTime blockedAt = blockedMap.get(cleanLower);
-                                    java.util.Date sentDate = msg.getSentDate();
-                                    LocalDateTime msgTime = (sentDate != null) ?
-                                            sentDate.toInstant().atZone(ZoneId.systemDefault()).toLocalDateTime() :
-                                            LocalDateTime.now();
-                                    if (!msgTime.isBefore(blockedAt)) {
-                                        // Unsubscribed sender email: already processed or skipped from INBOX
-                                        continue;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    emails.add(convertToDTO(msg, uidFolder, email));
-                } catch (Exception e) {
-                    log.warn("Failed to parse message in {}: {}", folderName, e.getMessage());
-                }
-            }
+            List<EmailDTO> emails = fetchFolderMessages(folder, uidFolder, folderName, email, startIndex, endIndex, blockedMap);
 
             if ("Drafts".equalsIgnoreCase(folderName)) {
                 emails = deduplicateDrafts(emails);
             }
 
-            // Ensure emails are sorted chronologically descending by original date (newest first)
-            emails.sort((a, b) -> {
-                java.util.Date dateA = a.getReceivedDate() != null ? a.getReceivedDate() : a.getSentDate();
-                java.util.Date dateB = b.getReceivedDate() != null ? b.getReceivedDate() : b.getSentDate();
-                if (dateA == null && dateB == null) return 0;
-                if (dateA == null) return 1;
-                if (dateB == null) return -1;
-                int cmp = dateB.compareTo(dateA);
-                if (cmp != 0) return cmp;
-                if (a.getUid() != null && b.getUid() != null) {
-                    try {
-                        long uidA = Long.parseLong(a.getUid());
-                        long uidB = Long.parseLong(b.getUid());
-                        return Long.compare(uidB, uidA);
-                    } catch (Exception ignored) {}
-                }
-                return 0;
-            });
+            sortEmailsDescending(emails);
 
             return new FolderResult(emails, messageCount, unreadCount);
 
@@ -328,6 +260,94 @@ public class MailReceiveService {
         } finally {
             cleanup(store, folder);
         }
+    }
+
+    /**
+     * Fetches and converts an inclusive IMAP sequence range [startIndex, endIndex] newest-first.
+     */
+    private List<EmailDTO> fetchFolderMessages(
+            Folder folder,
+            UIDFolder uidFolder,
+            String folderName,
+            String email,
+            int startIndex,
+            int endIndex,
+            Map<String, LocalDateTime> blockedMap) throws MessagingException {
+        Message[] messages = folder.getMessages(startIndex, endIndex);
+
+        try {
+            FetchProfile fp = new FetchProfile();
+            fp.add(FetchProfile.Item.ENVELOPE);
+            fp.add(FetchProfile.Item.FLAGS);
+            fp.add(FetchProfile.Item.CONTENT_INFO);
+            if (uidFolder != null) {
+                fp.add(UIDFolder.FetchProfileItem.UID);
+            }
+            fp.add("Message-ID");
+            fp.add("Date");
+            folder.fetch(messages, fp);
+        } catch (Exception fetchEx) {
+            log.debug("FetchProfile prefetch note for {}: {}", folderName, fetchEx.getMessage());
+        }
+
+        List<EmailDTO> emails = new ArrayList<>();
+        for (int i = messages.length - 1; i >= 0; i--) {
+            try {
+                Message msg = messages[i];
+                if (msg.isExpunged() || msg.isSet(Flags.Flag.DELETED)) {
+                    continue;
+                }
+                String subject = msg.getSubject();
+                if (subject != null && subject.toLowerCase().contains("[colab#")) {
+                    continue;
+                }
+                if ("INBOX".equalsIgnoreCase(folderName) && blockedMap != null && !blockedMap.isEmpty()) {
+                    String fromRaw = safeExtractFromRaw(msg);
+                    String cleanFrom = fromRaw != null ? extractEmailAddress(fromRaw) : null;
+                    if (cleanFrom != null) {
+                        String cleanLower = cleanFrom.toLowerCase();
+                        if (blockedMap.containsKey(cleanLower)) {
+                            LocalDateTime blockedAt = blockedMap.get(cleanLower);
+                            java.util.Date sentDate = safeExtractSentDate(msg);
+                            LocalDateTime msgTime = (sentDate != null) ?
+                                    sentDate.toInstant().atZone(ZoneId.systemDefault()).toLocalDateTime() :
+                                    LocalDateTime.now();
+                            if (!msgTime.isBefore(blockedAt)) {
+                                continue;
+                            }
+                        }
+                    }
+                }
+                emails.add(convertToDTO(msg, uidFolder, email));
+            } catch (Exception e) {
+                log.warn("Failed to parse message in {}: {}", folderName, e.getMessage());
+            }
+        }
+        return emails;
+    }
+
+    /**
+     * Sorts EmailDTOs chronologically descending (newest first), using UID as tiebreaker.
+     */
+    private void sortEmailsDescending(List<EmailDTO> emails) {
+        if (emails == null || emails.size() <= 1) return;
+        emails.sort((a, b) -> {
+            java.util.Date dateA = a.getReceivedDate() != null ? a.getReceivedDate() : a.getSentDate();
+            java.util.Date dateB = b.getReceivedDate() != null ? b.getReceivedDate() : b.getSentDate();
+            if (dateA == null && dateB == null) return 0;
+            if (dateA == null) return 1;
+            if (dateB == null) return -1;
+            int cmp = dateB.compareTo(dateA);
+            if (cmp != 0) return cmp;
+            if (a.getUid() != null && b.getUid() != null) {
+                try {
+                    long uidA = Long.parseLong(a.getUid());
+                    long uidB = Long.parseLong(b.getUid());
+                    return Long.compare(uidB, uidA);
+                } catch (Exception ignored) {}
+            }
+            return 0;
+        });
     }
 
     public FolderResult getInbox(String email, String password, int page, int limit) {
@@ -594,7 +614,107 @@ public class MailReceiveService {
     }
 
     public FolderResult getSent(String email, String password, int page, int limit) {
-        return getEmailsFromFolder(email, password, "Sent", page, limit);
+        log.info("Fetching messages from Sent folders for: {}", email);
+        int safePage = Math.max(1, page);
+        int safeLimit = Math.max(1, limit);
+        Store store = null;
+
+        try {
+            store = connect(email, password);
+            List<String> sentFolderNames = resolveAllSentFolderNames(store);
+
+            List<String> nonEmptyFolders = new ArrayList<>();
+            for (String candidateName : sentFolderNames) {
+                try {
+                    Folder cand = store.getFolder(candidateName);
+                    if (cand.exists() && cand.getMessageCount() > 0) {
+                        nonEmptyFolders.add(candidateName);
+                    }
+                } catch (Exception ex) {
+                    log.debug("Could not inspect Sent folder '{}': {}", candidateName, ex.getMessage());
+                }
+            }
+
+            if (nonEmptyFolders.isEmpty()) {
+                return new FolderResult(new ArrayList<>(), 0, 0);
+            }
+
+            // Fast path: single non-empty Sent folder uses direct IMAP range pagination
+            if (nonEmptyFolders.size() == 1) {
+                Folder single = null;
+                try {
+                    String singleName = nonEmptyFolders.get(0);
+                    single = store.getFolder(singleName);
+                    single.open(Folder.READ_ONLY);
+                    int messageCount = single.getMessageCount();
+                    if (messageCount == 0) {
+                        return new FolderResult(new ArrayList<>(), 0, 0);
+                    }
+                    int endIndex = messageCount - (safePage - 1) * safeLimit;
+                    int startIndex = Math.max(1, endIndex - safeLimit + 1);
+                    if (endIndex < 1) {
+                        return new FolderResult(new ArrayList<>(), messageCount, 0);
+                    }
+                    UIDFolder uidFolder = (single instanceof UIDFolder) ? (UIDFolder) single : null;
+                    List<EmailDTO> emails = fetchFolderMessages(single, uidFolder, "Sent", email, startIndex, endIndex, null);
+                    sortEmailsDescending(emails);
+                    return new FolderResult(emails, messageCount, 0);
+                } finally {
+                    if (single != null && single.isOpen()) {
+                        try { single.close(false); } catch (Exception ignored) {}
+                    }
+                }
+            }
+
+            // Multi-folder path: merge old and new Sent emails across legacy/primary Sent folders without duplicates
+            List<EmailDTO> combined = new ArrayList<>();
+            Set<String> seenKeys = new HashSet<>();
+            for (String folderName : nonEmptyFolders) {
+                Folder f = null;
+                try {
+                    f = store.getFolder(folderName);
+                    if (!f.exists()) continue;
+                    f.open(Folder.READ_ONLY);
+                    int count = f.getMessageCount();
+                    if (count <= 0) continue;
+                    UIDFolder uidFolder = (f instanceof UIDFolder) ? (UIDFolder) f : null;
+                    List<EmailDTO> folderMsgs = fetchFolderMessages(f, uidFolder, "Sent", email, 1, count, null);
+                    for (EmailDTO dto : folderMsgs) {
+                        String dedupKey = (dto.getMessageId() != null && !dto.getMessageId().isBlank())
+                                ? "msg:" + dto.getMessageId().trim()
+                                : "loc:" + folderName + ":" + dto.getUid();
+                        if (seenKeys.add(dedupKey)) {
+                            combined.add(dto);
+                        }
+                    }
+                } catch (Exception ex) {
+                    log.warn("Failed to read Sent folder '{}' for {}: {}", folderName, email, ex.getMessage());
+                } finally {
+                    if (f != null && f.isOpen()) {
+                        try { f.close(false); } catch (Exception ignored) {}
+                    }
+                }
+            }
+
+            sortEmailsDescending(combined);
+            int totalCount = combined.size();
+            int startIdx = (safePage - 1) * safeLimit;
+            if (startIdx >= totalCount) {
+                return new FolderResult(new ArrayList<>(), totalCount, 0);
+            }
+            int endIdx = Math.min(startIdx + safeLimit, totalCount);
+            return new FolderResult(new ArrayList<>(combined.subList(startIdx, endIdx)), totalCount, 0);
+        } catch (MessagingException e) {
+            String msg = e.getMessage() != null ? e.getMessage() : "";
+            if (e instanceof FolderNotFoundException || msg.contains("does not exist") || msg.contains("Mailbox doesn't exist")) {
+                log.warn("Sent folder does not exist for user {}: {}. Returning empty result.", email, msg);
+                return new FolderResult(new ArrayList<>(), 0);
+            }
+            log.error("Failed to fetch Sent folder for {}: {}", email, e.getMessage(), e);
+            throw new MailException("Failed to fetch Sent: " + e.getMessage());
+        } finally {
+            cleanup(store, null);
+        }
     }
 
     public FolderResult getTrash(String email, String password, int page, int limit) {
@@ -1852,69 +1972,86 @@ public class MailReceiveService {
         return "Drafts";
     }
 
-    public String resolveSentFolderName(Store store) throws MessagingException {
-        // Broad list of shared folder names across various IMAP servers
+    public List<String> resolveAllSentFolderNames(Store store) throws MessagingException {
+        List<String> existing = new ArrayList<>();
+        Set<String> seenLower = new HashSet<>();
+
         String[] candidates = {
-            "Sent", "SENT", "Sent Messages", "Sent Items", 
+            "Sent", "SENT", "Sent Messages", "Sent Items",
             "INBOX.Sent", "INBOX/Sent", "[Gmail]/Sent Mail", "Sent Mail",
-            "Sent Items", "SentMessages", "Outbox", "Sent Items", "Sent messages"
+            "SentMessages", "Sent messages"
         };
-        
+
         for (String name : candidates) {
-            try { 
+            if (!seenLower.add(name.toLowerCase())) continue;
+            try {
                 Folder f = store.getFolder(name);
                 if (f.exists()) {
-                    log.debug("✓ Found Sent folder among candidates: {}", name);
-                    return name;
+                    existing.add(name);
                 }
             } catch (Exception e) {
                 log.trace("Folder candidate '{}' check failed: {}", name, e.getMessage());
             }
         }
 
-        // Fallback: Scan ALL folders recursively
         try {
-            log.info("Sent folder not in candidates, scanning ALL IMAP folders recursively...");
             Folder defaultFolder = store.getDefaultFolder();
-            
-            // Level 1 scan
             Folder[] folders = defaultFolder.list("*");
             for (Folder f : folders) {
                 String name = f.getFullName();
-                if (name.equalsIgnoreCase("Sent") || name.toUpperCase().contains("SENT")) {
-                    log.info("✓ Found fallback Sent folder match via scan: {}", name);
-                    return name;
+                String upper = name.toUpperCase();
+                if ((name.equalsIgnoreCase("Sent") || upper.contains("SENT")) && !upper.contains("OUTBOX")) {
+                    if (seenLower.add(name.toLowerCase()) && f.exists()) {
+                        existing.add(name);
+                    }
                 }
-            }
-            
-            // Deep scan if needed
-            for (Folder f : folders) {
                 if ((f.getType() & Folder.HOLDS_FOLDERS) != 0) {
-                    Folder[] sub = f.list("*");
-                    for (Folder s : sub) {
-                        String name = s.getFullName();
-                        if (name.toUpperCase().contains("SENT")) {
-                            log.info("✓ Found deep Sent folder match: {}", name);
-                            return name;
+                    for (Folder s : f.list("*")) {
+                        String subName = s.getFullName();
+                        String subUpper = subName.toUpperCase();
+                        if (subUpper.contains("SENT") && !subUpper.contains("OUTBOX")) {
+                            if (seenLower.add(subName.toLowerCase()) && s.exists()) {
+                                existing.add(subName);
+                            }
                         }
                     }
                 }
             }
-            
-            // Special check for INBOX prefix if not already found
+
             Folder inbox = store.getFolder("INBOX");
             if (inbox.exists()) {
-                Folder[] subfolders = inbox.list("*");
-                for (Folder f : subfolders) {
+                for (Folder f : inbox.list("*")) {
                     String name = f.getFullName();
-                    if (name.toUpperCase().contains("SENT")) {
-                        log.info("✓ Found match via INBOX scan: {}", name);
-                        return name;
+                    String upper = name.toUpperCase();
+                    if (upper.contains("SENT") && !upper.contains("OUTBOX")) {
+                        if (seenLower.add(name.toLowerCase()) && f.exists()) {
+                            existing.add(name);
+                        }
                     }
                 }
             }
         } catch (MessagingException e) {
-             log.warn("Failed to list all folders for sent resolution: {}", e.getMessage());
+            log.warn("Failed to list all folders for sent resolution: {}", e.getMessage());
+        }
+
+        return existing;
+    }
+
+    public String resolveSentFolderName(Store store) throws MessagingException {
+        List<String> existing = resolveAllSentFolderNames(store);
+        // Prefer the first existing Sent folder that actually contains messages so an empty folder does not hide older sent mail
+        for (String name : existing) {
+            try {
+                Folder f = store.getFolder(name);
+                if (f.exists() && f.getMessageCount() > 0) {
+                    log.debug("✓ Found non-empty Sent folder: {}", name);
+                    return name;
+                }
+            } catch (Exception ignored) {}
+        }
+        if (!existing.isEmpty()) {
+            log.debug("✓ Found Sent folder: {}", existing.get(0));
+            return existing.get(0);
         }
 
         log.warn("⚠ NO SENT FOLDER DETECTED for user. Using default 'Sent'.");
@@ -1924,12 +2061,14 @@ public class MailReceiveService {
     private String getStaticNormalizedFolderName(String folderName) {
         if (folderName == null) return "INBOX";
         String upper = folderName.toUpperCase();
-        if (upper.contains("INBOX")) return "INBOX";
+        // Check subfolder names before INBOX because INBOX.Sent / INBOX.Trash contain "INBOX" as namespace prefix
         if (upper.contains("SENT")) return "Sent";
+        if (upper.contains("DRAFT")) return "Drafts";
         if (upper.contains("TRASH") || upper.contains("DELETED")) return "Trash";
         if (upper.contains("SPAM") || upper.contains("JUNK")) return "Spam";
         if (upper.contains("SNOOZED")) return "Snoozed";
         if (upper.contains("ARCHIVE")) return "Archive";
+        if (upper.contains("INBOX")) return "INBOX";
         return folderName;
     }
 
@@ -1949,50 +2088,17 @@ public class MailReceiveService {
         String uidStr = String.valueOf(uidVal);
         dto.setUid(uidStr);
 
-        Address[] from = message.getFrom();
-        if (from != null && from.length > 0) {
-            Address addr = from[0];
-            if (addr instanceof InternetAddress) {
-                dto.setFrom(addr.toString());
-            } else {
-                dto.setFrom(addr.toString());
-            }
-            // Populate avatar URL based on sender's email address
+        dto.setFrom(safeExtractFromRaw(message));
+        if (dto.getFrom() != null) {
             String cleanFrom = extractEmailAddress(dto.getFrom());
             if (cleanFrom != null) {
                 dto.setAvatarUrl("/api/users/profile-picture/" + cleanFrom);
             }
         }
 
-        Address[] to = message.getRecipients(Message.RecipientType.TO);
-        if (to != null && to.length > 0) {
-            StringBuilder toStr = new StringBuilder();
-            for (Address addr : to) {
-                if (toStr.length() > 0) toStr.append(", ");
-                toStr.append(addr.toString());
-            }
-            dto.setTo(toStr.toString());
-        }
-
-        Address[] cc = message.getRecipients(Message.RecipientType.CC);
-        if (cc != null && cc.length > 0) {
-            StringBuilder ccStr = new StringBuilder();
-            for (Address addr : cc) {
-                if (ccStr.length() > 0) ccStr.append(", ");
-                ccStr.append(addr.toString());
-            }
-            dto.setCc(ccStr.toString());
-        }
-
-        Address[] bcc = message.getRecipients(Message.RecipientType.BCC);
-        if (bcc != null && bcc.length > 0) {
-            StringBuilder bccStr = new StringBuilder();
-            for (Address addr : bcc) {
-                if (bccStr.length() > 0) bccStr.append(", ");
-                bccStr.append(addr.toString());
-            }
-            dto.setBcc(bccStr.toString());
-        }
+        dto.setTo(safeExtractAddresses(message, Message.RecipientType.TO, "To"));
+        dto.setCc(safeExtractAddresses(message, Message.RecipientType.CC, "Cc"));
+        dto.setBcc(safeExtractAddresses(message, Message.RecipientType.BCC, "Bcc"));
 
         // If the user's email is not in To, Cc, or From, assume they were BCC'd
         // Note: We only add it if it's not already in the BCC string
@@ -2013,8 +2119,8 @@ public class MailReceiveService {
         }
         
         dto.setSubject(message.getSubject());
-        dto.setSentDate(message.getSentDate());
-        dto.setReceivedDate(message.getReceivedDate());
+        dto.setSentDate(safeExtractSentDate(message));
+        dto.setReceivedDate(safeExtractReceivedDate(message, dto.getSentDate()));
         dto.setRead(message.isSet(Flags.Flag.SEEN));
         
         // Use Database mapping for star status
@@ -2033,11 +2139,22 @@ public class MailReceiveService {
         dto.setStarred(!starredEmailRepository.findByUserEmailAndUid(userEmail, uidStr).isEmpty());
         dto.setSize(message.getSize());
         
-        String[] content = extractContent(message);
-        dto.setBody(content[0]);
-        dto.setHtmlBody(content[1]);
-        dto.setHasAttachments(hasAttachments(message));
-        if (dto.isHasAttachments()) dto.setAttachments(extractAttachments(message));
+        try {
+            String[] content = extractContent(message);
+            dto.setBody(content[0]);
+            dto.setHtmlBody(content[1]);
+        } catch (Exception contentEx) {
+            log.warn("Could not extract body for UID {} in {}: {}", uidStr, actualFolderName, contentEx.getMessage());
+            dto.setBody("");
+            dto.setHtmlBody("");
+        }
+        try {
+            dto.setHasAttachments(hasAttachments(message));
+            if (dto.isHasAttachments()) dto.setAttachments(extractAttachments(message));
+        } catch (Exception attEx) {
+            log.warn("Could not inspect attachments for UID {} in {}: {}", uidStr, actualFolderName, attEx.getMessage());
+            dto.setHasAttachments(false);
+        }
         
         String category = categorizeEmail(message, userEmail);
         
@@ -2386,34 +2503,120 @@ public class MailReceiveService {
         return categorizeEmail(message, null);
     }
 
-    private String[] extractContent(Message message) throws MessagingException, IOException {
-        String plain = ""; String html = "";
-        Object content = message.getContent();
-        if (content instanceof String) {
-            if (message.isMimeType("text/html")) {
-                html = (String) content;
-            } else {
-                plain = (String) content;
+    private String safeExtractFromRaw(Message message) {
+        try {
+            Address[] from = message.getFrom();
+            if (from != null && from.length > 0) {
+                return from[0].toString();
             }
+        } catch (Exception e) {
+            log.debug("Fallback to raw From header: {}", e.getMessage());
         }
-        else if (content instanceof Multipart) {
-            Multipart mp = (Multipart) content;
-            for (int i = 0; i < mp.getCount(); i++) {
-                BodyPart bp = mp.getBodyPart(i);
-                if (bp.isMimeType("text/plain")) plain = (String) bp.getContent();
-                else if (bp.isMimeType("text/html")) html = (String) bp.getContent();
-                else if (bp.getContent() instanceof MimeMultipart) {
-                    MimeMultipart nested = (MimeMultipart) bp.getContent();
-                    for (int j = 0; j < nested.getCount(); j++) {
-                        BodyPart nb = nested.getBodyPart(j);
-                        if (nb.isMimeType("text/plain")) plain = (String) nb.getContent();
-                        else if (nb.isMimeType("text/html")) html = (String) nb.getContent();
+        try {
+            String[] raw = message.getHeader("From");
+            if (raw != null && raw.length > 0 && raw[0] != null) {
+                return raw[0].trim();
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private String safeExtractAddresses(Message message, Message.RecipientType type, String headerName) {
+        try {
+            Address[] addrs = message.getRecipients(type);
+            if (addrs != null && addrs.length > 0) {
+                StringBuilder sb = new StringBuilder();
+                for (Address addr : addrs) {
+                    if (sb.length() > 0) sb.append(", ");
+                    sb.append(addr.toString());
+                }
+                return sb.toString();
+            }
+        } catch (Exception e) {
+            log.debug("Fallback to raw {} header: {}", headerName, e.getMessage());
+        }
+        try {
+            String[] raw = message.getHeader(headerName);
+            if (raw != null && raw.length > 0) {
+                return String.join(", ", raw).trim();
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private Date safeExtractSentDate(Message message) {
+        try {
+            Date sent = message.getSentDate();
+            if (sent != null) return sent;
+        } catch (Exception ignored) {}
+        try {
+            String[] rawDates = message.getHeader("Date");
+            if (rawDates != null && rawDates.length > 0 && rawDates[0] != null) {
+                return new jakarta.mail.internet.MailDateFormat().parse(rawDates[0].trim());
+            }
+        } catch (Exception ignored) {}
+        return null;
+    }
+
+    private Date safeExtractReceivedDate(Message message, Date fallbackSentDate) {
+        try {
+            Date rec = message.getReceivedDate();
+            if (rec != null) return rec;
+        } catch (Exception ignored) {}
+        return fallbackSentDate;
+    }
+
+    private String[] extractContent(Message message) throws MessagingException, IOException {
+        StringBuilder plainBuf = new StringBuilder();
+        StringBuilder htmlBuf = new StringBuilder();
+        extractContentFromPart(message, plainBuf, htmlBuf, 0);
+        String plain = plainBuf.toString();
+        String html = htmlBuf.toString();
+        if (plain.isEmpty() && !html.isEmpty()) plain = html.replaceAll("<[^>]*>", "").trim();
+        return new String[]{plain, html};
+    }
+
+    private void extractContentFromPart(Part part, StringBuilder plainBuf, StringBuilder htmlBuf, int depth) {
+        if (part == null || depth > 8) return;
+        try {
+            if (!part.isMimeType("multipart/*") && Part.ATTACHMENT.equalsIgnoreCase(part.getDisposition())) {
+                return;
+            }
+            Object content = null;
+            try {
+                content = part.getContent();
+            } catch (java.io.UnsupportedEncodingException | java.nio.charset.UnsupportedCharsetException encEx) {
+                try (java.io.InputStream is = part.getInputStream()) {
+                    content = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+                } catch (Exception ignored) {}
+            }
+
+            if (content instanceof Multipart mp) {
+                for (int i = 0; i < mp.getCount(); i++) {
+                    extractContentFromPart(mp.getBodyPart(i), plainBuf, htmlBuf, depth + 1);
+                }
+            } else if (content instanceof Part nestedPart) {
+                extractContentFromPart(nestedPart, plainBuf, htmlBuf, depth + 1);
+            } else {
+                String text = null;
+                if (content instanceof String s) {
+                    text = s;
+                } else if (content instanceof java.io.InputStream is) {
+                    try (is) {
+                        text = new String(is.readAllBytes(), StandardCharsets.UTF_8);
+                    }
+                }
+                if (text != null) {
+                    if (part.isMimeType("text/html") && htmlBuf.isEmpty()) {
+                        htmlBuf.append(text);
+                    } else if ((part.isMimeType("text/plain") || !part.isMimeType("text/html")) && plainBuf.isEmpty()) {
+                        plainBuf.append(text);
                     }
                 }
             }
+        } catch (Exception ex) {
+            log.debug("Failed to extract MIME part at depth {}: {}", depth, ex.getMessage());
         }
-        if (plain.isEmpty() && !html.isEmpty()) plain = html.replaceAll("<[^>]*>", "").trim();
-        return new String[]{plain, html};
     }
 
     private boolean hasAttachments(Part part) throws MessagingException, IOException {
