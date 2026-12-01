@@ -160,9 +160,15 @@ public class SessionService {
             jwtToken = jwtToken.substring(7).trim();
         }
         try {
+            Long jwtUserId = jwtUtil != null ? jwtUtil.extractUserId(jwtToken) : null;
             java.util.Optional<UserSession> sessionOpt = sessionRepository.findByJwtToken(jwtToken);
             if (sessionOpt.isPresent()) {
                 UserSession session = sessionOpt.get();
+                if (jwtUserId != null && !jwtUserId.equals(session.getUserId())) {
+                    log.error("[SESSION DIAGNOSTIC] Session userId mismatch! JWT userId={} vs session userId={}",
+                            jwtUserId, session.getUserId());
+                    throw new MailException("Session identity mismatch. Please login again.");
+                }
                 if (session.getExpiresAt().isBefore(LocalDateTime.now())) {
                     log.warn("[SESSION DIAGNOSTIC] Session expired for user ID: {}", session.getUserId());
                     sessionRepository.delete(session);
@@ -188,34 +194,40 @@ public class SessionService {
                 Long resolvedMailAccountId = null;
                 com.btctech.mailapp.entity.User user = null;
 
+                if (user == null && jwtUserId != null && userRepository != null) {
+                    user = userRepository.findById(jwtUserId).orElse(null);
+                }
+
                 // Priority 1: Check MailAccount directly by cleanEmail
                 if (mailAccountRepository != null) {
                     var accOpt = mailAccountRepository.findByEmail(cleanEmail);
                     if (accOpt.isPresent()) {
                         var acc = accOpt.get();
-                        resolvedMailAccountId = acc.getId();
-                        resolvedUserId = acc.getUserId();
-                        if (acc.getEncryptedPassword() != null && !acc.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
-                            try {
-                                String dec = decrypt(acc.getEncryptedPassword());
-                                if (dec != null && !dec.isEmpty()) {
-                                    recoveredPassword = dec;
-                                }
-                            } catch (Exception ignored) {}
-                        }
-                        if (userRepository != null && resolvedUserId != null) {
-                            user = userRepository.findById(resolvedUserId).orElse(null);
+                        if (jwtUserId == null || jwtUserId.equals(acc.getUserId())) {
+                            resolvedMailAccountId = acc.getId();
+                            resolvedUserId = acc.getUserId();
+                            if (acc.getEncryptedPassword() != null && !acc.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
+                                try {
+                                    String dec = decrypt(acc.getEncryptedPassword());
+                                    if (dec != null && !dec.isEmpty()) {
+                                        recoveredPassword = dec;
+                                    }
+                                } catch (Exception ignored) {}
+                            }
+                            if (user == null && userRepository != null && resolvedUserId != null) {
+                                user = userRepository.findById(resolvedUserId).orElse(null);
+                            }
                         }
                     }
                 }
 
                 // Priority 2: Find user by email or username if not resolved yet
-                if (user == null && userRepository != null) {
+                if (user == null && jwtUserId == null && userRepository != null) {
                     user = userRepository.findByEmail(cleanEmail)
                             .or(() -> userRepository.findByUsername(cleanEmail))
                             .orElse(null);
                 }
-                if (user == null && cleanEmail.contains("@") && userRepository != null) {
+                if (user == null && jwtUserId == null && cleanEmail.contains("@") && userRepository != null) {
                     String usernamePart = cleanEmail.substring(0, cleanEmail.indexOf('@')).trim();
                     if (!usernamePart.isEmpty()) {
                         user = userRepository.findByUsername(usernamePart).orElse(null);

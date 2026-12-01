@@ -214,4 +214,47 @@ class UserServiceTest {
 
         assertEquals("Invalid credentials", ex.getMessage());
     }
+
+    @Test
+    @DisplayName("11. getUserByEmailOrUsername prioritizes primary email over recoveryEmail when two users match")
+    void testGetUserByEmailOrUsername_PrioritizesPrimaryOverRecovery() {
+        User userA = new User();
+        userA.setId(1L);
+        userA.setUsername("usera12345");
+        userA.setEmail("usera12345@bnxmail.com");
+        userA.setRecoveryEmail("userb12345@bnxmail.com");
+
+        User userB = new User();
+        userB.setId(2L);
+        userB.setUsername("userb12345");
+        userB.setEmail("userb12345@bnxmail.com");
+
+        when(userRepository.findByIdentifierIgnoreCase("userb12345@bnxmail.com"))
+                .thenReturn(List.of(userA, userB));
+
+        User result = userService.getUserByEmailOrUsername("userb12345@bnxmail.com");
+
+        assertNotNull(result);
+        assertEquals(2L, result.getId(), "Must resolve Account B (primary email owner), never Account A (recoveryEmail)");
+        assertEquals("userb12345@bnxmail.com", result.getEmail());
+    }
+
+    @Test
+    @DisplayName("12. resolveUserFromClaims validates userId owns the JWT subject and rejects mismatch")
+    void testResolveUserFromClaims_EnforcesOwnership() {
+        User userB = new User();
+        userB.setId(2L);
+        userB.setUsername("userb12345");
+        userB.setEmail("userb12345@bnxmail.com");
+
+        when(userRepository.findById(2L)).thenReturn(Optional.of(userB));
+        when(mailAccountRepository.findByUserId(2L)).thenReturn(Collections.emptyList());
+
+        User resolved = userService.resolveUserFromClaims(2L, "userb12345@bnxmail.com");
+        assertEquals(2L, resolved.getId());
+
+        MailException mismatchEx = assertThrows(MailException.class,
+                () -> userService.resolveUserFromClaims(2L, "usera12345@bnxmail.com"));
+        assertEquals("Token identity mismatch", mismatchEx.getMessage());
+    }
 }

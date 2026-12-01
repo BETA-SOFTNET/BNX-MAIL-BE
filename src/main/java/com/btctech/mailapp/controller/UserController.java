@@ -37,14 +37,18 @@ public class UserController {
     public ResponseEntity<ApiResponse<Map<String, Object>>> getCurrentUser(
             @RequestHeader("Authorization") String authHeader) {
         
-        String token = authHeader.replace("Bearer ", "");
+        String token = authHeader.replace("Bearer ", "").trim();
         String identifier = jwtUtil.extractEmail(token);
-        User user = userService.getUserByEmailOrUsername(identifier);
+        Long userId = jwtUtil.extractUserId(token);
+        User user = userService.resolveUserFromClaims(userId, identifier);
         
         // Find primary BNX Mail
         String bnxEmail = user.getEmail();
-        var primaryAccount = mailAccountRepository.findByUserIdAndIsPrimary(user.getId(), true)
-                .or(() -> mailAccountRepository.findByUserId(user.getId()).stream().findFirst());
+        List<MailAccount> allAccounts = mailAccountRepository.findByUserId(user.getId());
+        var primaryAccount = allAccounts.stream()
+                .filter(a -> Boolean.TRUE.equals(a.getIsPrimary()))
+                .findFirst()
+                .or(() -> allAccounts.stream().findFirst());
         
         if (primaryAccount.isPresent()) {
             bnxEmail = primaryAccount.get().getEmail();
@@ -55,13 +59,24 @@ public class UserController {
         fullName = fullName.trim();
         if (fullName.isEmpty()) fullName = user.getUsername();
 
+        List<Map<String, Object>> mailboxSummaries = new ArrayList<>();
+        for (MailAccount box : allAccounts) {
+            Map<String, Object> mb = new HashMap<>();
+            mb.put("emailId", box.getId());
+            mb.put("email", box.getEmail());
+            mb.put("isPrimary", box.getIsPrimary());
+            mailboxSummaries.add(mb);
+        }
+
         Map<String, Object> data = new HashMap<>();
         data.put("id", user.getId());
+        data.put("userId", user.getId());
         data.put("username", user.getUsername());
         data.put("firstName", user.getFirstName());
         data.put("lastName", user.getLastName());
         data.put("fullName", fullName);
         data.put("email", bnxEmail != null ? bnxEmail : user.getUsername() + "@bnxmail.com");
+        data.put("mailboxes", mailboxSummaries);
         data.put("recoveryEmail", user.getRecoveryEmail());
         data.put("profilePicture", user.getProfilePicture());
         data.put("profilePictureUrl", user.getProfilePicture() != null ? "/api/users/profile-picture/" + user.getUsername() : null);
@@ -107,7 +122,6 @@ public class UserController {
 
         // Add storage info
         UserSettings settings = userService.getSettings(user);
-        List<MailAccount> allAccounts = mailAccountRepository.findByUserId(user.getId());
         long totalUsed = allAccounts.stream().mapToLong(MailAccount::getStorageUsed).sum();
         
         data.put("storageUsed", totalUsed);
@@ -132,11 +146,9 @@ public class UserController {
             @RequestHeader("Authorization") String authHeader,
             @PathVariable Long id) {
         
-        String token = authHeader.replace("Bearer ", "");
+        String token = authHeader.replace("Bearer ", "").trim();
         String identifier = jwtUtil.extractEmail(token);
-        
-        // Identify caller (Parent)
-        User parent = userService.getUserByEmailOrUsername(identifier);
+        User parent = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
         
         log.info("Approval request for child userId: {} from parent: {}", id, parent.getUsername());
         
@@ -155,9 +167,9 @@ public class UserController {
     public ResponseEntity<ApiResponse<com.btctech.mailapp.dto.UserSettingsDTO>> getSettings(
             @RequestHeader("Authorization") String authHeader) {
         
-        String token = authHeader.replace("Bearer ", "");
+        String token = authHeader.replace("Bearer ", "").trim();
         String identifier = jwtUtil.extractEmail(token);
-        User user = userService.getUserByEmailOrUsername(identifier);
+        User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
         
         com.btctech.mailapp.entity.UserSettings settings = userService.getSettings(user);
         
@@ -204,9 +216,9 @@ public class UserController {
             @RequestHeader("Authorization") String authHeader,
             @RequestBody com.btctech.mailapp.dto.UserSettingsDTO settingsUpdate) {
         
-        String token = authHeader.replace("Bearer ", "");
+        String token = authHeader.replace("Bearer ", "").trim();
         String identifier = jwtUtil.extractEmail(token);
-        User user = userService.getUserByEmailOrUsername(identifier);
+        User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
         
         com.btctech.mailapp.entity.UserSettings update = com.btctech.mailapp.entity.UserSettings.builder()
                 .phoneNumber(settingsUpdate.getPhoneNumber())
@@ -288,9 +300,9 @@ public class UserController {
     public ResponseEntity<ApiResponse<List<Map<String, Object>>>> getActivityLogs(
             @RequestHeader("Authorization") String authHeader) {
         
-        String token = authHeader.replace("Bearer ", "");
+        String token = authHeader.replace("Bearer ", "").trim();
         String identifier = jwtUtil.extractEmail(token);
-        User user = userService.getUserByEmailOrUsername(identifier);
+        User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
         
         List<com.btctech.mailapp.entity.ActivityLog> logs = userService.getActivityLogs(user);
         
@@ -320,12 +332,14 @@ public class UserController {
         }
 
         String identifier = null;
+        Long userId = null;
         if (token != null) {
             if (token.toLowerCase().startsWith("bearer ")) {
                 token = token.substring(7).trim();
             }
             try {
                 identifier = jwtUtil.extractEmail(token);
+                userId = jwtUtil.extractUserId(token);
             } catch (Exception e) {
                 log.warn("Failed to extract subject from token: {}", e.getMessage());
             }
@@ -342,7 +356,7 @@ public class UserController {
             throw new com.btctech.mailapp.exception.MailSecurityException("Authentication required. Please log in again.");
         }
 
-        User user = userService.getUserByEmailOrUsername(identifier);
+        User user = userService.resolveUserFromClaims(userId, identifier);
         if (user == null) {
             throw new com.btctech.mailapp.exception.MailSecurityException("User account not found");
         }
@@ -437,9 +451,9 @@ public class UserController {
             @RequestHeader("Authorization") String authHeader,
             @RequestBody com.btctech.mailapp.dto.UserProfileDTO profileDto) {
         
-        String token = authHeader.replace("Bearer ", "");
+        String token = authHeader.replace("Bearer ", "").trim();
         String identifier = jwtUtil.extractEmail(token);
-        User user = userService.getUserByEmailOrUsername(identifier);
+        User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
         
         User updatedUser = userService.updateProfile(user, profileDto);
         

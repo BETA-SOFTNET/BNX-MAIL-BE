@@ -32,9 +32,9 @@ public class VaultController {
     private JwtUtil jwtUtil;
 
     private User getUserFromToken(String token) {
-        String jwt = token.replace("Bearer ", "");
+        String jwt = token.replace("Bearer ", "").trim();
         String identifier = jwtUtil.extractEmail(jwt);
-        return userService.getUserByEmailOrUsername(identifier);
+        return userService.resolveUserFromClaims(jwtUtil.extractUserId(jwt), identifier);
     }
 
     @PostMapping("/upload")

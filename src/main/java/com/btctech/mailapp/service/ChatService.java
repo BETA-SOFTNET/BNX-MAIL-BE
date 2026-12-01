@@ -85,9 +85,34 @@ public class ChatService {
         return savedChat;
     }
 
+    private User resolveChatUser(String identifier) {
+        if (identifier == null || identifier.trim().isEmpty()) return null;
+        String clean = identifier.trim();
+        return userRepository.findByEmail(clean)
+                .or(() -> userRepository.findByMailAccountEmailIgnoreCase(clean))
+                .or(() -> userRepository.findFirstByEmailIgnoreCase(clean))
+                .or(() -> userRepository.findByUsernameIgnoreCase(clean))
+                .orElse(null);
+    }
+
+    public boolean isMemberOfChat(Long chatId, String userEmail) {
+        if (chatId == null || userEmail == null || userEmail.trim().isEmpty()) return false;
+        Chat chat = chatRepository.findById(chatId).orElse(null);
+        if (chat == null) return false;
+        User user = resolveChatUser(userEmail);
+        if (user == null) return false;
+        if (chat.getCreator() != null && chat.getCreator().getId() != null && chat.getCreator().getId().equals(user.getId())) {
+            return true;
+        }
+        return chat.getMembers() != null && chat.getMembers().stream()
+                .anyMatch(m -> m.getId() != null && m.getId().equals(user.getId()));
+    }
+
     public List<Chat> getUserChats(String email) {
-        User user = userRepository.findByEmail(email)
-                .orElseThrow(() -> new RuntimeException("User not found: " + email));
+        User user = resolveChatUser(email);
+        if (user == null) {
+            throw new RuntimeException("User not found: " + email);
+        }
         return chatRepository.findByMembersContaining(user);
     }
 

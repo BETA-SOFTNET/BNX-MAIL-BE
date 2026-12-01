@@ -73,7 +73,10 @@ public class JwtUtil {
 
     public String generateTokenForUser(com.btctech.mailapp.entity.User user, String identifier) {
         Map<String, Object> claims = new HashMap<>();
-        if (Boolean.TRUE.equals(user.getIsSubId()) && user.getParent() != null) {
+        if (user != null && user.getId() != null) {
+            claims.put("userId", user.getId());
+        }
+        if (user != null && Boolean.TRUE.equals(user.getIsSubId()) && user.getParent() != null) {
             claims.put("is_sub_id", true);
             claims.put("parent_account", user.getParent().getUsername());
             if (user.getBranchId() != null) {
@@ -86,13 +89,42 @@ public class JwtUtil {
             }
         }
         claims.put("app_name", "BNX Mail");
-        return generateToken(claims, identifier, jwtExpiration);
+        String cleanSubject = identifier != null ? identifier.trim().toLowerCase() : "";
+        return generateToken(claims, cleanSubject, jwtExpiration);
     }
 
     public String generateRefreshToken(String username) {
         Map<String, Object> claims = new HashMap<>();
         claims.put("app_name", "BNX Mail");
+        claims.put("token_type", "refresh");
+        claims.put("jti", java.util.UUID.randomUUID().toString());
         return generateToken(claims, username, refreshExpiration);
+    }
+
+    public String generateRefreshTokenForUser(com.btctech.mailapp.entity.User user, String identifier) {
+        Map<String, Object> claims = new HashMap<>();
+        if (user != null && user.getId() != null) {
+            claims.put("userId", user.getId());
+        }
+        claims.put("app_name", "BNX Mail");
+        claims.put("token_type", "refresh");
+        claims.put("jti", java.util.UUID.randomUUID().toString());
+        String cleanSubject = identifier != null ? identifier.trim().toLowerCase() : "";
+        return generateToken(claims, cleanSubject, refreshExpiration);
+    }
+
+    public Long extractUserId(String token) {
+        try {
+            Claims claims = extractAllClaims(token);
+            Object uid = claims.get("userId");
+            if (uid instanceof Number) {
+                return ((Number) uid).longValue();
+            }
+            if (uid instanceof String && !((String) uid).isBlank()) {
+                return Long.parseLong(((String) uid).trim());
+            }
+        } catch (Exception ignored) {}
+        return null;
     }
 
     private String generateToken(Map<String, Object> claims, String subject, long expirationDuration) {

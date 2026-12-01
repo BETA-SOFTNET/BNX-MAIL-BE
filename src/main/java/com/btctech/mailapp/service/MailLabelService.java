@@ -58,7 +58,7 @@ public class MailLabelService {
         MailLabel label = labelRepository.findById(labelId)
                 .orElseThrow(() -> new MailException("Label not found"));
 
-        if (!label.getUserEmail().equals(userEmail)) {
+        if (!label.getUserEmail().equalsIgnoreCase(userEmail)) {
             throw new MailException("You do not have permission to edit this label");
         }
 
@@ -118,7 +118,7 @@ public class MailLabelService {
         MailLabel label = labelRepository.findById(labelId)
                 .orElseThrow(() -> new MailException("Label not found"));
 
-        if (!label.getUserEmail().equals(userEmail)) {
+        if (!label.getUserEmail().equalsIgnoreCase(userEmail)) {
             throw new MailException("You do not have permission to delete this label");
         }
 
@@ -172,7 +172,7 @@ public class MailLabelService {
         MailLabel label = labelRepository.findById(labelId)
                 .orElseThrow(() -> new MailException("Label not found"));
 
-        if (!label.getUserEmail().equals(userEmail)) {
+        if (!label.getUserEmail().equalsIgnoreCase(userEmail)) {
             throw new MailException("Unauthorized label application");
         }
 
@@ -196,6 +196,11 @@ public class MailLabelService {
 
     @Transactional
     public void removeLabelFromEmail(String userEmail, String emailUid, String folderName, Long labelId) {
+        MailLabel label = labelRepository.findById(labelId)
+                .orElseThrow(() -> new MailException("Label not found"));
+        if (!label.getUserEmail().equalsIgnoreCase(userEmail)) {
+            throw new MailException("Unauthorized label removal");
+        }
         List<MailLabelMapping> mappings = mappingRepository.findByUserEmailAndEmailUidAndLabelId(userEmail, emailUid, labelId);
         mappingRepository.deleteAll(mappings);
     }

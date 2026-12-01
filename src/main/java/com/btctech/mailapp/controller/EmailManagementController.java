@@ -66,7 +66,7 @@ public class EmailManagementController {
                 
             } else {
                 // REGULAR TOKEN (from login)
-                user = userService.getUserByEmail(tokenSubject);
+                user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), tokenSubject);
                 
                 // ✅ FIX: Get password from session
                 plainPassword = sessionService.getPasswordFromSession(token);
@@ -131,7 +131,7 @@ public class EmailManagementController {
         try {
             String token = authHeader.substring(7);
             String email = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmail(email);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), email);
 
             List<MailAccount> accounts = mailboxService.getUserEmails(user.getId());
 
@@ -172,7 +172,7 @@ public class EmailManagementController {
         try {
             String token = authHeader.substring(7);
             String email = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmail(email);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), email);
 
             mailboxService.setPrimaryEmail(user.getId(), emailId);
 

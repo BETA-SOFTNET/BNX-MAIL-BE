@@ -473,7 +473,7 @@ public class AuthController {
         
         String token = authHeader.substring(7);
         String email = jwtUtil.extractEmail(token);
-        User user = userService.getUserByEmail(email);
+        User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), email);
 
         String ipAddress = httpRequest.getHeader("X-Forwarded-For");
         if (ipAddress == null || ipAddress.isEmpty()) {
@@ -500,7 +500,7 @@ public class AuthController {
         
         String token = authHeader.substring(7);
         String email = jwtUtil.extractEmail(token);
-        User user = userService.getUserByEmail(email);
+        User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), email);
 
         log.info("Revoking session {} for user {}", sessionId, user.getUsername());
         authService.revokeSession(sessionId, user);
@@ -573,7 +573,7 @@ public class AuthController {
         
         String token = authHeader.substring(7);
         String email = jwtUtil.extractEmail(token);
-        User user = userService.getUserByEmail(email);
+        User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), email);
 
         log.info("Password change request for user: {}", user.getUsername());
 
@@ -710,7 +710,7 @@ public class AuthController {
         
         String token = authHeader.substring(7);
         String email = jwtUtil.extractEmail(token);
-        User user = userService.getUserByEmail(email);
+        User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), email);
 
         log.info("Fetching external sessions for user: {}", user.getUsername());
         java.util.List<com.btctech.mailapp.dto.ExternalSessionResponse> sessions = authService.getExternalSessions(user);
@@ -729,7 +729,7 @@ public class AuthController {
         
         String token = authHeader.substring(7);
         String email = jwtUtil.extractEmail(token);
-        User user = userService.getUserByEmail(email);
+        User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), email);
 
         log.info("Revoking external session {} for user {}", sessionId, user.getUsername());
         authService.revokeExternalSession(sessionId, user);
@@ -795,6 +795,22 @@ public class AuthController {
             
             // 2. OTP is valid! Proceed with login (Bypass 2FA)
             User user = userService.getUserByEmailOrUsername(email);
+
+            // Safely resolve primary mailbox account
+            List<MailAccount> userMailboxes = mailboxService.getUserEmails(user.getId());
+            MailAccount mailAccount = userMailboxes != null ? userMailboxes.stream()
+                    .filter(a -> Boolean.TRUE.equals(a.getIsPrimary()))
+                    .findFirst()
+                    .orElseGet(() -> !userMailboxes.isEmpty() ? userMailboxes.get(0) : null) : null;
+            if (mailAccount == null) {
+                try {
+                    mailAccount = mailboxService.getMailAccountByEmail(email.trim().toLowerCase());
+                } catch (Exception ignored) {}
+            }
+
+            String identifier = (mailAccount != null && mailAccount.getEmail() != null)
+                    ? mailAccount.getEmail().trim().toLowerCase()
+                    : (user.getEmail() != null && !user.getEmail().trim().isEmpty() ? user.getEmail().trim().toLowerCase() : user.getUsername().trim().toLowerCase());
             
             // Standard login metadata extraction
             String ipAddress = httpRequest.getHeader("X-Forwarded-For");
@@ -806,20 +822,19 @@ public class AuthController {
             String userAgent = httpRequest.getHeader("User-Agent");
 
             // Generate Dual Tokens
-            String accessToken = jwtUtil.generateTokenForUser(user, email);
+            String accessToken = jwtUtil.generateTokenForUser(user, identifier);
             String refreshToken = authService.createRefreshToken(user, ipAddress, userAgent);
 
-            // Create session
-            MailAccount mailAccount = mailboxService.getMailAccountByEmail(email);
-            
             // Use persistent password if available (Always-On)
-            String password = null;
-            if (mailAccount.getEncryptedPassword() != null) {
-                password = sessionService.decrypt(mailAccount.getEncryptedPassword());
-            }
-            
-            if (password != null) {
-                sessionService.createSession(user.getId(), mailAccount.getId(), password, accessToken);
+            if (mailAccount != null) {
+                String password = null;
+                if (mailAccount.getEncryptedPassword() != null) {
+                    password = sessionService.decrypt(mailAccount.getEncryptedPassword());
+                }
+
+                if (password != null) {
+                    sessionService.createSession(user.getId(), mailAccount.getId(), password, accessToken);
+                }
             }
 
             LoginResponseData data = authService.buildLoginResponse(user, false, accessToken, refreshToken);

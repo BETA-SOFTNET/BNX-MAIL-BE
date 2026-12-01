@@ -284,15 +284,16 @@ public class UserService {
 
         log.info("[AUTH DIAGNOSTIC] Authenticating identifier: '{}', usernamePart: '{}'", cleanEmail, usernamePart);
 
+        boolean allowUsernameFallback = !cleanEmail.contains("@")
+                || cleanEmail.toLowerCase().endsWith("@bnxmail.com");
+
         User user = userRepository.findByEmail(cleanEmail)
                 .or(() -> userRepository.findByMailAccountEmailIgnoreCase(cleanEmail))
                 .or(() -> userRepository.findFirstByEmailIgnoreCase(cleanEmail))
-                .or(() -> userRepository.findFirstByRecoveryEmailIgnoreCase(cleanEmail))
                 .or(() -> userRepository.findByUsername(cleanEmail))
-                .or(() -> userRepository.findByUsernameIgnoreCase(usernamePart))
-                .or(() -> userRepository.findByUsername(usernamePart))
-                .or(() -> userRepository.findByIdentifierIgnoreCase(cleanEmail).stream().findFirst())
-                .or(() -> userRepository.findByIdentifierIgnoreCase(usernamePart).stream().findFirst())
+                .or(() -> allowUsernameFallback ? userRepository.findByUsernameIgnoreCase(usernamePart) : Optional.empty())
+                .or(() -> allowUsernameFallback ? userRepository.findByUsername(usernamePart) : Optional.empty())
+                .or(() -> userRepository.findFirstByRecoveryEmailIgnoreCase(cleanEmail))
                 .orElse(null);
 
         if (user == null) {
@@ -374,6 +375,52 @@ public class UserService {
                 .orElseThrow(() -> new MailException("User not found: " + cleanEmail));
     }
 
+    public User getUserById(Long userId) {
+        if (userId == null) {
+            throw new MailException("User ID is required");
+        }
+        return userRepository.findById(userId)
+                .orElseThrow(() -> new MailException("User not found: " + userId));
+    }
+
+    /**
+     * Authoritatively resolve a User from JWT claims (userId + subject identifier).
+     * Prevents cross-account resolution when recovery emails or handles overlap.
+     */
+    public User resolveUserFromClaims(Long userId, String identifier) {
+        if (userId != null) {
+            User user = userRepository.findById(userId)
+                    .orElseThrow(() -> new MailException("User not found: " + userId));
+            if (identifier != null && !identifier.trim().isEmpty()) {
+                String cleanId = identifier.trim().toLowerCase();
+                if (cleanId.startsWith("temp_")) {
+                    cleanId = cleanId.substring(5).trim();
+                }
+                boolean matchesEmail = user.getEmail() != null && user.getEmail().trim().equalsIgnoreCase(cleanId);
+                boolean matchesUsername = user.getUsername() != null && user.getUsername().trim().equalsIgnoreCase(cleanId);
+                boolean matchesMailbox = false;
+                if (!matchesEmail && !matchesUsername) {
+                    List<MailAccount> mailboxes = mailAccountRepository.findByUserId(user.getId());
+                    if (mailboxes != null) {
+                        for (MailAccount ma : mailboxes) {
+                            if (ma.getEmail() != null && ma.getEmail().trim().equalsIgnoreCase(cleanId)) {
+                                matchesMailbox = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if (!matchesEmail && !matchesUsername && !matchesMailbox) {
+                    log.error("[AUTH DIAGNOSTIC] JWT identity mismatch! Token userId={} ({}) does not own subject '{}'",
+                            userId, user.getEmail(), identifier);
+                    throw new MailException("Token identity mismatch");
+                }
+            }
+            return user;
+        }
+        return getUserByEmailOrUsername(identifier);
+    }
+
     /**
      * Get user by email or username
      * This handles cases where the identifier is a username, personal email, recovery email,
@@ -391,6 +438,18 @@ public class UserService {
             directMatches = userRepository.findByIdentifierIgnoreCase(cleanId.toLowerCase());
         }
         if (!directMatches.isEmpty()) {
+            // Strictly prioritize primary email or username matches over recoveryEmail matches
+            for (User candidate : directMatches) {
+                if ((candidate.getEmail() != null && candidate.getEmail().trim().equalsIgnoreCase(cleanId))
+                        || (candidate.getUsername() != null && candidate.getUsername().trim().equalsIgnoreCase(cleanId))) {
+                    return candidate;
+                }
+            }
+            // Before returning a recoveryEmail-only match, check if a MailAccount explicitly owns this email
+            Optional<User> maOwner = userRepository.findByMailAccountEmailIgnoreCase(cleanId);
+            if (maOwner.isPresent()) {
+                return maOwner.get();
+            }
             return directMatches.get(0);
         }
 

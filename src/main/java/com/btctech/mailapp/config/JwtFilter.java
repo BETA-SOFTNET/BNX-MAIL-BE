@@ -71,14 +71,13 @@ public class JwtFilter extends OncePerRequestFilter {
         
         try {
             String jwt = authHeader.substring(7).trim();
-            String jwtSubject = jwtUtil.extractEmail(jwt);
-            java.util.Date expiration = null;
-            try {
-                expiration = jwtUtil.extractExpiration(jwt);
-            } catch (Exception ignored) {}
+            io.jsonwebtoken.Claims claims = jwtUtil.extractAllClaims(jwt);
+            String jwtSubject = claims.getSubject();
+            Long jwtUserId = jwtUtil.extractUserId(jwt);
+            java.util.Date expiration = claims.getExpiration();
 
-            log.info("[AUTH DIAGNOSTIC] Path: {} | Subject: {} | Expiration: {} | Expired: {}",
-                    path, jwtSubject, expiration, expiration != null && expiration.before(new java.util.Date()));
+            log.info("[AUTH DIAGNOSTIC] Path: {} | Subject: {} | UserId: {} | Expiration: {} | Expired: {}",
+                    path, jwtSubject, jwtUserId, expiration, expiration != null && expiration.before(new java.util.Date()));
             
             if (jwtSubject != null && SecurityContextHolder.getContext().getAuthentication() == null) {
                 
@@ -94,11 +93,11 @@ public class JwtFilter extends OncePerRequestFilter {
                     log.debug("Temp token - username: {}", username);
                     
                 } else {
-                    // Handle regular tokens (emails) and other cases
-                    user = userService.getUserByEmailOrUsername(jwtSubject.trim());
-                    principal = jwtSubject.trim();
+                    // Resolve authoritatively via userId claim + subject verification to prevent cross-account mixing
+                    user = userService.resolveUserFromClaims(jwtUserId, jwtSubject.trim());
+                    principal = jwtSubject.trim().toLowerCase();
                     
-                    log.debug("Validated token for subject: {}", jwtSubject);
+                    log.debug("Validated token for subject: {} (userId: {})", jwtSubject, user != null ? user.getId() : null);
                 }
                 
                 if (user != null) {
@@ -124,15 +123,8 @@ public class JwtFilter extends OncePerRequestFilter {
                         }
                     }
 
-                    io.jsonwebtoken.Claims claims = null;
-                    try {
-                        claims = jwtUtil.extractAllClaims(jwt);
-                    } catch (Exception e) {
-                        log.debug("Could not parse all claims: {}", e.getMessage());
-                    }
-
-                    Object sessionIdObj = claims != null ? claims.get("session_id") : null;
-                    boolean isExternalToken = sessionIdObj != null || (claims != null && "oauth_access_token".equals(claims.get("token_type")));
+                    Object sessionIdObj = claims.get("session_id");
+                    boolean isExternalToken = sessionIdObj != null || "oauth_access_token".equals(claims.get("token_type"));
 
                     if (sessionIdObj != null) {
                         try {

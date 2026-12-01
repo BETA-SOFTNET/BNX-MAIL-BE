@@ -18,13 +18,14 @@ public class EmailTemplateController {
     private final EmailTemplateService emailTemplateService;
 
     private String resolveUserEmail(String paramEmail, Authentication authentication) {
-        if (paramEmail != null && !paramEmail.trim().isEmpty()) {
-            return paramEmail.trim();
+        if (authentication == null || authentication.getName() == null || authentication.getName().trim().isEmpty()) {
+            throw new org.springframework.security.access.AccessDeniedException("Authentication required");
         }
-        if (authentication != null && authentication.getName() != null) {
-            return authentication.getName();
+        String authEmail = authentication.getName().trim();
+        if (paramEmail != null && !paramEmail.trim().isEmpty() && !paramEmail.trim().equalsIgnoreCase(authEmail)) {
+            throw new org.springframework.security.access.AccessDeniedException("Cannot access another account's templates");
         }
-        throw new RuntimeException("User email is required");
+        return authEmail;
     }
 
     @GetMapping

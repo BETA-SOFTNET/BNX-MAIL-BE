@@ -47,9 +47,9 @@ public class SettingsController {
         }
         
         try {
-            String token = authHeader.replace("Bearer ", "");
+            String token = authHeader.replace("Bearer ", "").trim();
             String identifier = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmailOrUsername(identifier);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
             if (user == null) {
                 return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                         .body(Map.of("error", "User not found"));
@@ -80,9 +80,9 @@ public class SettingsController {
         }
 
         try {
-            String token = authHeader.replace("Bearer ", "");
+            String token = authHeader.replace("Bearer ", "").trim();
             String identifier = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmailOrUsername(identifier);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
             if (user == null) {
                 return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                         .body(Map.of("error", "User not found"));
@@ -123,9 +123,9 @@ public class SettingsController {
         }
 
         try {
-            String token = authHeader.replace("Bearer ", "");
+            String token = authHeader.replace("Bearer ", "").trim();
             String identifier = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmailOrUsername(identifier);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
             if (user == null) {
                 return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                         .body(Map.of("error", "User not found"));
@@ -157,9 +157,9 @@ public class SettingsController {
         }
 
         try {
-            String token = authHeader.replace("Bearer ", "");
+            String token = authHeader.replace("Bearer ", "").trim();
             String identifier = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmailOrUsername(identifier);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
             if (user == null) {
                 return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                         .body(Map.of("error", "User not found"));
@@ -251,9 +251,9 @@ public class SettingsController {
         }
 
         try {
-            String token = authHeader.replace("Bearer ", "");
+            String token = authHeader.replace("Bearer ", "").trim();
             String identifier = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmailOrUsername(identifier);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
             if (user == null) {
                 return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                         .body(Map.of("error", "User not found"));
@@ -289,9 +289,9 @@ public class SettingsController {
         }
 
         try {
-            String token = authHeader.replace("Bearer ", "");
+            String token = authHeader.replace("Bearer ", "").trim();
             String identifier = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmailOrUsername(identifier);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
             if (user == null) {
                 return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                         .body(Map.of("error", "User not found"));
@@ -352,9 +352,9 @@ public class SettingsController {
         }
 
         try {
-            String token = authHeader.replace("Bearer ", "");
+            String token = authHeader.replace("Bearer ", "").trim();
             String identifier = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmailOrUsername(identifier);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
             if (user == null) {
                 return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                         .body(Map.of("error", "User not found"));
@@ -386,9 +386,9 @@ public class SettingsController {
         }
 
         try {
-            String token = authHeader.replace("Bearer ", "");
+            String token = authHeader.replace("Bearer ", "").trim();
             String identifier = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmailOrUsername(identifier);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
             if (user == null) {
                 return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                         .body(Map.of("error", "User not found"));
@@ -423,9 +423,9 @@ public class SettingsController {
         }
 
         try {
-            String token = authHeader.replace("Bearer ", "");
+            String token = authHeader.replace("Bearer ", "").trim();
             String identifier = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmailOrUsername(identifier);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
             if (user == null) {
                 return ResponseEntity.status(HttpStatus.UNAUTHORIZED)
                         .body(Map.of("error", "User not found"));

@@ -27,8 +27,19 @@ public class ChatController {
     private final SimpMessagingTemplate messagingTemplate;
 
     @PostMapping("/direct")
-    public ResponseEntity<ChatDTO> createDirectChat(@RequestBody ChatDTO.CreateDirect request) {
-        Chat chat = chatService.createDirectChat(request.getUser1(), request.getUser2());
+    public ResponseEntity<?> createDirectChat(
+            @RequestBody ChatDTO.CreateDirect request,
+            org.springframework.security.core.Authentication authentication) {
+        String caller = authentication != null ? authentication.getName() : null;
+        if (caller == null || caller.trim().isEmpty()) {
+            return ResponseEntity.status(401).body(Map.of("message", "Unauthorized"));
+        }
+        String u1 = (request.getUser1() != null && !request.getUser1().trim().isEmpty()) ? request.getUser1().trim() : caller;
+        String u2 = request.getUser2() != null ? request.getUser2().trim() : "";
+        if (!caller.equalsIgnoreCase(u1) && !caller.equalsIgnoreCase(u2)) {
+            return ResponseEntity.status(403).body(Map.of("message", "Forbidden: cannot create direct chat for other accounts"));
+        }
+        Chat chat = chatService.createDirectChat(u1, u2);
         return ResponseEntity.ok(convertToDTO(chat));
     }
 
@@ -42,20 +53,38 @@ public class ChatController {
     }
 
     @GetMapping("/user/{email}")
-    public ResponseEntity<List<ChatDTO>> getUserChats(@PathVariable String email) {
-        List<Chat> chats = chatService.getUserChats(email);
+    public ResponseEntity<?> getUserChats(
+            @PathVariable String email,
+            org.springframework.security.core.Authentication authentication) {
+        String caller = authentication != null ? authentication.getName() : null;
+        if (caller == null || !caller.trim().equalsIgnoreCase(email != null ? email.trim() : "")) {
+            return ResponseEntity.status(403).body(Map.of("message", "Forbidden: cannot access another account's chats"));
+        }
+        List<Chat> chats = chatService.getUserChats(caller);
         return ResponseEntity.ok(chats.stream().map(this::convertToDTO).collect(Collectors.toList()));
     }
 
     @GetMapping("/{chatId}/messages")
-    public ResponseEntity<List<ChatDTO.MessageResponse>> getChatMessages(@PathVariable Long chatId) {
+    public ResponseEntity<?> getChatMessages(
+            @PathVariable Long chatId,
+            org.springframework.security.core.Authentication authentication) {
+        String caller = authentication != null ? authentication.getName() : null;
+        if (caller == null || !chatService.isMemberOfChat(chatId, caller)) {
+            return ResponseEntity.status(403).body(Map.of("message", "Forbidden: you are not a member of this chat"));
+        }
         List<ChatMessage> messages = chatService.getChatMessages(chatId);
         return ResponseEntity.ok(messages.stream().map(this::convertToMessageResponse).collect(Collectors.toList()));
     }
 
     @PostMapping("/message")
-    public ResponseEntity<ChatDTO.MessageResponse> sendMessageRest(@RequestBody ChatDTO.MessageRequest request) {
-        ChatMessage saved = chatService.saveMessage(request.getChatId(), request.getSender(), request.getMessage(), request.getAttachmentsJson());
+    public ResponseEntity<?> sendMessageRest(
+            @RequestBody ChatDTO.MessageRequest request,
+            org.springframework.security.core.Authentication authentication) {
+        String caller = authentication != null ? authentication.getName() : null;
+        if (caller == null || !chatService.isMemberOfChat(request.getChatId(), caller)) {
+            return ResponseEntity.status(403).body(Map.of("message", "Forbidden: you are not a member of this chat"));
+        }
+        ChatMessage saved = chatService.saveMessage(request.getChatId(), caller, request.getMessage(), request.getAttachmentsJson());
         ChatDTO.MessageResponse response = convertToMessageResponse(saved);
         
         // Even if sent via REST, we broadcast to WebSocket for real-time
@@ -65,8 +94,14 @@ public class ChatController {
     }
 
     @MessageMapping("/chat.send")
-    public void sendMessage(@Payload ChatDTO.MessageRequest request) {
-        ChatMessage saved = chatService.saveMessage(request.getChatId(), request.getSender(), request.getMessage(), request.getAttachmentsJson());
+    public void sendMessage(@Payload ChatDTO.MessageRequest request, java.security.Principal principal) {
+        String sender = (principal != null && principal.getName() != null && !principal.getName().isBlank())
+                ? principal.getName()
+                : request.getSender();
+        if (sender == null || !chatService.isMemberOfChat(request.getChatId(), sender)) {
+            return;
+        }
+        ChatMessage saved = chatService.saveMessage(request.getChatId(), sender, request.getMessage(), request.getAttachmentsJson());
         ChatDTO.MessageResponse response = convertToMessageResponse(saved);
         
         // Broadcast to the chat topic
@@ -182,7 +217,13 @@ public class ChatController {
     }
 
     @GetMapping("/{chatId}/members")
-    public ResponseEntity<List<String>> getMembers(@PathVariable Long chatId) {
+    public ResponseEntity<?> getMembers(
+            @PathVariable Long chatId,
+            org.springframework.security.core.Authentication authentication) {
+        String caller = authentication != null ? authentication.getName() : null;
+        if (caller == null || !chatService.isMemberOfChat(chatId, caller)) {
+            return ResponseEntity.status(403).body(Map.of("message", "Forbidden: you are not a member of this chat"));
+        }
         List<com.btctech.mailapp.entity.User> members = chatService.getChatMembers(chatId);
         List<String> emails = members.stream()
                 .map(u -> u.getEmail() != null ? u.getEmail() : u.getUsername())

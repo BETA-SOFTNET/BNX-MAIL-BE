@@ -765,8 +765,11 @@ public class AuthService {
      * Create and persist a refresh token with metadata
      */
     public String createRefreshToken(User user, String ipAddress, String userAgent) {
-        // Build the actual JWT for refresh
-        String tokenStr = jwtUtil.generateRefreshToken(user.getEmail() != null ? user.getEmail() : user.getUsername());
+        // Resolve canonical identifier for refresh token subject + userId claim
+        String subject = (user.getEmail() != null && !user.getEmail().trim().isEmpty())
+                ? user.getEmail().trim().toLowerCase()
+                : user.getUsername().trim().toLowerCase();
+        String tokenStr = jwtUtil.generateRefreshTokenForUser(user, subject);
         
         String safeUserAgent = userAgent;
         if (safeUserAgent != null && safeUserAgent.length() > 250) {
@@ -873,15 +876,16 @@ public class AuthService {
         String requestRefreshToken = request.getRefreshToken().trim();
 
         java.util.Optional<RefreshToken> tokenOpt = refreshTokenRepository.findByToken(requestRefreshToken);
+        Long tokenUserId = jwtUtil.extractUserId(requestRefreshToken);
 
         // Multi-tab session resilience:
         // If the exact refresh token string was rotated or desynchronized across tabs,
-        // extract the subject from the signed token and match against active DB sessions.
+        // extract the userId/subject from the signed token and match against active DB sessions.
         if (tokenOpt.isEmpty()) {
             try {
                 String subject = jwtUtil.extractUsername(requestRefreshToken);
-                if (subject != null && !subject.trim().isEmpty()) {
-                    User user = userService.getUserByEmailOrUsername(subject.trim());
+                if (tokenUserId != null || (subject != null && !subject.trim().isEmpty())) {
+                    User user = userService.resolveUserFromClaims(tokenUserId, subject != null ? subject.trim() : null);
                     if (user != null && Boolean.TRUE.equals(user.getActive())) {
                         List<RefreshToken> activeTokens = refreshTokenRepository.findAllByUserAndRevokedFalse(user);
                         if (activeTokens != null && !activeTokens.isEmpty()) {
@@ -889,7 +893,7 @@ public class AuthService {
                                     .filter(t -> !t.isExpired() && !t.isRevoked())
                                     .max(java.util.Comparator.comparing(RefreshToken::getExpiryDate));
                             if (tokenOpt.isPresent()) {
-                                log.info("[AUTH] Multi-tab session reconciled for user: {}", user.getUsername());
+                                log.info("[AUTH] Multi-tab session reconciled for user: {} (ID: {})", user.getUsername(), user.getId());
                             }
                         }
                     }
@@ -897,6 +901,11 @@ public class AuthService {
             } catch (Exception ex) {
                 log.debug("Multi-tab token fallback check note: {}", ex.getMessage());
             }
+        } else if (tokenUserId != null && tokenOpt.get().getUser() != null
+                && !tokenUserId.equals(tokenOpt.get().getUser().getId())) {
+            log.error("[AUTH] Refresh token userId mismatch! Claim userId={} vs DB userId={}",
+                    tokenUserId, tokenOpt.get().getUser().getId());
+            throw new com.btctech.mailapp.exception.MailSecurityException("Refresh token user mismatch");
         }
 
         return tokenOpt

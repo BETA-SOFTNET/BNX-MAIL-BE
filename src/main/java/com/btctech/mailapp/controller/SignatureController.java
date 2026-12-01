@@ -22,9 +22,9 @@ public class SignatureController {
     private final JwtUtil jwtUtil;
 
     private User getAuthenticatedUser(String authHeader) {
-        String token = authHeader.replace("Bearer ", "");
+        String token = authHeader.replace("Bearer ", "").trim();
         String identifier = jwtUtil.extractEmail(token);
-        return userService.getUserByEmailOrUsername(identifier);
+        return userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
     }
 
     @GetMapping

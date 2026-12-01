@@ -177,7 +177,7 @@ public class MailReceiveController {
             @RequestHeader("Authorization") String authHeader,
             Authentication authentication) {
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Get analytics request from: {} with timezone: {}", email, timezone);
 
             String token = authHeader.substring(7);
@@ -209,7 +209,7 @@ public class MailReceiveController {
             @RequestHeader("Authorization") String authHeader,
             Authentication authentication) {
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Get storage quota request from: {}", email);
 
             String token = authHeader.substring(7);
@@ -242,7 +242,7 @@ public class MailReceiveController {
             Authentication authentication) {
         
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Fetching emails for category: {} for user: {}", category, email);
 
             String token = authHeader.substring(7);
@@ -346,7 +346,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Get emails for label {} request from: {}", labelId, email);
 
             String token = authHeader.substring(7);

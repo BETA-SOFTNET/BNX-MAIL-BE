@@ -51,9 +51,9 @@ public class ProfilePictureController {
             @RequestHeader("Authorization") String authHeader) {
 
         try {
-            String token = authHeader.replace("Bearer ", "");
+            String token = authHeader.replace("Bearer ", "").trim();
             String identifier = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmailOrUsername(identifier);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
 
             validateFile(file);
 
@@ -102,9 +102,9 @@ public class ProfilePictureController {
             @RequestHeader("Authorization") String authHeader) {
 
         try {
-            String token = authHeader.replace("Bearer ", "");
+            String token = authHeader.replace("Bearer ", "").trim();
             String identifier = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmailOrUsername(identifier);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
 
             if (user.getProfilePicture() != null) {
                 Path filePath = Paths.get(UPLOAD_DIR).resolve(user.getProfilePicture());
@@ -130,9 +130,9 @@ public class ProfilePictureController {
             @RequestHeader("Authorization") String authHeader) {
 
         try {
-            String token = authHeader.replace("Bearer ", "");
+            String token = authHeader.replace("Bearer ", "").trim();
             String identifier = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmailOrUsername(identifier);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
 
             MailAccount account = mailAccountRepository.findById(emailId)
                     .orElseThrow(() -> new IllegalArgumentException("Mail account not found"));
@@ -189,9 +189,9 @@ public class ProfilePictureController {
             @RequestHeader("Authorization") String authHeader) {
 
         try {
-            String token = authHeader.replace("Bearer ", "");
+            String token = authHeader.replace("Bearer ", "").trim();
             String identifier = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmailOrUsername(identifier);
+            User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
 
             MailAccount account = mailAccountRepository.findById(emailId)
                     .orElseThrow(() -> new IllegalArgumentException("Mail account not found"));
