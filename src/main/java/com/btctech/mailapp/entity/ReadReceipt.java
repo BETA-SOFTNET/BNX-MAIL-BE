@@ -1,11 +1,13 @@
 package com.btctech.mailapp.entity;
 
+import com.btctech.mailapp.dto.ReadReceiptRecipientInfo;
 import jakarta.persistence.*;
 import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 import java.time.LocalDateTime;
+import java.util.List;
 
 @Entity
 @Table(name = "read_receipts", indexes = {
@@ -36,6 +38,12 @@ public class ReadReceipt {
 
     @Column(name = "recipient_email", nullable = false, length = 255)
     private String recipientEmail;
+
+    @Column(name = "intended_recipients", length = 2000)
+    private String intendedRecipients;
+
+    @Transient
+    private List<ReadReceiptRecipientInfo> acceptedRecipients;
 
     @Column(length = 500)
     private String subject;

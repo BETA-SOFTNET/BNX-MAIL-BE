@@ -13,6 +13,9 @@ public interface ReadReceiptRepository extends JpaRepository<ReadReceipt, Long> 
     Optional<ReadReceipt> findBySendId(String sendId);
     Optional<ReadReceipt> findByMessageId(String messageId);
     Optional<ReadReceipt> findBySentUid(String sentUid);
+    Optional<ReadReceipt> findFirstBySenderEmailIgnoreCaseAndSentUidOrderByRequestedAtDesc(String senderEmail, String sentUid);
+    Optional<ReadReceipt> findFirstBySenderEmailIgnoreCaseAndMessageIdIgnoreCaseOrderByRequestedAtDesc(String senderEmail, String messageId);
+    Optional<ReadReceipt> findFirstBySendIdAndSenderEmailIgnoreCase(String sendId, String senderEmail);
     List<ReadReceipt> findBySenderEmail(String senderEmail);
     List<ReadReceipt> findByRecipientEmail(String recipientEmail);
     List<ReadReceipt> findBySenderEmailAndStatus(String senderEmail, String status);

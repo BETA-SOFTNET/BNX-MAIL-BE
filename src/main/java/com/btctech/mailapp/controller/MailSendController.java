@@ -111,7 +111,7 @@ public class MailSendController {
                     request.setSendId(sendId);
                 }
                 com.btctech.mailapp.entity.ReadReceipt receipt = readReceiptService.createReceiptRequest(
-                        fromEmail, userId, request.getTo(), request.getSubject(), sendId);
+                        fromEmail, userId, request.getTo(), request.getCc(), request.getBcc(), request.getSubject(), sendId);
                 request.setReadReceiptId(receipt.getReceiptId());
             }
 

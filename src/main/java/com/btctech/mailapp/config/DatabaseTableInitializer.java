@@ -235,6 +235,35 @@ public class DatabaseTableInitializer implements CommandLineRunner {
             """);
 
             try {
+                jdbcTemplate.execute("ALTER TABLE read_receipts ADD COLUMN IF NOT EXISTS intended_recipients VARCHAR(2000) NULL");
+            } catch (Exception ignoreEx) {
+                // Ignore if column already exists
+            }
+
+            jdbcTemplate.execute("""
+                CREATE TABLE IF NOT EXISTS read_receipt_responses (
+                    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+                    receipt_id VARCHAR(64) NOT NULL,
+                    message_id VARCHAR(255) NULL,
+                    sender_email VARCHAR(150) NOT NULL,
+                    sender_user_id BIGINT NULL,
+                    recipient_email VARCHAR(255) NOT NULL,
+                    recipient_user_id BIGINT NULL,
+                    recipient_name VARCHAR(255) NULL,
+                    status VARCHAR(32) NOT NULL,
+                    responded_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                    recipient_user_agent VARCHAR(255) NULL,
+                    declined_reason VARCHAR(255) NULL,
+                    created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+                    UNIQUE KEY uk_rr_resp_receipt_recipient (receipt_id, recipient_email),
+                    INDEX idx_rrr_receipt_id (receipt_id),
+                    INDEX idx_rrr_recipient_email (recipient_email),
+                    INDEX idx_rrr_sender_email (sender_email)
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
+            """);
+
+            try {
                 jdbcTemplate.execute("ALTER TABLE pending_emails ADD COLUMN IF NOT EXISTS request_read_receipt BOOLEAN DEFAULT FALSE");
                 jdbcTemplate.execute("ALTER TABLE pending_emails ADD COLUMN IF NOT EXISTS read_receipt_id VARCHAR(64) NULL");
             } catch (Exception ignoreEx) {

@@ -4,15 +4,20 @@ import com.btctech.mailapp.dto.EmailDTO;
 import com.btctech.mailapp.entity.AccountType;
 import com.btctech.mailapp.entity.Organization;
 import com.btctech.mailapp.entity.ReadReceipt;
+import com.btctech.mailapp.entity.ReadReceiptResponse;
 import com.btctech.mailapp.entity.User;
 import com.btctech.mailapp.exception.MailException;
+import com.btctech.mailapp.repository.MailAccountRepository;
 import com.btctech.mailapp.repository.ReadReceiptRepository;
+import com.btctech.mailapp.repository.ReadReceiptResponseRepository;
 import com.btctech.mailapp.repository.UserRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 
 import java.time.LocalDateTime;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -23,13 +28,18 @@ class ReadReceiptServiceTest {
 
     private ReadReceiptRepository readReceiptRepository;
     private UserRepository userRepository;
+    private ReadReceiptResponseRepository readReceiptResponseRepository;
+    private MailAccountRepository mailAccountRepository;
     private ReadReceiptService readReceiptService;
 
     @BeforeEach
     void setUp() {
         readReceiptRepository = mock(ReadReceiptRepository.class);
         userRepository = mock(UserRepository.class);
-        readReceiptService = new ReadReceiptService(readReceiptRepository, userRepository);
+        readReceiptResponseRepository = mock(ReadReceiptResponseRepository.class);
+        mailAccountRepository = mock(MailAccountRepository.class);
+        readReceiptService = new ReadReceiptService(
+                readReceiptRepository, userRepository, readReceiptResponseRepository, mailAccountRepository);
     }
 
     @Test
@@ -205,7 +215,8 @@ class ReadReceiptServiceTest {
                 .status("READ")
                 .respondedAt(LocalDateTime.now())
                 .build();
-        when(readReceiptRepository.findBySentUid("555")).thenReturn(Optional.of(receipt));
+        when(readReceiptRepository.findFirstBySenderEmailIgnoreCaseAndSentUidOrderByRequestedAtDesc("vendor@supply.com", "555"))
+                .thenReturn(Optional.of(receipt));
 
         EmailDTO dto = new EmailDTO();
         dto.setUid("555");
@@ -235,5 +246,177 @@ class ReadReceiptServiceTest {
         );
 
         assertTrue(exception.getMessage().contains("only available to Business Accounts"));
+    }
+
+    @Test
+    @DisplayName("Scenario 11: Unrelated user (Account C) cannot respond to receipt meant for Account B")
+    void testUnrelatedUserCannotRespondToReceipt() {
+        ReadReceipt receipt = ReadReceipt.builder()
+                .receiptId("rr-auth-1")
+                .senderEmail("accounta@corp.com")
+                .recipientEmail("accountb@bnxmail.com")
+                .intendedRecipients("accountb@bnxmail.com")
+                .status("PENDING")
+                .build();
+        when(readReceiptRepository.findByReceiptId("rr-auth-1")).thenReturn(Optional.of(receipt));
+
+        MailException ex = assertThrows(MailException.class, () ->
+                readReceiptService.respondToReceipt("rr-auth-1", "accountc@bnxmail.com", "ACCEPT", "Chrome", null)
+        );
+
+        assertTrue(ex.getMessage().contains("not an intended recipient"));
+        verify(readReceiptResponseRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("Scenario 12: Sender cannot respond to their own read receipt request")
+    void testSenderCannotRespondToOwnReceipt() {
+        ReadReceipt receipt = ReadReceipt.builder()
+                .receiptId("rr-self-1")
+                .senderEmail("accounta@corp.com")
+                .recipientEmail("accountb@bnxmail.com")
+                .intendedRecipients("accountb@bnxmail.com")
+                .status("PENDING")
+                .build();
+        when(readReceiptRepository.findByReceiptId("rr-self-1")).thenReturn(Optional.of(receipt));
+
+        MailException ex = assertThrows(MailException.class, () ->
+                readReceiptService.respondToReceipt("rr-self-1", "accounta@corp.com", "ACCEPT", "Chrome", null)
+        );
+
+        assertNotNull(ex.getMessage());
+        verify(readReceiptResponseRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("Scenario 13: Multi-recipient displays ONLY recipients who individually accepted and prevents duplicates")
+    void testMultiRecipientTracksOnlyAcceptedResponders() {
+        User senderUser = new User();
+        senderUser.setId(1L);
+        senderUser.setEmail("accounta@corp.com");
+        senderUser.setAccountType(AccountType.BUSINESS);
+        when(userRepository.findByEmail("accounta@corp.com")).thenReturn(Optional.of(senderUser));
+
+        User userB = new User();
+        userB.setId(2L);
+        userB.setEmail("accountb@bnxmail.com");
+        userB.setFirstName("Account");
+        userB.setLastName("B");
+        when(userRepository.findByEmail("accountb@bnxmail.com")).thenReturn(Optional.of(userB));
+
+        User userC = new User();
+        userC.setId(3L);
+        userC.setEmail("accountc@bnxmail.com");
+        userC.setFirstName("Account");
+        userC.setLastName("C");
+        when(userRepository.findByEmail("accountc@bnxmail.com")).thenReturn(Optional.of(userC));
+
+        ReadReceipt receipt = ReadReceipt.builder()
+                .receiptId("rr-multi-1")
+                .senderEmail("accounta@corp.com")
+                .senderUserId(1L)
+                .recipientEmail("accountb@bnxmail.com, accountc@bnxmail.com")
+                .intendedRecipients("accountb@bnxmail.com, accountc@bnxmail.com")
+                .status("PENDING")
+                .build();
+
+        List<ReadReceiptResponse> storedResponses = new ArrayList<>();
+        when(readReceiptRepository.findByReceiptId("rr-multi-1")).thenReturn(Optional.of(receipt));
+        when(readReceiptRepository.save(any(ReadReceipt.class))).thenAnswer(inv -> inv.getArgument(0));
+        when(readReceiptResponseRepository.findByReceiptIdAndRecipientEmailIgnoreCase(eq("rr-multi-1"), anyString()))
+                .thenAnswer(inv -> {
+                    String target = inv.getArgument(1);
+                    return storedResponses.stream()
+                            .filter(r -> r.getRecipientEmail().equalsIgnoreCase(target))
+                            .findFirst();
+                });
+        when(readReceiptResponseRepository.save(any(ReadReceiptResponse.class)))
+                .thenAnswer(inv -> {
+                    ReadReceiptResponse r = inv.getArgument(0);
+                    storedResponses.add(r);
+                    return r;
+                });
+        when(readReceiptResponseRepository.findByReceiptIdAndStatusOrderByRespondedAtAsc("rr-multi-1", "READ"))
+                .thenAnswer(inv -> storedResponses.stream().filter(r -> "READ".equals(r.getStatus())).toList());
+        when(readReceiptResponseRepository.findByReceiptIdOrderByRespondedAtAsc("rr-multi-1"))
+                .thenAnswer(inv -> new ArrayList<>(storedResponses));
+
+        // Account B accepts
+        ReadReceipt afterB = readReceiptService.respondToReceipt("rr-multi-1", "accountb@bnxmail.com", "ACCEPT", "Chrome", null);
+        assertEquals("READ", afterB.getStatus());
+        assertEquals("accountb@bnxmail.com", afterB.getRecipientEmail());
+
+        // Account C declines -> Account C must NOT appear in accepted list
+        readReceiptService.respondToReceipt("rr-multi-1", "accountc@bnxmail.com", "DECLINE", "Chrome", "No");
+
+        EmailDTO sentDto = new EmailDTO();
+        sentDto.setReadReceiptId("rr-multi-1");
+        readReceiptService.enrichSentEmailDtoWithReceipt(sentDto, "accounta@corp.com");
+
+        assertEquals("READ", sentDto.getReadReceiptStatus());
+        assertEquals("accountb@bnxmail.com", sentDto.getReadReceiptRecipient());
+        assertNotNull(sentDto.getReadReceiptAcceptedRecipients());
+        assertEquals(1, sentDto.getReadReceiptAcceptedRecipients().size());
+        assertEquals("accountb@bnxmail.com", sentDto.getReadReceiptAcceptedRecipients().get(0).getEmail());
+        assertEquals("Account B", sentDto.getReadReceiptAcceptedRecipients().get(0).getName());
+
+        // Account B duplicate accept must be rejected
+        assertThrows(MailException.class, () ->
+                readReceiptService.respondToReceipt("rr-multi-1", "accountb@bnxmail.com", "ACCEPT", "Chrome", null)
+        );
+    }
+
+    @Test
+    @DisplayName("Scenario 14: Same sentUid or subject on another sender's receipt never leaks across emails/accounts")
+    void testNoCrossAccountSentUidOrSubjectLeakage() {
+        User senderA = new User();
+        senderA.setId(10L);
+        senderA.setEmail("accounta@corp.com");
+        senderA.setAccountType(AccountType.BUSINESS);
+        when(userRepository.findByEmail("accounta@corp.com")).thenReturn(Optional.of(senderA));
+
+        when(readReceiptRepository.findFirstBySenderEmailIgnoreCaseAndSentUidOrderByRequestedAtDesc("accounta@corp.com", "555"))
+                .thenReturn(Optional.empty());
+
+        EmailDTO unrelatedEmail = new EmailDTO();
+        unrelatedEmail.setUid("555");
+        unrelatedEmail.setSubject("Weekly Update");
+        readReceiptService.enrichSentEmailDtoWithReceipt(unrelatedEmail, "accounta@corp.com");
+
+        assertNull(unrelatedEmail.getReadReceiptStatus());
+        assertNull(unrelatedEmail.getReadReceiptRecipient());
+        verify(readReceiptRepository, never()).findBySentUid(anyString());
+        verify(readReceiptRepository, never()).findFirstBySenderEmailAndSubjectOrderByRequestedAtDesc(anyString(), anyString());
+    }
+
+    @Test
+    @DisplayName("Scenario 15: Message-ID matches even when bracketed vs unbracketed")
+    void testMessageIdMatchesCleanAndBracketed() {
+        User senderA = new User();
+        senderA.setId(10L);
+        senderA.setEmail("accounta@corp.com");
+        senderA.setAccountType(AccountType.BUSINESS);
+        when(userRepository.findByEmail("accounta@corp.com")).thenReturn(Optional.of(senderA));
+
+        ReadReceipt receipt = ReadReceipt.builder()
+                .receiptId("rr-msg-1")
+                .senderEmail("accounta@corp.com")
+                .recipientEmail("accountb@bnxmail.com")
+                .messageId("<uuid-123@mail.bnxmail.com>")
+                .status("READ")
+                .respondedAt(LocalDateTime.now())
+                .build();
+
+        when(readReceiptRepository.findFirstBySenderEmailIgnoreCaseAndMessageIdIgnoreCaseOrderByRequestedAtDesc("accounta@corp.com", "uuid-123@mail.bnxmail.com"))
+                .thenReturn(Optional.empty());
+        when(readReceiptRepository.findFirstBySenderEmailIgnoreCaseAndMessageIdIgnoreCaseOrderByRequestedAtDesc("accounta@corp.com", "<uuid-123@mail.bnxmail.com>"))
+                .thenReturn(Optional.of(receipt));
+
+        EmailDTO sentDto = new EmailDTO();
+        sentDto.setMessageId("uuid-123@mail.bnxmail.com");
+        readReceiptService.enrichSentEmailDtoWithReceipt(sentDto, "accounta@corp.com");
+
+        assertEquals("READ", sentDto.getReadReceiptStatus());
+        assertEquals("accountb@bnxmail.com", sentDto.getReadReceiptRecipient());
     }
 }
