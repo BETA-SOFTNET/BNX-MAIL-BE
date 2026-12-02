@@ -137,6 +137,8 @@ public class SecurityConfig {
             "http://test-cliks.beta-softnet.com",
             "https://cliksbusiness.com",
             "https://www.cliksbusiness.com",
+            "https://test.cliksbusiness.com",
+            "http://test.cliksbusiness.com",
             "http://cliksbusiness.com",
             "http://www.cliksbusiness.com",
             "https://*.cliksbusiness.com",

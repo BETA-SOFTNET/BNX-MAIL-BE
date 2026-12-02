@@ -40,6 +40,8 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
         "https://test-cliks.beta-softnet.com",
         "http://test-cliks.beta-softnet.com",
         "https://cliksbusiness.com",
+        "https://test.cliksbusiness.com",
+        "http://test.cliksbusiness.com",
         "https://account.beta-softnet.com",
         "https://www.beta-softnet.com",
         "https://beta-softnet.com",
