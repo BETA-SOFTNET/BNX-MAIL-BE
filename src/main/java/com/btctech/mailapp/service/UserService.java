@@ -300,6 +300,7 @@ public class UserService {
     /**
      * Authenticate user by email
      */
+    @Transactional
     public LoginResult authenticate(String email, String password) {
         if (email == null || email.trim().isEmpty() || password == null) {
             log.warn("[AUTH DIAGNOSTIC] Rejected authentication: email or password is null/empty");
@@ -316,7 +317,8 @@ public class UserService {
 
         log.info("[AUTH DIAGNOSTIC] Authenticating identifier: '{}', usernamePart: '{}'", cleanEmail, usernamePart);
 
-        List<User> candidates = resolveLoginCandidates(cleanEmail, lowerEmail, usernamePart, domainPart);
+        List<User> tier1MailOwners = resolveTier1MailAccountOwners(cleanEmail, lowerEmail);
+        List<User> candidates = resolveLoginCandidates(cleanEmail, lowerEmail, usernamePart, domainPart, tier1MailOwners);
 
         if (candidates.isEmpty()) {
             log.warn("[AUTH DIAGNOSTIC] User lookup failed for identifier: '{}', usernamePart: '{}'", cleanEmail,
@@ -324,25 +326,34 @@ public class UserService {
             throw new MailException("Invalid credentials");
         }
 
+        User user = null;
+
         // If Tier 1 matched only a mislinked MailAccount owner while a direct User owner exists without mailboxes,
         // prevent the mislinked owner's password from authenticating and allow recovery only with the true owner's password.
-        User mislinkedShadowOwner = detectMislinkedDirectOwner(cleanEmail, usernamePart, domainPart, candidates);
+        User mislinkedShadowOwner = detectMislinkedDirectOwner(cleanEmail, usernamePart, domainPart, tier1MailOwners);
         if (mislinkedShadowOwner != null) {
-            User recovered = attemptMislinkedMailboxRecovery(cleanEmail, lowerEmail, usernamePart, domainPart, password, candidates);
-            if (recovered == null) {
+            user = attemptMislinkedMailboxRecovery(cleanEmail, lowerEmail, usernamePart, domainPart, password,
+                    tier1MailOwners, true);
+            if (user == null) {
                 log.warn("[AUTH DIAGNOSTIC] Password verification failed for identifier: '{}'", cleanEmail);
                 throw new MailException("Invalid credentials");
             }
-            candidates = List.of(recovered);
         }
 
-        User user = candidates.stream()
-                .filter(candidate -> matchesUserOrMailboxPassword(candidate, cleanEmail, lowerEmail, password))
-                .findFirst()
-                .orElse(null);
+        if (user == null) {
+            user = candidates.stream()
+                    .filter(candidate -> matchesUserOrMailboxPassword(candidate, cleanEmail, lowerEmail, password))
+                    .findFirst()
+                    .orElse(null);
+
+            if (user != null && !tier1MailOwners.isEmpty() && !containsUser(tier1MailOwners, user)) {
+                reassignMislinkedMailbox(cleanEmail, lowerEmail, password, user, tier1MailOwners);
+            }
+        }
 
         if (user == null) {
-            user = attemptMislinkedMailboxRecovery(cleanEmail, lowerEmail, usernamePart, domainPart, password, candidates);
+            user = attemptMislinkedMailboxRecovery(cleanEmail, lowerEmail, usernamePart, domainPart, password,
+                    candidates, false);
         }
 
         if (user == null) {
@@ -358,8 +369,8 @@ public class UserService {
         // registered accounts
         if (user.getEmail() == null || user.getEmail().trim().isEmpty()
                 || user.getEmail().trim().toLowerCase(java.util.Locale.ROOT).endsWith("@btctech.shop")) {
-            String healedUserEmail = user.getUsername().trim().toLowerCase(java.util.Locale.ROOT) + "@bnxmail.com";
-            if (userRepository.findFirstByEmailIgnoreCase(healedUserEmail).isEmpty()) {
+            String healedUserEmail = buildCanonicalEmailForUser(user);
+            if (healedUserEmail != null && userRepository.findFirstByEmailIgnoreCase(healedUserEmail).isEmpty()) {
                 user.setEmail(healedUserEmail);
                 userRepository.save(user);
                 log.info("[AUTH DIAGNOSTIC] Auto-healed User {} email to {}", user.getId(), user.getEmail());
@@ -369,15 +380,21 @@ public class UserService {
         try {
             List<MailAccount> accounts = mailAccountRepository.findByUserId(user.getId());
             if (accounts != null) {
+                String fallbackLocal = extractLocalPart(user.getUsername());
+                String targetDomain = resolveCanonicalDomain(user);
                 for (MailAccount ma : accounts) {
                     if (ma.getEmail() != null
                             && ma.getEmail().trim().toLowerCase(java.util.Locale.ROOT).endsWith("@btctech.shop")) {
-                        String healed = (ma.getEmailName() != null ? ma.getEmailName().trim() : user.getUsername().trim())
-                                .toLowerCase(java.util.Locale.ROOT) + "@bnxmail.com";
-                        if (!mailAccountRepository.existsByEmail(healed)) {
-                            ma.setEmail(healed);
-                            mailAccountRepository.save(ma);
-                            log.info("[AUTH DIAGNOSTIC] Auto-healed MailAccount {} to {}", ma.getId(), healed);
+                        String local = (ma.getEmailName() != null && !ma.getEmailName().trim().isEmpty())
+                                ? ma.getEmailName().trim().toLowerCase(java.util.Locale.ROOT)
+                                : fallbackLocal;
+                        if (local != null && !local.isEmpty()) {
+                            String healed = local + "@" + targetDomain;
+                            if (!mailAccountRepository.existsByEmail(healed)) {
+                                ma.setEmail(healed);
+                                mailAccountRepository.save(ma);
+                                log.info("[AUTH DIAGNOSTIC] Auto-healed MailAccount {} to {}", ma.getId(), healed);
+                            }
                         }
                     }
                 }
@@ -408,38 +425,65 @@ public class UserService {
         return new LoginResult(user, autoUpgraded);
     }
 
+    private List<User> resolveTier1MailAccountOwners(String cleanEmail, String lowerEmail) {
+        java.util.Map<Long, User> byId = new java.util.LinkedHashMap<>();
+        List<User> noIdFallbacks = new java.util.ArrayList<>();
+
+        safeOptional(() -> userRepository.findByEmail(cleanEmail)).ifPresent(u -> addCandidate(byId, noIdFallbacks, u));
+        if (!lowerEmail.equals(cleanEmail)) {
+            safeOptional(() -> userRepository.findByEmail(lowerEmail))
+                    .ifPresent(u -> addCandidate(byId, noIdFallbacks, u));
+        }
+        safeOptional(() -> userRepository.findByMailAccountEmailIgnoreCase(cleanEmail))
+                .ifPresent(u -> addCandidate(byId, noIdFallbacks, u));
+        if (!lowerEmail.equals(cleanEmail)) {
+            safeOptional(() -> userRepository.findByMailAccountEmailIgnoreCase(lowerEmail))
+                    .ifPresent(u -> addCandidate(byId, noIdFallbacks, u));
+        }
+        for (User u : safeList(() -> userRepository.findAllByMailAccountEmailIgnoreCase(cleanEmail))) {
+            addCandidate(byId, noIdFallbacks, u);
+        }
+        if (!lowerEmail.equals(cleanEmail)) {
+            for (User u : safeList(() -> userRepository.findAllByMailAccountEmailIgnoreCase(lowerEmail))) {
+                addCandidate(byId, noIdFallbacks, u);
+            }
+        }
+
+        java.util.List<MailAccount> matchingAccounts = new java.util.ArrayList<>();
+        safeOptional(() -> mailAccountRepository.findByEmail(cleanEmail)).ifPresent(matchingAccounts::add);
+        if (!lowerEmail.equals(cleanEmail)) {
+            safeOptional(() -> mailAccountRepository.findByEmail(lowerEmail)).ifPresent(matchingAccounts::add);
+        }
+        matchingAccounts.addAll(safeList(() -> mailAccountRepository.findAllByEmailIgnoreCase(cleanEmail)));
+        if (!lowerEmail.equals(cleanEmail)) {
+            matchingAccounts.addAll(safeList(() -> mailAccountRepository.findAllByEmailIgnoreCase(lowerEmail)));
+        }
+
+        for (MailAccount ma : matchingAccounts) {
+            if (ma != null && ma.getUserId() != null) {
+                userRepository.findById(ma.getUserId())
+                        .ifPresent(u -> addCandidate(byId, noIdFallbacks, u));
+            }
+        }
+
+        return combineCandidates(byId, noIdFallbacks);
+    }
+
     /**
      * Resolve login candidates in strict ownership priority:
      * 1. Exact MailAccount email owner
      * 2. Direct User.email owner
-     * 3. Direct User.username owner (or
-     * bare/bnxmail/btctech.shop/matching-org-domain usernamePart)
-     * 4. Recovery email owner(s) when no direct mailbox, email, or username owner
-     * exists
+     * 3. Direct User.username owner (or bare/bnxmail/btctech.shop/matching-org-domain usernamePart)
+     * 4. Recovery email owner(s) ONLY when no direct mailbox, email, or username owner exists
      */
     private List<User> resolveLoginCandidates(String cleanEmail, String lowerEmail,
-            String usernamePart, String domainPart) {
+            String usernamePart, String domainPart, List<User> tier1MailOwners) {
         java.util.Map<Long, User> byId = new java.util.LinkedHashMap<>();
         List<User> noIdFallbacks = new java.util.ArrayList<>();
 
         // Tier 1: MailAccount owner(s)
-        safeOptional(() -> userRepository.findByEmail(cleanEmail)).ifPresent(u -> addCandidate(byId, noIdFallbacks, u));
-        if (byId.isEmpty() && noIdFallbacks.isEmpty()) {
-            safeOptional(() -> userRepository.findByMailAccountEmailIgnoreCase(cleanEmail))
-                    .ifPresent(u -> addCandidate(byId, noIdFallbacks, u));
-        }
-        if (byId.isEmpty() && noIdFallbacks.isEmpty()) {
-            Optional<MailAccount> maOpt = safeOptional(() -> mailAccountRepository.findByEmail(cleanEmail));
-            if (maOpt.isEmpty() && !lowerEmail.equals(cleanEmail)) {
-                maOpt = safeOptional(() -> mailAccountRepository.findByEmail(lowerEmail));
-            }
-            if (maOpt.isPresent() && maOpt.get().getUserId() != null) {
-                userRepository.findById(maOpt.get().getUserId())
-                        .ifPresent(u -> addCandidate(byId, noIdFallbacks, u));
-            }
-        }
-        if (!byId.isEmpty() || !noIdFallbacks.isEmpty()) {
-            return combineCandidates(byId, noIdFallbacks);
+        for (User u : tier1MailOwners) {
+            addCandidate(byId, noIdFallbacks, u);
         }
 
         // Tier 2: Direct User.email owner(s)
@@ -451,13 +495,14 @@ public class UserService {
         }
         safeOptional(() -> userRepository.findFirstByEmailIgnoreCase(cleanEmail))
                 .ifPresent(u -> addCandidate(byId, noIdFallbacks, u));
-        if (!byId.isEmpty() || !noIdFallbacks.isEmpty()) {
-            return combineCandidates(byId, noIdFallbacks);
-        }
 
         // Tier 3: Direct User.username match
         safeOptional(() -> userRepository.findByUsername(cleanEmail))
                 .ifPresent(u -> addCandidate(byId, noIdFallbacks, u));
+        if (!lowerEmail.equals(cleanEmail)) {
+            safeOptional(() -> userRepository.findByUsername(lowerEmail))
+                    .ifPresent(u -> addCandidate(byId, noIdFallbacks, u));
+        }
         for (User u : identifierMatches) {
             if (u.getUsername() != null && u.getUsername().trim().equalsIgnoreCase(cleanEmail)) {
                 addCandidate(byId, noIdFallbacks, u);
@@ -479,18 +524,18 @@ public class UserService {
                 }
             }
         } else if (cleanEmail.contains("@") && !domainPart.isEmpty()) {
-            // Allow custom business domain fallback only when the user's Organization owns
-            // that domain
+            // Allow custom business domain fallback only when the user's Organization owns that domain
             List<User> domainUsers = new java.util.ArrayList<>();
             safeOptional(() -> userRepository.findByUsernameIgnoreCase(usernamePart)).ifPresent(domainUsers::add);
+            safeOptional(() -> userRepository.findByUsername(usernamePart)).ifPresent(domainUsers::add);
             for (User u : safeList(() -> userRepository.findByIdentifierIgnoreCase(usernamePart))) {
                 if (u.getUsername() != null && u.getUsername().trim().equalsIgnoreCase(usernamePart)) {
                     domainUsers.add(u);
                 }
             }
             for (User u : domainUsers) {
-                if (u.getOrganization() != null && u.getOrganization().getDomain() != null
-                        && u.getOrganization().getDomain().trim().equalsIgnoreCase(domainPart)) {
+                String orgDomain = getOrganizationDomain(u);
+                if (orgDomain != null && orgDomain.equalsIgnoreCase(domainPart)) {
                     addCandidate(byId, noIdFallbacks, u);
                 }
             }
@@ -500,8 +545,7 @@ public class UserService {
             return combineCandidates(byId, noIdFallbacks);
         }
 
-        // Tier 4: Recovery email owner(s) when no direct email/mailbox/username owner
-        // exists
+        // Tier 4: Recovery email owner(s) ONLY when no direct email/mailbox/username owner exists
         for (User u : identifierMatches) {
             if (u.getRecoveryEmail() != null && u.getRecoveryEmail().trim().equalsIgnoreCase(cleanEmail)) {
                 addCandidate(byId, noIdFallbacks, u);
@@ -528,6 +572,21 @@ public class UserService {
         List<User> combined = new java.util.ArrayList<>(byId.values());
         combined.addAll(noIdFallbacks);
         return combined;
+    }
+
+    private boolean containsUser(List<User> list, User target) {
+        if (list == null || target == null) {
+            return false;
+        }
+        for (User u : list) {
+            if (u == target) {
+                return true;
+            }
+            if (u != null && target.getId() != null && target.getId().equals(u.getId())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private <T> Optional<T> safeOptional(java.util.function.Supplier<Optional<T>> query) {
@@ -582,8 +641,26 @@ public class UserService {
      * such as {BLF-CRYPT}, {bcrypt}, or {CRYPT} and whitespace edge cases.
      */
     private boolean matchesStoredPassword(String rawPassword, String storedHash) {
-        if (rawPassword == null || storedHash == null || storedHash.trim().isEmpty()) {
+        String normalizedHash = stripPasswordPrefix(storedHash);
+        if (rawPassword == null || normalizedHash == null) {
             return false;
+        }
+        try {
+            if (passwordEncoder.matches(rawPassword, normalizedHash)) {
+                return true;
+            }
+            return !rawPassword.equals(rawPassword.trim())
+                    && passwordEncoder.matches(rawPassword.trim(), normalizedHash);
+        } catch (IllegalArgumentException ex) {
+            log.warn("[AUTH DIAGNOSTIC] Invalid password hash format encountered during verification: {}",
+                    ex.getMessage());
+            return false;
+        }
+    }
+
+    private String stripPasswordPrefix(String storedHash) {
+        if (storedHash == null || storedHash.trim().isEmpty()) {
+            return null;
         }
         String normalizedHash = storedHash.trim();
         String lowerPrefix = normalizedHash.toLowerCase(java.util.Locale.ROOT);
@@ -594,11 +671,117 @@ public class UserService {
         } else if (lowerPrefix.startsWith("{crypt}$2")) {
             normalizedHash = normalizedHash.substring("{crypt}".length()).trim();
         }
-        if (passwordEncoder.matches(rawPassword, normalizedHash)) {
+        return normalizedHash.isEmpty() ? null : normalizedHash;
+    }
+
+    private String extractLocalPart(String value) {
+        if (value == null || value.trim().isEmpty()) {
+            return null;
+        }
+        String trimmed = value.trim().toLowerCase(java.util.Locale.ROOT);
+        int at = trimmed.indexOf('@');
+        return at >= 0 ? trimmed.substring(0, at).trim() : trimmed;
+    }
+
+    private String getOrganizationDomain(User user) {
+        try {
+            if (user != null && user.getOrganization() != null && user.getOrganization().getDomain() != null) {
+                String dom = user.getOrganization().getDomain().trim().toLowerCase(java.util.Locale.ROOT);
+                return dom.isEmpty() ? null : dom;
+            }
+        } catch (Exception ignored) {
+        }
+        return null;
+    }
+
+    private String resolveCanonicalDomain(User user) {
+        if (user != null && user.getAccountType() == AccountType.BUSINESS) {
+            String orgDomain = getOrganizationDomain(user);
+            if (orgDomain != null) {
+                return orgDomain;
+            }
+        }
+        return "bnxmail.com";
+    }
+
+    private String buildCanonicalEmailForUser(User user) {
+        if (user == null || user.getUsername() == null || user.getUsername().trim().isEmpty()) {
+            return null;
+        }
+        String trimmedUsername = user.getUsername().trim().toLowerCase(java.util.Locale.ROOT);
+        if (trimmedUsername.contains("@")) {
+            if (trimmedUsername.endsWith("@btctech.shop")) {
+                String local = extractLocalPart(trimmedUsername);
+                return (local != null && !local.isEmpty()) ? local + "@" + resolveCanonicalDomain(user) : null;
+            }
+            return trimmedUsername;
+        }
+        return trimmedUsername + "@" + resolveCanonicalDomain(user);
+    }
+
+    private boolean isDirectlyOwnedByUser(User user, String cleanEmail, String usernamePart, String domainPart) {
+        if (user == null) {
+            return false;
+        }
+        if (user.getEmail() != null && user.getEmail().trim().equalsIgnoreCase(cleanEmail)) {
             return true;
         }
-        return !rawPassword.equals(rawPassword.trim())
-                && passwordEncoder.matches(rawPassword.trim(), normalizedHash);
+        if (user.getUsername() == null) {
+            return false;
+        }
+        String trimmedUsername = user.getUsername().trim();
+        if (trimmedUsername.equalsIgnoreCase(cleanEmail)) {
+            return true;
+        }
+        if (!trimmedUsername.equalsIgnoreCase(usernamePart)) {
+            return false;
+        }
+        if (!cleanEmail.contains("@") || "bnxmail.com".equals(domainPart) || "btctech.shop".equals(domainPart)) {
+            return true;
+        }
+        String orgDomain = getOrganizationDomain(user);
+        return orgDomain != null && orgDomain.equalsIgnoreCase(domainPart);
+    }
+
+    private java.util.Map<Long, User> findDirectOwnersExcluding(String cleanEmail, String usernamePart,
+            String domainPart, List<User> excludedUsers) {
+        java.util.Set<Long> excludedIds = new java.util.HashSet<>();
+        if (excludedUsers != null) {
+            for (User u : excludedUsers) {
+                if (u != null && u.getId() != null) {
+                    excludedIds.add(u.getId());
+                }
+            }
+        }
+
+        java.util.Map<Long, User> directOwners = new java.util.LinkedHashMap<>();
+        for (User u : safeList(() -> userRepository.findByIdentifierIgnoreCase(cleanEmail))) {
+            if (u.getId() != null && !excludedIds.contains(u.getId())
+                    && isDirectlyOwnedByUser(u, cleanEmail, usernamePart, domainPart)) {
+                directOwners.putIfAbsent(u.getId(), u);
+            }
+        }
+        safeOptional(() -> userRepository.findFirstByEmailIgnoreCase(cleanEmail)).ifPresent(u -> {
+            if (u.getId() != null && !excludedIds.contains(u.getId())
+                    && isDirectlyOwnedByUser(u, cleanEmail, usernamePart, domainPart)) {
+                directOwners.putIfAbsent(u.getId(), u);
+            }
+        });
+        if (!usernamePart.isEmpty()) {
+            safeOptional(() -> userRepository.findByUsernameIgnoreCase(usernamePart)).ifPresent(u -> {
+                if (u.getId() != null && !excludedIds.contains(u.getId())
+                        && isDirectlyOwnedByUser(u, cleanEmail, usernamePart, domainPart)) {
+                    directOwners.putIfAbsent(u.getId(), u);
+                }
+            });
+            for (User u : safeList(() -> userRepository.findByIdentifierIgnoreCase(usernamePart))) {
+                if (u.getId() != null && !excludedIds.contains(u.getId())
+                        && isDirectlyOwnedByUser(u, cleanEmail, usernamePart, domainPart)) {
+                    directOwners.putIfAbsent(u.getId(), u);
+                }
+            }
+        }
+        return directOwners;
     }
 
     /**
@@ -606,30 +789,21 @@ public class UserService {
      * while another distinct User record directly owns cleanEmail and currently has zero MailAccounts.
      */
     private User detectMislinkedDirectOwner(String cleanEmail, String usernamePart, String domainPart,
-            List<User> candidates) {
-        if (!cleanEmail.contains("@")) {
+            List<User> tier1Owners) {
+        if (!cleanEmail.contains("@") || tier1Owners == null || tier1Owners.isEmpty()) {
             return null;
         }
-        for (User candidate : candidates) {
-            boolean directlyOwned = (candidate.getEmail() != null && candidate.getEmail().trim().equalsIgnoreCase(cleanEmail))
-                    || (candidate.getUsername() != null && candidate.getUsername().trim().equalsIgnoreCase(usernamePart));
-            if (directlyOwned) {
+        for (User owner : tier1Owners) {
+            if (isDirectlyOwnedByUser(owner, cleanEmail, usernamePart, domainPart)) {
                 return null;
             }
         }
-        java.util.Set<Long> candidateIds = new java.util.HashSet<>();
-        for (User candidate : candidates) {
-            if (candidate.getId() != null) {
-                candidateIds.add(candidate.getId());
-            }
-        }
-        for (User u : safeList(() -> userRepository.findByIdentifierIgnoreCase(cleanEmail))) {
-            if (u.getId() != null && !candidateIds.contains(u.getId())
-                    && u.getEmail() != null && u.getEmail().trim().equalsIgnoreCase(cleanEmail)) {
-                List<MailAccount> ownerBoxes = mailAccountRepository.findByUserId(u.getId());
-                if (ownerBoxes == null || ownerBoxes.isEmpty()) {
-                    return u;
-                }
+        java.util.Map<Long, User> directOwners = findDirectOwnersExcluding(cleanEmail, usernamePart, domainPart,
+                tier1Owners);
+        for (User u : directOwners.values()) {
+            List<MailAccount> ownerBoxes = mailAccountRepository.findByUserId(u.getId());
+            if (ownerBoxes == null || ownerBoxes.isEmpty()) {
+                return u;
             }
         }
         return null;
@@ -642,80 +816,85 @@ public class UserService {
      * overrides an account whose own User.email/username directly matches the identifier.
      */
     private User attemptMislinkedMailboxRecovery(String cleanEmail, String lowerEmail, String usernamePart,
-            String domainPart, String rawPassword, List<User> failedCandidates) {
+            String domainPart, String rawPassword, List<User> failedCandidates, boolean requireEmptyOwnerBoxes) {
         if (!cleanEmail.contains("@")) {
             return null;
         }
-        for (User failed : failedCandidates) {
-            boolean directlyOwned = (failed.getEmail() != null && failed.getEmail().trim().equalsIgnoreCase(cleanEmail))
-                    || (failed.getUsername() != null && failed.getUsername().trim().equalsIgnoreCase(usernamePart));
-            if (directlyOwned) {
-                return null;
-            }
-        }
-
-        java.util.Set<Long> failedIds = new java.util.HashSet<>();
-        for (User failed : failedCandidates) {
-            if (failed.getId() != null) {
-                failedIds.add(failed.getId());
-            }
-        }
-
-        java.util.Map<Long, User> directOwners = new java.util.LinkedHashMap<>();
-        for (User u : safeList(() -> userRepository.findByIdentifierIgnoreCase(cleanEmail))) {
-            if (u.getId() != null && !failedIds.contains(u.getId())
-                    && u.getEmail() != null && u.getEmail().trim().equalsIgnoreCase(cleanEmail)) {
-                directOwners.putIfAbsent(u.getId(), u);
-            }
-        }
-        safeOptional(() -> userRepository.findFirstByEmailIgnoreCase(cleanEmail)).ifPresent(u -> {
-            if (u.getId() != null && !failedIds.contains(u.getId())) {
-                directOwners.putIfAbsent(u.getId(), u);
-            }
-        });
-        if ("bnxmail.com".equals(domainPart) || "btctech.shop".equals(domainPart)) {
-            for (User u : safeList(() -> userRepository.findByIdentifierIgnoreCase(usernamePart))) {
-                if (u.getId() != null && !failedIds.contains(u.getId())
-                        && u.getUsername() != null && u.getUsername().trim().equalsIgnoreCase(usernamePart)) {
-                    directOwners.putIfAbsent(u.getId(), u);
+        if (failedCandidates != null) {
+            for (User failed : failedCandidates) {
+                if (isDirectlyOwnedByUser(failed, cleanEmail, usernamePart, domainPart)) {
+                    return null;
                 }
             }
         }
 
+        java.util.Map<Long, User> directOwners = findDirectOwnersExcluding(cleanEmail, usernamePart, domainPart,
+                failedCandidates);
         for (User trueOwner : directOwners.values()) {
             if (!matchesStoredPassword(rawPassword, trueOwner.getPassword())) {
                 continue;
             }
             List<MailAccount> ownerBoxes = mailAccountRepository.findByUserId(trueOwner.getId());
-            if (ownerBoxes != null && !ownerBoxes.isEmpty()) {
+            if (requireEmptyOwnerBoxes && ownerBoxes != null && !ownerBoxes.isEmpty()) {
                 continue;
             }
-            Optional<MailAccount> mislinkedOpt = safeOptional(() -> mailAccountRepository.findByEmail(cleanEmail));
-            if (mislinkedOpt.isEmpty() && !lowerEmail.equals(cleanEmail)) {
-                mislinkedOpt = safeOptional(() -> mailAccountRepository.findByEmail(lowerEmail));
-            }
-            if (mislinkedOpt.isPresent()) {
-                MailAccount mislinked = mislinkedOpt.get();
-                Long oldUserId = mislinked.getUserId();
-                mislinked.setUserId(trueOwner.getId());
-                mislinked.setIsPrimary(true);
-                mislinked.setActive(true);
-                String hash = trueOwner.getPassword();
-                if (hash != null && !hash.startsWith("{")) {
-                    mislinked.setPassword("{BLF-CRYPT}" + hash);
-                }
-                if (sessionService != null) {
-                    try {
-                        mislinked.setEncryptedPassword(sessionService.encrypt(rawPassword));
-                    } catch (Exception ignored) {}
-                }
-                mailAccountRepository.save(mislinked);
-                log.info("[AUTH DIAGNOSTIC] Recovered mislinked MailAccount '{}' from userId={} to verified owner userId={}",
-                        mislinked.getEmail(), oldUserId, trueOwner.getId());
-            }
+            reassignMislinkedMailbox(cleanEmail, lowerEmail, rawPassword, trueOwner, failedCandidates);
             return trueOwner;
         }
         return null;
+    }
+
+    private void reassignMislinkedMailbox(String cleanEmail, String lowerEmail, String rawPassword, User trueOwner,
+            List<User> currentHolders) {
+        java.util.Set<Long> holderIds = new java.util.HashSet<>();
+        if (currentHolders != null) {
+            for (User h : currentHolders) {
+                if (h != null && h.getId() != null) {
+                    holderIds.add(h.getId());
+                }
+            }
+        }
+        java.util.List<MailAccount> matches = new java.util.ArrayList<>();
+        safeOptional(() -> mailAccountRepository.findByEmail(cleanEmail)).ifPresent(matches::add);
+        if (matches.isEmpty() && !lowerEmail.equals(cleanEmail)) {
+            safeOptional(() -> mailAccountRepository.findByEmail(lowerEmail)).ifPresent(matches::add);
+        }
+        if (matches.isEmpty()) {
+            matches.addAll(safeList(() -> mailAccountRepository.findAllByEmailIgnoreCase(cleanEmail)));
+        }
+
+        List<MailAccount> ownerBoxes = mailAccountRepository.findByUserId(trueOwner.getId());
+        boolean ownerHasNoBoxes = (ownerBoxes == null || ownerBoxes.isEmpty());
+        String rawBcryptHash = stripPasswordPrefix(trueOwner.getPassword());
+
+        for (MailAccount mislinked : matches) {
+            if (mislinked == null || trueOwner.getId().equals(mislinked.getUserId())) {
+                continue;
+            }
+            if (!holderIds.isEmpty() && !holderIds.contains(mislinked.getUserId())) {
+                continue;
+            }
+            Long oldUserId = mislinked.getUserId();
+            mislinked.setUserId(trueOwner.getId());
+            if (ownerHasNoBoxes) {
+                mislinked.setIsPrimary(true);
+                ownerHasNoBoxes = false;
+            }
+            mislinked.setActive(true);
+            if (rawBcryptHash != null) {
+                mislinked.setPassword("{BLF-CRYPT}" + rawBcryptHash);
+            }
+            if (sessionService != null) {
+                try {
+                    mislinked.setEncryptedPassword(sessionService.encrypt(rawPassword));
+                } catch (Exception ignored) {
+                }
+            }
+            mailAccountRepository.save(mislinked);
+            log.info(
+                    "[AUTH DIAGNOSTIC] Recovered mislinked MailAccount '{}' from userId={} to verified owner userId={}",
+                    mislinked.getEmail(), oldUserId, trueOwner.getId());
+        }
     }
 
     /**
@@ -810,25 +989,39 @@ public class UserService {
             }
             // Before returning a recoveryEmail-only match, check if a MailAccount
             // explicitly owns this email
-            Optional<User> maOwner = userRepository.findByMailAccountEmailIgnoreCase(cleanId);
+            Optional<User> maOwner = safeOptional(() -> userRepository.findByMailAccountEmailIgnoreCase(cleanId));
             if (maOwner.isPresent()) {
                 return maOwner.get();
+            }
+            for (User u : safeList(() -> userRepository.findAllByMailAccountEmailIgnoreCase(cleanId))) {
+                return u;
             }
             return directMatches.get(0);
         }
 
         // 2. Match on MailAccount email (e.g. user@bnxmail.com)
-        Optional<User> maUser = userRepository.findByMailAccountEmailIgnoreCase(cleanId);
+        Optional<User> maUser = safeOptional(() -> userRepository.findByMailAccountEmailIgnoreCase(cleanId));
         if (maUser.isPresent()) {
             return maUser.get();
         }
+        for (User u : safeList(() -> userRepository.findAllByMailAccountEmailIgnoreCase(cleanId))) {
+            return u;
+        }
 
         // 3. Fallback for MailAccount repository if needed
-        Optional<MailAccount> mailAccountOpt = mailAccountRepository.findByEmail(cleanId);
+        Optional<MailAccount> mailAccountOpt = safeOptional(() -> mailAccountRepository.findByEmail(cleanId));
         if (mailAccountOpt.isPresent()) {
             Optional<User> userFromMa = userRepository.findById(mailAccountOpt.get().getUserId());
             if (userFromMa.isPresent()) {
                 return userFromMa.get();
+            }
+        }
+        for (MailAccount ma : safeList(() -> mailAccountRepository.findAllByEmailIgnoreCase(cleanId))) {
+            if (ma != null && ma.getUserId() != null) {
+                Optional<User> userFromMa = userRepository.findById(ma.getUserId());
+                if (userFromMa.isPresent()) {
+                    return userFromMa.get();
+                }
             }
         }
 
@@ -837,7 +1030,7 @@ public class UserService {
         if (cleanId.contains("@")) {
             String usernamePart = cleanId.substring(0, cleanId.indexOf('@')).trim();
             if (!usernamePart.isEmpty()) {
-                Optional<User> userByUsername = userRepository.findByUsernameIgnoreCase(usernamePart);
+                Optional<User> userByUsername = safeOptional(() -> userRepository.findByUsernameIgnoreCase(usernamePart));
                 if (userByUsername.isPresent()) {
                     return userByUsername.get();
                 }

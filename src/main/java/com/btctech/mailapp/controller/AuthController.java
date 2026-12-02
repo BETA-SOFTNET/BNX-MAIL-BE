@@ -47,6 +47,9 @@ public class AuthController {
         if (request.getUsername() != null) {
             request.setUsername(request.getUsername().trim().toLowerCase(java.util.Locale.ROOT));
         }
+        if (request.getDomain() != null) {
+            request.setDomain(request.getDomain().trim().toLowerCase(java.util.Locale.ROOT));
+        }
         log.info("Registration request for username: {}", request.getUsername());
 
         SystemSetting pauseSetting = systemSettingRepository.findById("registration_paused").orElse(null);
@@ -358,8 +361,11 @@ public class AuthController {
         }
         if (mailAccount == null && (userMailboxes == null || userMailboxes.isEmpty())) {
             try {
-                String fallbackEmailName = (user.getUsername() != null && !user.getUsername().trim().isEmpty())
-                        ? user.getUsername().trim().toLowerCase(java.util.Locale.ROOT)
+                String rawUsername = user.getUsername() != null ? user.getUsername().trim() : "";
+                String fallbackEmailName = !rawUsername.isEmpty()
+                        ? (rawUsername.contains("@")
+                                ? rawUsername.substring(0, rawUsername.indexOf('@')).trim().toLowerCase(java.util.Locale.ROOT)
+                                : rawUsername.toLowerCase(java.util.Locale.ROOT))
                         : (user.getEmail() != null && user.getEmail().contains("@")
                                 ? user.getEmail().substring(0, user.getEmail().indexOf('@')).trim().toLowerCase(java.util.Locale.ROOT)
                                 : null);
@@ -368,8 +374,10 @@ public class AuthController {
                     autoCreateReq.setEmailName(fallbackEmailName);
                     autoCreateReq.setIsPrimary(true);
                     String overrideDomain = (com.btctech.mailapp.entity.AccountType.BUSINESS.equals(user.getAccountType())
-                            && user.getOrganization() != null)
-                            ? user.getOrganization().getDomain()
+                            && user.getOrganization() != null
+                            && user.getOrganization().getDomain() != null
+                            && !user.getOrganization().getDomain().trim().isEmpty())
+                            ? user.getOrganization().getDomain().trim().toLowerCase(java.util.Locale.ROOT)
                             : null;
                     mailAccount = mailboxService.createCustomEmail(user, autoCreateReq, request.getPassword(), overrideDomain);
                     log.info("[AUTH DIAGNOSTIC] Auto-provisioned missing MailAccount {} for user {}", mailAccount.getEmail(), user.getUsername());

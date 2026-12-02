@@ -54,7 +54,7 @@ public class EmailManagementController {
 
             if (tokenSubject.startsWith("temp_")) {
                 // TEMP TOKEN (from registration)
-                String username = tokenSubject.substring(5); // Remove "temp_"
+                String username = tokenSubject.substring(5).trim(); // Remove "temp_"
                 user = userService.getUserByUsername(username);
                 
                 // ✅ FRICTIONLESS: Fallback to Step 1 password if not provided

@@ -20,11 +20,14 @@ public class PersonalRegistrationStrategy implements RegistrationStrategy {
 
     @Override
     public User register(RegisterRequest request) {
+        String normalizedUsername = request.getUsername() != null
+                ? request.getUsername().trim().toLowerCase(java.util.Locale.ROOT)
+                : null;
         User user = new User();
-        user.setUsername(request.getUsername());
-        String defaultEmail = request.getUsername().contains("@")
-                ? request.getUsername().toLowerCase().trim()
-                : request.getUsername().toLowerCase().trim() + "@bnxmail.com";
+        user.setUsername(normalizedUsername);
+        String defaultEmail = (normalizedUsername != null && normalizedUsername.contains("@"))
+                ? normalizedUsername
+                : (normalizedUsername != null ? normalizedUsername : "") + "@bnxmail.com";
         user.setEmail(defaultEmail);
         user.setPassword(passwordEncoder.encode(request.getPassword()));
         user.setFirstName(request.getFirstName());

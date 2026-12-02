@@ -17,23 +17,27 @@ public class OrganizationService {
 
     @Transactional
     public Organization createOrganization(String name, String domain) {
-        if (organizationRepository.existsByDomain(domain)) {
-            throw new MailException("Organization with domain " + domain + " already exists");
+        String normalizedDomain = domain != null ? domain.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        if (organizationRepository.existsByDomain(normalizedDomain)
+                || organizationRepository.existsByDomainIgnoreCase(normalizedDomain)) {
+            throw new MailException("Organization with domain " + normalizedDomain + " already exists");
         }
 
         Organization organization = new Organization();
         organization.setName(name);
-        organization.setDomain(domain);
+        organization.setDomain(normalizedDomain);
         organization.setVerified(false);
 
         organization = organizationRepository.save(organization);
-        log.info("Created organization: {} for domain: {}", name, domain);
+        log.info("Created organization: {} for domain: {}", name, normalizedDomain);
         
         return organization;
     }
 
     public Organization getByDomain(String domain) {
-        return organizationRepository.findByDomain(domain)
-                .orElseThrow(() -> new MailException("Organization not found for domain: " + domain));
+        String normalizedDomain = domain != null ? domain.trim().toLowerCase(java.util.Locale.ROOT) : "";
+        return organizationRepository.findByDomain(normalizedDomain)
+                .or(() -> organizationRepository.findFirstByDomainIgnoreCase(normalizedDomain))
+                .orElseThrow(() -> new MailException("Organization not found for domain: " + normalizedDomain));
     }
 }

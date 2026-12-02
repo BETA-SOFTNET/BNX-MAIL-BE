@@ -8,6 +8,8 @@ import java.util.List;
 public interface MailAccountRepository extends JpaRepository<MailAccount, Long> {
     Optional<MailAccount> findByEmail(String email);
 
+    List<MailAccount> findAllByEmailIgnoreCase(String email);
+
     List<MailAccount> findByUserId(Long userId);
 
     Optional<MailAccount> findByUserIdAndIsPrimary(Long userId, Boolean isPrimary);

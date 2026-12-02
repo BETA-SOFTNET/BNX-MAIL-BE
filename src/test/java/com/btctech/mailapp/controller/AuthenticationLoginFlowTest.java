@@ -6,6 +6,7 @@ import com.btctech.mailapp.dto.RegisterRequest;
 import com.btctech.mailapp.entity.AccountType;
 import com.btctech.mailapp.entity.Domain;
 import com.btctech.mailapp.entity.MailAccount;
+import com.btctech.mailapp.entity.Organization;
 import com.btctech.mailapp.entity.RefreshToken;
 import com.btctech.mailapp.entity.User;
 import com.btctech.mailapp.exception.GlobalExceptionHandler;
@@ -15,6 +16,7 @@ import com.btctech.mailapp.repository.BusinessProfileRepository;
 import com.btctech.mailapp.repository.DomainRepository;
 import com.btctech.mailapp.repository.ExternalAppSessionRepository;
 import com.btctech.mailapp.repository.MailAccountRepository;
+import com.btctech.mailapp.repository.OrganizationRepository;
 import com.btctech.mailapp.repository.PasswordResetTokenRepository;
 import com.btctech.mailapp.repository.RefreshTokenRepository;
 import com.btctech.mailapp.repository.SystemSettingRepository;
@@ -22,10 +24,12 @@ import com.btctech.mailapp.repository.UserRepository;
 import com.btctech.mailapp.repository.UserSettingsRepository;
 import com.btctech.mailapp.service.AuthService;
 import com.btctech.mailapp.service.MailboxService;
+import com.btctech.mailapp.service.OrganizationService;
 import com.btctech.mailapp.service.SessionService;
 import com.btctech.mailapp.service.TwoFactorService;
 import com.btctech.mailapp.service.UserService;
 import com.btctech.mailapp.service.WelcomeEmailService;
+import com.btctech.mailapp.strategy.BusinessRegistrationStrategy;
 import com.btctech.mailapp.strategy.PersonalRegistrationStrategy;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -78,11 +82,13 @@ class AuthenticationLoginFlowTest {
 
     private final Map<Long, User> usersById = new ConcurrentHashMap<>();
     private final Map<Long, MailAccount> mailAccountsById = new ConcurrentHashMap<>();
+    private final Map<String, Organization> organizationsByDomain = new ConcurrentHashMap<>();
     private final Map<String, RefreshToken> refreshTokens = new ConcurrentHashMap<>();
     private final Map<Long, String> activeSessionPasswords = new ConcurrentHashMap<>();
     private final Map<String, String> tokenSessionPasswords = new ConcurrentHashMap<>();
     private final AtomicLong userIdSeq = new AtomicLong(100L);
     private final AtomicLong mailAccountIdSeq = new AtomicLong(1000L);
+    private final AtomicLong orgIdSeq = new AtomicLong(10L);
     private final AtomicLong tokenIdSeq = new AtomicLong(1L);
 
     @BeforeEach
@@ -126,14 +132,20 @@ class AuthenticationLoginFlowTest {
         ReflectionTestUtils.setField(mailboxService, "mailDomain", "bnxmail.com");
         ReflectionTestUtils.setField(mailboxService, "basePath", tempMailRoot.toAbsolutePath().toString());
 
+        BusinessProfileRepository businessProfileRepo = mock(BusinessProfileRepository.class);
+        OrganizationRepository orgRepo = createOrganizationRepositoryProxy();
+        OrganizationService orgService = new OrganizationService(orgRepo);
+
         PersonalRegistrationStrategy personalStrategy = new PersonalRegistrationStrategy(userRepo, passwordEncoder);
+        BusinessRegistrationStrategy businessStrategy = new BusinessRegistrationStrategy(
+                userRepo, orgService, businessProfileRepo, passwordEncoder);
         userService = new UserService(
                 userRepo,
                 passwordEncoder,
                 mailAccountRepo,
                 mock(UserSettingsRepository.class),
                 mock(ActivityLogRepository.class),
-                List.of(personalStrategy),
+                List.of(personalStrategy, businessStrategy),
                 sessionService
         );
 
@@ -509,6 +521,130 @@ class AuthenticationLoginFlowTest {
         assertNotNull(freshAccess);
     }
 
+    @Test
+    @DisplayName("Business custom-domain registration, auto-provision login, logout, re-login, and account switching preserve isolation")
+    void testBusinessDomainRegistrationLogoutReloginAndAccountSwitching() throws Exception {
+        // 1. Register existing personal user A with mailbox
+        MvcResult regPersonalRes = mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "mode", "PERSONAL",
+                                "username", "acctowner123",
+                                "password", "OwnerPass1!",
+                                "firstName", "Owner",
+                                "lastName", "One",
+                                "dob", "1993-06-15"
+                        ))))
+                .andExpect(status().isOk())
+                .andReturn();
+        String personalTempToken = objectMapper.readTree(regPersonalRes.getResponse().getContentAsString())
+                .get("data").get("tempToken").asText();
+
+        CreateEmailRequest createPersonalMail = new CreateEmailRequest();
+        createPersonalMail.setEmailName("acctowner123");
+        createPersonalMail.setPassword("OwnerPass1!");
+        mockMvc.perform(post("/api/emails/create")
+                        .header("Authorization", "Bearer " + personalTempToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(createPersonalMail)))
+                .andExpect(status().isOk());
+
+        // 2. Register business user B with mixed-case / whitespace custom domain (simulating /verify-domain skip of createEmail)
+        RegisterRequest bizReq = new RegisterRequest();
+        bizReq.setMode("BUSINESS");
+        bizReq.setUsername("bizfounder123");
+        bizReq.setPassword("BizFounder!99");
+        bizReq.setBusinessName("Custom Biz Corp");
+        bizReq.setOwnerFirstName("Biz");
+        bizReq.setOwnerLastName("Founder");
+        bizReq.setDomain("  CustomBiz.COM  ");
+
+        MvcResult regBizRes = mockMvc.perform(post("/api/auth/register")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(bizReq)))
+                .andExpect(status().isOk())
+                .andReturn();
+        long bizUserId = objectMapper.readTree(regBizRes.getResponse().getContentAsString())
+                .get("data").get("userId").asLong();
+
+        // 3. Wrong password must still fail with 400 Invalid credentials
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "bizfounder123@custombiz.com",
+                                "password", "WrongBizPass!"))))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.message").value("Invalid credentials"));
+
+        // 4. Correct login auto-provisions custombiz.com MailAccount and opens original account mailbox
+        MvcResult bizLoginRes = mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "BizFounder123@CUSTOMBIZ.com",
+                                "password", "BizFounder!99"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.userId").value(bizUserId))
+                .andExpect(jsonPath("$.data.email").value("bizfounder123@custombiz.com"))
+                .andExpect(jsonPath("$.data.mailboxes[0].email").value("bizfounder123@custombiz.com"))
+                .andReturn();
+
+        JsonNode bizData = objectMapper.readTree(bizLoginRes.getResponse().getContentAsString()).get("data");
+        String bizAccess = bizData.get("accessToken").asText();
+        String bizRefresh = bizData.get("refreshToken").asText();
+
+        // Verify Inbox, Sent, and Drafts access for business user B
+        when(mailReceiveService.getInbox("bizfounder123@custombiz.com", "BizFounder!99", 1, 20))
+                .thenReturn(com.btctech.mailapp.dto.FolderResult.builder().totalCount(3).unreadCount(1).emails(List.of()).build());
+        when(mailReceiveService.getSent("bizfounder123@custombiz.com", "BizFounder!99", 1, 20))
+                .thenReturn(com.btctech.mailapp.dto.FolderResult.builder().totalCount(4).unreadCount(0).emails(List.of()).build());
+        when(mailReceiveService.getDrafts("bizfounder123@custombiz.com", "BizFounder!99", 1, 20))
+                .thenReturn(com.btctech.mailapp.dto.FolderResult.builder().totalCount(2).unreadCount(0).emails(List.of()).build());
+
+        org.springframework.security.core.Authentication bizAuth =
+                new org.springframework.security.authentication.UsernamePasswordAuthenticationToken(
+                        "bizfounder123@custombiz.com", null, List.of());
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/mail/inbox?page=1&limit=20")
+                        .header("Authorization", "Bearer " + bizAccess)
+                        .principal(bizAuth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.email").value("bizfounder123@custombiz.com"))
+                .andExpect(jsonPath("$.data.totalCount").value(3));
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/mail/sent?page=1&limit=20")
+                        .header("Authorization", "Bearer " + bizAccess)
+                        .principal(bizAuth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalCount").value(4));
+        mockMvc.perform(org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get("/api/mail/draft?page=1&limit=20")
+                        .header("Authorization", "Bearer " + bizAccess)
+                        .principal(bizAuth))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.totalCount").value(2));
+
+        // 5. Logout, switch to User A, and re-login as User B cleanly
+        mockMvc.perform(post("/api/auth/logout")
+                        .header("Authorization", "Bearer " + bizAccess)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("refreshToken", bizRefresh))))
+                .andExpect(status().isOk());
+
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "acctowner123@bnxmail.com",
+                                "password", "OwnerPass1!"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.email").value("acctowner123@bnxmail.com"));
+
+        mockMvc.perform(post("/api/auth/login")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "email", "bizfounder123@custombiz.com",
+                                "password", "BizFounder!99"))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.userId").value(bizUserId))
+                .andExpect(jsonPath("$.data.email").value("bizfounder123@custombiz.com"));
+    }
+
     private User saveUser(User u) {
         if (u.getId() == null) {
             u.setId(userIdSeq.getAndIncrement());
@@ -539,6 +675,14 @@ class AuthenticationLoginFlowTest {
                                     .filter(m -> m.getEmail() != null && m.getEmail().equalsIgnoreCase(email))
                                     .findFirst()
                                     .flatMap(m -> Optional.ofNullable(usersById.get(m.getUserId())));
+                        }
+                        case "findAllByMailAccountEmailIgnoreCase": {
+                            String email = ((String) args[0]).trim();
+                            return mailAccountsById.values().stream()
+                                    .filter(m -> m.getEmail() != null && m.getEmail().equalsIgnoreCase(email))
+                                    .map(m -> usersById.get(m.getUserId()))
+                                    .filter(java.util.Objects::nonNull)
+                                    .toList();
                         }
                         case "findFirstByEmailIgnoreCase": {
                             String email = ((String) args[0]).trim();
@@ -607,6 +751,12 @@ class AuthenticationLoginFlowTest {
                                     .filter(m -> m.getEmail() != null && m.getEmail().equalsIgnoreCase(email))
                                     .findFirst();
                         }
+                        case "findAllByEmailIgnoreCase": {
+                            String email = ((String) args[0]).trim();
+                            return mailAccountsById.values().stream()
+                                    .filter(m -> m.getEmail() != null && m.getEmail().equalsIgnoreCase(email))
+                                    .toList();
+                        }
                         case "existsByEmail": {
                             String email = ((String) args[0]).trim();
                             return mailAccountsById.values().stream()
@@ -640,6 +790,39 @@ class AuthenticationLoginFlowTest {
                             return refreshTokens.values().stream()
                                     .filter(t -> t.getUser() != null && t.getUser().getId().equals(u.getId()) && !t.isRevoked())
                                     .toList();
+                        }
+                        default:
+                            return null;
+                    }
+                }
+        );
+    }
+
+    private OrganizationRepository createOrganizationRepositoryProxy() {
+        return (OrganizationRepository) Proxy.newProxyInstance(
+                OrganizationRepository.class.getClassLoader(),
+                new Class<?>[]{OrganizationRepository.class},
+                (proxy, method, args) -> {
+                    switch (method.getName()) {
+                        case "save": {
+                            Organization org = (Organization) args[0];
+                            if (org.getId() == null) {
+                                org.setId(orgIdSeq.getAndIncrement());
+                            }
+                            if (org.getDomain() != null) {
+                                organizationsByDomain.put(org.getDomain().trim().toLowerCase(), org);
+                            }
+                            return org;
+                        }
+                        case "findByDomain":
+                        case "findFirstByDomainIgnoreCase": {
+                            String dom = ((String) args[0]).trim().toLowerCase();
+                            return Optional.ofNullable(organizationsByDomain.get(dom));
+                        }
+                        case "existsByDomain":
+                        case "existsByDomainIgnoreCase": {
+                            String dom = ((String) args[0]).trim().toLowerCase();
+                            return organizationsByDomain.containsKey(dom);
                         }
                         default:
                             return null;

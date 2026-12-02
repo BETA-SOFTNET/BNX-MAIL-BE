@@ -9,5 +9,7 @@ import java.util.Optional;
 @Repository
 public interface OrganizationRepository extends JpaRepository<Organization, Long> {
     Optional<Organization> findByDomain(String domain);
+    Optional<Organization> findFirstByDomainIgnoreCase(String domain);
     boolean existsByDomain(String domain);
+    boolean existsByDomainIgnoreCase(String domain);
 }

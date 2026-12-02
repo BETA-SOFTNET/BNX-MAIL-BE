@@ -409,4 +409,127 @@ class UserServiceTest {
         UserService.LoginResult res = userService.authenticate("sam", "SamTwoPass!");
         assertEquals(52L, res.getUser().getId());
     }
+
+    @Test
+    @DisplayName("17. authenticate recovers Tier 1 login when single-row MailAccount queries throw duplicate exception")
+    void testAuthenticate_DuplicateMailAccountQueryFallback() {
+        User owner = new User();
+        owner.setId(61L);
+        owner.setUsername("dupuser123");
+        owner.setEmail("dupuser123@bnxmail.com");
+        owner.setPassword("$2a$10$dupUserHash");
+
+        when(userRepository.findByEmail("dupuser123@bnxmail.com"))
+                .thenThrow(new org.springframework.dao.IncorrectResultSizeDataAccessException(1, 2));
+        when(userRepository.findByMailAccountEmailIgnoreCase("dupuser123@bnxmail.com"))
+                .thenThrow(new org.springframework.dao.IncorrectResultSizeDataAccessException(1, 2));
+        when(userRepository.findAllByMailAccountEmailIgnoreCase("dupuser123@bnxmail.com"))
+                .thenReturn(List.of(owner));
+        when(passwordEncoder.matches("DupPass!1", "$2a$10$dupUserHash")).thenReturn(true);
+
+        UserService.LoginResult res = userService.authenticate("DupUser123@BNXMAIL.com", "DupPass!1");
+        assertEquals(61L, res.getUser().getId());
+    }
+
+    @Test
+    @DisplayName("18. authenticate allows direct owner with existing mailbox and {BLF-CRYPT} password to recover mislinked mailbox")
+    void testAuthenticate_DirectOwnerWithExistingMailboxAndPrefixedHashRecoversMislinked() {
+        org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder realEncoder =
+                new org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder();
+        UserService realUserService = new UserService(
+                userRepository,
+                realEncoder,
+                mailAccountRepository,
+                userSettingsRepository,
+                activityLogRepository,
+                Collections.emptyList(),
+                sessionService
+        );
+
+        String wrongHash = realEncoder.encode("WrongOwnerPass1!");
+        String trueHash = realEncoder.encode("TrueOwnerPass1!");
+
+        User wrongHolder = new User();
+        wrongHolder.setId(71L);
+        wrongHolder.setUsername("holderuser");
+        wrongHolder.setEmail("holderuser@bnxmail.com");
+        wrongHolder.setPassword(wrongHash);
+
+        User trueOwner = new User();
+        trueOwner.setId(72L);
+        trueOwner.setUsername("trueowner1");
+        trueOwner.setEmail("trueowner1@bnxmail.com");
+        trueOwner.setPassword("{BLF-CRYPT}" + trueHash);
+
+        MailAccount existingPrimary = new MailAccount();
+        existingPrimary.setId(701L);
+        existingPrimary.setUserId(72L);
+        existingPrimary.setEmail("trueowner-alt@bnxmail.com");
+        existingPrimary.setIsPrimary(true);
+        existingPrimary.setActive(true);
+
+        MailAccount mislinkedBox = new MailAccount();
+        mislinkedBox.setId(702L);
+        mislinkedBox.setUserId(71L);
+        mislinkedBox.setEmail("trueowner1@bnxmail.com");
+        mislinkedBox.setIsPrimary(false);
+        mislinkedBox.setActive(true);
+        mislinkedBox.setPassword("{BLF-CRYPT}" + wrongHash);
+
+        when(userRepository.findAllByMailAccountEmailIgnoreCase("trueowner1@bnxmail.com"))
+                .thenReturn(List.of(wrongHolder));
+        when(userRepository.findByIdentifierIgnoreCase("trueowner1@bnxmail.com"))
+                .thenReturn(List.of(trueOwner));
+        when(mailAccountRepository.findByUserId(71L)).thenReturn(List.of(mislinkedBox));
+        when(mailAccountRepository.findByUserId(72L)).thenReturn(List.of(existingPrimary));
+        when(mailAccountRepository.findByEmail("trueowner1@bnxmail.com")).thenReturn(Optional.of(mislinkedBox));
+
+        UserService.LoginResult res = realUserService.authenticate("trueowner1@bnxmail.com", "TrueOwnerPass1!");
+        assertEquals(72L, res.getUser().getId());
+        assertEquals(72L, mislinkedBox.getUserId());
+        assertFalse(mislinkedBox.getIsPrimary(), "Existing primary mailbox should remain primary");
+        assertTrue(mislinkedBox.getPassword().startsWith("{BLF-CRYPT}$2"));
+        assertTrue(realEncoder.matches("TrueOwnerPass1!", mislinkedBox.getPassword().substring("{BLF-CRYPT}".length())));
+    }
+
+    @Test
+    @DisplayName("19. authenticate auto-heal preserves email-formatted usernames without double @ and handles malformed candidate hashes safely")
+    void testAuthenticate_EmailFormattedUsernameAndMalformedHashFallback() {
+        org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder realEncoder =
+                new org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder();
+        UserService realUserService = new UserService(
+                userRepository,
+                realEncoder,
+                mailAccountRepository,
+                userSettingsRepository,
+                activityLogRepository,
+                Collections.emptyList(),
+                sessionService
+        );
+
+        User brokenCandidate = new User();
+        brokenCandidate.setId(81L);
+        brokenCandidate.setUsername("admin@bnxmail.com");
+        brokenCandidate.setEmail("admin@bnxmail.com");
+        brokenCandidate.setPassword("corrupted-non-bcrypt-hash");
+
+        User validAdmin = new User();
+        validAdmin.setId(82L);
+        validAdmin.setUsername("admin@bnxmail.com");
+        validAdmin.setEmail(null);
+        validAdmin.setPassword(realEncoder.encode("AdminPass1!"));
+
+        when(userRepository.findByIdentifierIgnoreCase("admin@bnxmail.com"))
+                .thenReturn(List.of(brokenCandidate, validAdmin));
+        when(userRepository.findFirstByEmailIgnoreCase("admin@bnxmail.com"))
+                .thenReturn(Optional.empty());
+
+        UserService.LoginResult res = realUserService.authenticate("admin@bnxmail.com", "AdminPass1!");
+        assertEquals(82L, res.getUser().getId());
+        assertEquals("admin@bnxmail.com", validAdmin.getEmail(), "Must not produce admin@bnxmail.com@bnxmail.com");
+
+        MailException wrongPass = assertThrows(MailException.class,
+                () -> realUserService.authenticate("admin@bnxmail.com", "WrongPass1!"));
+        assertEquals("Invalid credentials", wrongPass.getMessage());
+    }
 }

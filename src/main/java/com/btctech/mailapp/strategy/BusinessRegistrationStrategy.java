@@ -25,7 +25,10 @@ public class BusinessRegistrationStrategy implements RegistrationStrategy {
     @Override
     @Transactional
     public User register(RegisterRequest request) {
-        String username = request.getUsername();
+        String rawUsername = request.getUsername() != null
+                ? request.getUsername().trim().toLowerCase(java.util.Locale.ROOT)
+                : null;
+        String username = rawUsername;
         if (username == null || username.length() < 10) {
             throw new com.btctech.mailapp.exception.MailException("Business username must be at least 10 characters long");
         }
@@ -41,6 +44,8 @@ public class BusinessRegistrationStrategy implements RegistrationStrategy {
         String domain = request.getDomain();
         if (domain == null || domain.trim().isEmpty()) {
             domain = "bnxmail.com";
+        } else {
+            domain = domain.trim().toLowerCase(java.util.Locale.ROOT);
         }
 
         Organization org;
@@ -57,10 +62,10 @@ public class BusinessRegistrationStrategy implements RegistrationStrategy {
 
         // 2. Create User (Owner)
         User user = new User();
-        user.setUsername(request.getUsername());
-        String defaultBusinessEmail = request.getUsername().contains("@")
-                ? request.getUsername().toLowerCase().trim()
-                : request.getUsername().toLowerCase().trim() + "@" + domain;
+        user.setUsername(username);
+        String defaultBusinessEmail = username.contains("@")
+                ? username
+                : username + "@" + domain;
         user.setEmail(defaultBusinessEmail);
         user.setPassword(passwordEncoder.encode(request.getPassword()));
         user.setFirstName(request.getOwnerFirstName());
