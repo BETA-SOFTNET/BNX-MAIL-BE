@@ -532,4 +532,35 @@ class UserServiceTest {
                 () -> realUserService.authenticate("admin@bnxmail.com", "WrongPass1!"));
         assertEquals("Invalid credentials", wrongPass.getMessage());
     }
+
+    @Test
+    @DisplayName("20. authenticate preserves existing @btctech.shop user email and MailAccount binding without renaming mailbox")
+    void testAuthenticate_PreservesLegacyBtctechShopMailboxMapping() {
+        User legacyUser = new User();
+        legacyUser.setId(91L);
+        legacyUser.setUsername("legacyholder");
+        legacyUser.setEmail("legacyholder@btctech.shop");
+        legacyUser.setPassword("$2a$10$encodedPasswordHash");
+
+        MailAccount legacyBox = new MailAccount();
+        legacyBox.setId(901L);
+        legacyBox.setUserId(91L);
+        legacyBox.setEmail("legacyholder@btctech.shop");
+        legacyBox.setEmailName("legacyholder");
+        legacyBox.setMaildirPath("/var/mail/vmail/btctech.shop/legacyholder");
+        legacyBox.setIsPrimary(true);
+        legacyBox.setActive(true);
+
+        when(userRepository.findByEmail("legacyholder@btctech.shop")).thenReturn(Optional.of(legacyUser));
+        when(mailAccountRepository.findByUserId(91L)).thenReturn(List.of(legacyBox));
+        when(passwordEncoder.matches("secret123", "$2a$10$encodedPasswordHash")).thenReturn(true);
+
+        UserService.LoginResult result = userService.authenticate("legacyholder@btctech.shop", "secret123");
+
+        assertNotNull(result);
+        assertEquals("legacyholder@btctech.shop", legacyUser.getEmail(), "Must preserve legacy user email");
+        assertEquals("legacyholder@btctech.shop", legacyBox.getEmail(), "Must preserve legacy MailAccount email");
+        assertEquals("/var/mail/vmail/btctech.shop/legacyholder", legacyBox.getMaildirPath(),
+                "Must preserve original maildir_path");
+    }
 }

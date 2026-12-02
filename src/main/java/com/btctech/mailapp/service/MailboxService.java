@@ -39,6 +39,12 @@ public class MailboxService {
     private String basePath;
     
     public String resolveStorageBasePath() {
+        if (basePath != null && !basePath.trim().isEmpty() && !basePath.trim().equalsIgnoreCase("uploads/mail")) {
+            File configuredDir = new File(basePath.trim());
+            if (configuredDir.exists() && configuredDir.isDirectory()) {
+                return basePath.trim();
+            }
+        }
         File vmailDir = new File("/var/mail/vmail");
         if (vmailDir.exists() && vmailDir.isDirectory()) {
             return "/var/mail/vmail";
@@ -47,6 +53,33 @@ public class MailboxService {
             return basePath.trim();
         }
         return "uploads/mail";
+    }
+
+    private boolean hasMaildirStructure(File dir) {
+        if (dir == null || !dir.isDirectory()) {
+            return false;
+        }
+        return (new File(dir, "Maildir/cur").isDirectory() || new File(dir, "Maildir/new").isDirectory())
+                || (new File(dir, "cur").isDirectory() || new File(dir, "new").isDirectory());
+    }
+
+    private MailAccount findMailAccountIgnoreCase(String email) {
+        if (email == null || email.trim().isEmpty()) {
+            return null;
+        }
+        String clean = email.trim().toLowerCase(java.util.Locale.ROOT);
+        MailAccount direct = mailAccountRepository.findByEmail(clean).orElse(null);
+        if (direct != null) {
+            return direct;
+        }
+        List<MailAccount> matches = mailAccountRepository.findAllByEmailIgnoreCase(clean);
+        if (matches == null || matches.isEmpty()) {
+            return null;
+        }
+        return matches.stream()
+                .filter(m -> m != null && !Boolean.FALSE.equals(m.getActive()))
+                .findFirst()
+                .orElse(matches.get(0));
     }
 
     @Transactional
@@ -75,18 +108,28 @@ public class MailboxService {
                 log.warn("Could not find/create Domain record for {}, using placeholder", activeDomain);
             }
 
-            String fullEmail = request.getEmailName() + "@" + activeDomain;
-            
-            if (mailAccountRepository.existsByEmail(fullEmail)) {
+            String fullEmail = (request.getEmailName() + "@" + activeDomain).trim().toLowerCase(java.util.Locale.ROOT);
+
+            List<MailAccount> existingWithEmail = mailAccountRepository.findAllByEmailIgnoreCase(fullEmail);
+            if (mailAccountRepository.existsByEmail(fullEmail) || (existingWithEmail != null && !existingWithEmail.isEmpty())) {
                 throw new MailException("Email already exists: " + fullEmail);
             }
-            
+
+            List<MailAccount> existingAccounts = mailAccountRepository.findByUserId(user.getId());
+            boolean isFirst = existingAccounts == null || existingAccounts.isEmpty();
+
             String storageBase = resolveStorageBasePath();
             String maildirPath = storageBase + "/" + activeDomain + "/" + request.getEmailName();
-            
-            boolean created = createMailboxDirectory(request.getEmailName(), activeDomain);
-            if (!created) {
-                throw new MailException("Failed to create mailbox directory");
+
+            File targetMaildir = new File(maildirPath);
+            if (hasMaildirStructure(targetMaildir)) {
+                log.warn("[MAILBOX PROVISION] Target Maildir already exists on disk at {} while creating {}; refusing to overwrite existing directory.",
+                        maildirPath, fullEmail);
+            } else {
+                boolean created = createMailboxDirectory(request.getEmailName(), activeDomain);
+                if (!created) {
+                    throw new MailException("Failed to create mailbox directory");
+                }
             }
             
             String storedPassword = "{BLF-CRYPT}" + passwordEncoder.encode(plainPassword);
@@ -116,14 +159,13 @@ public class MailboxService {
             mailAccount.setStorageUsed(0L);
             mailAccount.setQuota(limitInBytes);
             
-            List<MailAccount> existingAccounts = mailAccountRepository.findByUserId(user.getId());
-            boolean isFirst = existingAccounts == null || existingAccounts.isEmpty();
             mailAccount.setIsPrimary(isFirst || Boolean.TRUE.equals(request.getIsPrimary()));
             mailAccount.setActive(true);
             
             mailAccount = mailAccountRepository.save(mailAccount);
             
-            if (user.getEmail() == null || user.getEmail().isEmpty() || user.getEmail().endsWith("@btctech.shop")) {
+            // Only populate missing user.email; never overwrite an existing user's primary/legacy mailbox address
+            if (user.getEmail() == null || user.getEmail().trim().isEmpty()) {
                 user.setEmail(fullEmail);
                 userRepository.save(user);
             }
@@ -154,6 +196,12 @@ public class MailboxService {
             }
 
             File maildirBase = new File(domainDir, emailName);
+            if (hasMaildirStructure(maildirBase)) {
+                log.debug("[MAILBOX PROVISION] Existing Maildir already present at {}; skipping directory recreation.",
+                        maildirBase.getAbsolutePath());
+                return true;
+            }
+
             File maildir = new File(maildirBase, "Maildir");
 
             // Create standard Maildir subdirectories in both locations to satisfy any Dovecot layout
@@ -205,34 +253,81 @@ public class MailboxService {
     }
 
     /**
-     * Idempotently ensure the user's virtual mailbox directory exists with proper permissions on the mail storage.
+     * Idempotently ensure the user's virtual mailbox directory exists without ever overwriting
+     * or replacing an existing populated Maildir path.
      */
     public void ensureMailboxProvisioned(String email) {
         if (email == null || email.trim().isEmpty() || !email.contains("@")) return;
         try {
-            String cleanEmail = email.trim().toLowerCase();
+            String cleanEmail = email.trim().toLowerCase(java.util.Locale.ROOT);
             String emailName = cleanEmail.substring(0, cleanEmail.indexOf('@')).trim();
             String domain = cleanEmail.substring(cleanEmail.indexOf('@') + 1).trim();
 
             String storageBase = resolveStorageBasePath();
-            File mailboxDir = new File(storageBase + "/" + domain + "/" + emailName);
-            boolean hasCur = new File(mailboxDir, "Maildir/cur").exists() || new File(mailboxDir, "cur").exists();
-            if (!mailboxDir.exists() || !hasCur) {
-                log.info("[MAILBOX PROVISION] Initializing missing Maildir structure for: {}", cleanEmail);
-                createMailboxDirectory(emailName, domain);
+            String expectedPath = storageBase + "/" + domain + "/" + emailName;
+            File expectedDir = new File(expectedPath);
+
+            MailAccount existingAccount = findMailAccountIgnoreCase(cleanEmail);
+            if (existingAccount != null && existingAccount.getMaildirPath() != null
+                    && !existingAccount.getMaildirPath().trim().isEmpty()) {
+                String currentPath = existingAccount.getMaildirPath().trim();
+                File currentDir = new File(currentPath);
+                if (hasMaildirStructure(currentDir)) {
+                    if (!currentDir.getAbsolutePath().equals(expectedDir.getAbsolutePath())
+                            && hasMaildirStructure(expectedDir)) {
+                        log.warn("[MAILBOX PROVISION] Both existing Maildir '{}' and standard path '{}' exist for {}; preserving configured Maildir without overwriting.",
+                                currentPath, expectedPath, cleanEmail);
+                    }
+                    return;
+                }
             }
 
-            // Ensure mailAccount in DB has correct absolute maildirPath on production systems
-            mailAccountRepository.findByEmail(cleanEmail).ifPresent(ma -> {
-                String expectedPath = storageBase + "/" + domain + "/" + emailName;
-                if (ma.getMaildirPath() == null || ma.getMaildirPath().startsWith("uploads/mail") || !ma.getMaildirPath().equals(expectedPath)) {
-                    if (new File("/var/mail/vmail").isDirectory()) {
-                        ma.setMaildirPath(expectedPath);
-                        mailAccountRepository.save(ma);
-                        log.info("[MAILBOX PROVISION] Healed maildir_path in DB for {} to {}", cleanEmail, expectedPath);
+            // Before creating anything new, look for an existing Maildir under candidate locations
+            java.util.List<File> candidates = new java.util.ArrayList<>();
+            candidates.add(expectedDir);
+            if (existingAccount != null && existingAccount.getMaildirPath() != null
+                    && existingAccount.getMaildirPath().trim().startsWith("uploads/mail/")) {
+                String rel = existingAccount.getMaildirPath().trim().substring("uploads/mail/".length());
+                candidates.add(new File(storageBase, rel));
+            }
+            if (basePath != null && !basePath.trim().isEmpty() && !basePath.trim().equals(storageBase)) {
+                candidates.add(new File(basePath.trim() + "/" + domain + "/" + emailName));
+            }
+
+            for (File candidate : candidates) {
+                if (hasMaildirStructure(candidate)) {
+                    if (existingAccount != null && (existingAccount.getMaildirPath() == null
+                            || existingAccount.getMaildirPath().trim().isEmpty()
+                            || !hasMaildirStructure(new File(existingAccount.getMaildirPath().trim())))) {
+                        existingAccount.setMaildirPath(candidate.getPath());
+                        mailAccountRepository.save(existingAccount);
+                        log.info("[MAILBOX PROVISION] Restored maildir_path in DB for {} to existing Maildir {}",
+                                cleanEmail, candidate.getPath());
                     }
+                    return;
                 }
-            });
+            }
+
+            if ("bnxmail.com".equalsIgnoreCase(domain)) {
+                File legacyDir = new File(storageBase + "/btctech.shop/" + emailName);
+                if (hasMaildirStructure(legacyDir)) {
+                    log.warn("[MAILBOX PROVISION] Legacy btctech.shop Maildir found at {} while provisioning {} at {}; check mailbox domain mapping or consolidate with doveadm.",
+                            legacyDir.getAbsolutePath(), cleanEmail, expectedPath);
+                }
+            }
+
+            log.info("[MAILBOX PROVISION] Initializing missing Maildir structure for: {}", cleanEmail);
+            createMailboxDirectory(emailName, domain);
+
+            if (existingAccount != null && (existingAccount.getMaildirPath() == null
+                    || existingAccount.getMaildirPath().trim().isEmpty()
+                    || !hasMaildirStructure(new File(existingAccount.getMaildirPath().trim())))) {
+                if (new File("/var/mail/vmail").isDirectory() || expectedDir.exists()) {
+                    existingAccount.setMaildirPath(expectedPath);
+                    mailAccountRepository.save(existingAccount);
+                    log.info("[MAILBOX PROVISION] Set maildir_path in DB for {} to {}", cleanEmail, expectedPath);
+                }
+            }
         } catch (Exception e) {
             log.warn("[MAILBOX PROVISION] Note during mailbox provisioning check for {}: {}", email, e.getMessage());
         }
@@ -266,26 +361,33 @@ public class MailboxService {
         if (identifier == null || identifier.trim().isEmpty()) {
             return identifier;
         }
-        String clean = identifier.trim().toLowerCase();
-        // 1. Direct match in mail accounts
-        java.util.Optional<MailAccount> accountOpt = mailAccountRepository.findByEmail(clean);
-        if (accountOpt.isPresent()) {
-            return accountOpt.get().getEmail();
+        String clean = identifier.trim().toLowerCase(java.util.Locale.ROOT);
+        // 1. Direct match in mail accounts (case-insensitive)
+        MailAccount directAccount = findMailAccountIgnoreCase(clean);
+        if (directAccount != null && directAccount.getEmail() != null) {
+            return directAccount.getEmail();
         }
 
         // 2. Resolve via user
         try {
             User user = userRepository.findByEmail(clean)
+                    .or(() -> userRepository.findFirstByEmailIgnoreCase(clean))
                     .or(() -> userRepository.findByUsername(clean))
+                    .or(() -> userRepository.findByUsernameIgnoreCase(clean))
                     .orElse(null);
             if (user != null) {
                 List<MailAccount> userMailboxes = mailAccountRepository.findByUserId(user.getId());
-                MailAccount primary = userMailboxes.stream()
-                        .filter(a -> Boolean.TRUE.equals(a.getIsPrimary()))
-                        .findFirst()
-                        .orElseGet(() -> !userMailboxes.isEmpty() ? userMailboxes.get(0) : null);
-                if (primary != null && primary.getEmail() != null) {
-                    return primary.getEmail();
+                if (userMailboxes != null && !userMailboxes.isEmpty()) {
+                    MailAccount primary = userMailboxes.stream()
+                            .filter(a -> a != null && !Boolean.FALSE.equals(a.getActive()) && Boolean.TRUE.equals(a.getIsPrimary()))
+                            .findFirst()
+                            .orElseGet(() -> userMailboxes.stream()
+                                    .filter(a -> a != null && !Boolean.FALSE.equals(a.getActive()))
+                                    .findFirst()
+                                    .orElse(userMailboxes.get(0)));
+                    if (primary != null && primary.getEmail() != null) {
+                        return primary.getEmail();
+                    }
                 }
             }
         } catch (Exception ignored) {}

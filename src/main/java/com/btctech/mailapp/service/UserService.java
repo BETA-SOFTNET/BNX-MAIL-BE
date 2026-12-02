@@ -365,42 +365,32 @@ public class UserService {
         log.info("[AUTH DIAGNOSTIC] User found: id={}, username='{}', email='{}', active={}, accountType={}",
                 user.getId(), user.getUsername(), user.getEmail(), user.getActive(), user.getAccountType());
 
-        // Auto-heal missing or legacy placeholder domain emails for newly or previously
-        // registered accounts
-        if (user.getEmail() == null || user.getEmail().trim().isEmpty()
-                || user.getEmail().trim().toLowerCase(java.util.Locale.ROOT).endsWith("@btctech.shop")) {
-            String healedUserEmail = buildCanonicalEmailForUser(user);
-            if (healedUserEmail != null && userRepository.findFirstByEmailIgnoreCase(healedUserEmail).isEmpty()) {
-                user.setEmail(healedUserEmail);
-                userRepository.save(user);
-                log.info("[AUTH DIAGNOSTIC] Auto-healed User {} email to {}", user.getId(), user.getEmail());
-            }
-        }
-
-        try {
-            List<MailAccount> accounts = mailAccountRepository.findByUserId(user.getId());
-            if (accounts != null) {
-                String fallbackLocal = extractLocalPart(user.getUsername());
-                String targetDomain = resolveCanonicalDomain(user);
-                for (MailAccount ma : accounts) {
-                    if (ma.getEmail() != null
-                            && ma.getEmail().trim().toLowerCase(java.util.Locale.ROOT).endsWith("@btctech.shop")) {
-                        String local = (ma.getEmailName() != null && !ma.getEmailName().trim().isEmpty())
-                                ? ma.getEmailName().trim().toLowerCase(java.util.Locale.ROOT)
-                                : fallbackLocal;
-                        if (local != null && !local.isEmpty()) {
-                            String healed = local + "@" + targetDomain;
-                            if (!mailAccountRepository.existsByEmail(healed)) {
-                                ma.setEmail(healed);
-                                mailAccountRepository.save(ma);
-                                log.info("[AUTH DIAGNOSTIC] Auto-healed MailAccount {} to {}", ma.getId(), healed);
-                            }
-                        }
+        // Auto-heal ONLY when user.email is missing; preserve existing @btctech.shop or legacy mailbox bindings
+        if (user.getEmail() == null || user.getEmail().trim().isEmpty()) {
+            String healedUserEmail = null;
+            if (user.getId() != null) {
+                List<MailAccount> existingAccounts = mailAccountRepository.findByUserId(user.getId());
+                if (existingAccounts != null && !existingAccounts.isEmpty()) {
+                    MailAccount preferred = existingAccounts.stream()
+                            .filter(a -> a != null && !Boolean.FALSE.equals(a.getActive()) && Boolean.TRUE.equals(a.getIsPrimary()))
+                            .findFirst()
+                            .orElseGet(() -> existingAccounts.stream()
+                                    .filter(a -> a != null && !Boolean.FALSE.equals(a.getActive()))
+                                    .findFirst()
+                                    .orElse(existingAccounts.get(0)));
+                    if (preferred != null && preferred.getEmail() != null && !preferred.getEmail().trim().isEmpty()) {
+                        healedUserEmail = preferred.getEmail().trim().toLowerCase(java.util.Locale.ROOT);
                     }
                 }
             }
-        } catch (Exception ex) {
-            log.warn("[AUTH DIAGNOSTIC] MailAccount heal check encountered exception: {}", ex.getMessage());
+            if (healedUserEmail == null) {
+                healedUserEmail = buildCanonicalEmailForUser(user);
+            }
+            if (healedUserEmail != null && userRepository.findFirstByEmailIgnoreCase(healedUserEmail).isEmpty()) {
+                user.setEmail(healedUserEmail);
+                userRepository.save(user);
+                log.info("[AUTH DIAGNOSTIC] Auto-healed missing User {} email to {}", user.getId(), user.getEmail());
+            }
         }
 
         boolean autoUpgraded = false;
