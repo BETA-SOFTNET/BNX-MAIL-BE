@@ -51,4 +51,7 @@ public class EmailDTO {
     private String readReceiptRecipient;
     private String readReceiptSender;
     private Date readReceiptRespondedAt;
+
+    private String wakeUpAt;
+    private String originalFolderName;
 }

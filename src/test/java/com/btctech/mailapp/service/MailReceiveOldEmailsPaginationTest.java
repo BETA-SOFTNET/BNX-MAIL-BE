@@ -3,6 +3,11 @@ package com.btctech.mailapp.service;
 import com.btctech.mailapp.dto.EmailDTO;
 import com.btctech.mailapp.dto.FolderResult;
 import com.btctech.mailapp.dto.SpamClassificationResult;
+import com.btctech.mailapp.entity.ImportantEmail;
+import com.btctech.mailapp.entity.MailLabel;
+import com.btctech.mailapp.entity.MailLabelMapping;
+import com.btctech.mailapp.entity.SnoozedEmail;
+import com.btctech.mailapp.entity.StarredEmail;
 import com.btctech.mailapp.repository.BlockedContactRepository;
 import com.btctech.mailapp.repository.ImportantEmailRepository;
 import com.btctech.mailapp.repository.MailLabelMappingRepository;
@@ -27,6 +32,7 @@ import org.springframework.test.util.ReflectionTestUtils;
 import java.io.ByteArrayInputStream;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
+import java.time.LocalDateTime;
 import java.time.temporal.ChronoUnit;
 import java.util.Collections;
 import java.util.Date;
@@ -324,5 +330,261 @@ class MailReceiveOldEmailsPaginationTest {
         Folder emptySent = mockImapFolder("Sent", Collections.emptyList());
         when(store.getFolder("Sent")).thenReturn(emptySent);
         assertEquals("INBOX.Sent", mailReceiveService.resolveSentFolderName(store));
+    }
+
+    private Store createBlankMockStore() throws Exception {
+        Store store = mock(Store.class);
+        Folder defaultFolder = mock(Folder.class);
+        Folder emptyInbox = mock(Folder.class);
+        when(store.getDefaultFolder()).thenReturn(defaultFolder);
+        when(defaultFolder.list("*")).thenReturn(new Folder[0]);
+        when(store.getFolder(anyString())).thenAnswer(inv -> {
+            Folder f = mock(Folder.class);
+            when(f.exists()).thenReturn(false);
+            return f;
+        });
+        when(emptyInbox.exists()).thenReturn(false);
+        when(store.getFolder("INBOX")).thenReturn(emptyInbox);
+        return store;
+    }
+
+    @Test
+    @DisplayName("Empty primary Trash/Drafts/Archive/Spam/Snoozed never hides populated legacy INBOX.* folders and Snoozed preserves wakeUpAt")
+    void testLegacyFoldersNotShadowedByEmptyPrimaryFolders() throws Exception {
+        String userEmail = "carol@bnxmail.com";
+        suppressBackgroundSpamScan(userEmail);
+        Store store = createBlankMockStore();
+
+        MimeMessage oldDraft = buildMimeMessage(userEmail, "to@example.com", "Old Draft 2024", "Draft body",
+                Date.from(Instant.now().minus(365, ChronoUnit.DAYS)), "<draft-old-1@bnxmail.com>", true);
+        MimeMessage oldTrash = buildMimeMessage("sender@example.com", userEmail, "Old Trash 2024", "Trash body",
+                Date.from(Instant.now().minus(300, ChronoUnit.DAYS)), "<trash-old-1@bnxmail.com>", true);
+        MimeMessage oldArchive = buildMimeMessage("boss@example.com", userEmail, "Old Archive 2024", "Archive body",
+                Date.from(Instant.now().minus(250, ChronoUnit.DAYS)), "<archive-old-1@bnxmail.com>", true);
+        MimeMessage oldSpam = buildMimeMessage("promo@spam.com", userEmail, "Old Spam 2024", "Spam body",
+                Date.from(Instant.now().minus(200, ChronoUnit.DAYS)), "<spam-old-1@spam.com>", false);
+        Folder fInboxSnoozed = mock(Folder.class, withSettings().extraInterfaces(UIDFolder.class));
+        MimeMessage oldSnoozed = new MimeMessage(Session.getInstance(new Properties())) {
+            @Override public Folder getFolder() { return fInboxSnoozed; }
+        };
+        oldSnoozed.setHeader("From", "client@example.com");
+        oldSnoozed.setHeader("To", userEmail);
+        oldSnoozed.setSubject("Snoozed Followup", "UTF-8");
+        oldSnoozed.setSentDate(Date.from(Instant.now().minus(90, ChronoUnit.DAYS)));
+        oldSnoozed.setText("Snooze body", "UTF-8");
+        oldSnoozed.saveChanges();
+        oldSnoozed.setHeader("Message-ID", "<snoozed-1@example.com>");
+
+        Folder fDraftsEmpty = mockImapFolder("Drafts", Collections.emptyList());
+        Folder fInboxDrafts = mockImapFolder("INBOX.Drafts", List.of(oldDraft));
+        Folder fTrashEmpty = mockImapFolder("Trash", Collections.emptyList());
+        Folder fInboxTrash = mockImapFolder("INBOX.Trash", List.of(oldTrash));
+        Folder fArchiveEmpty = mockImapFolder("Archive", Collections.emptyList());
+        Folder fInboxArchive = mockImapFolder("INBOX.Archive", List.of(oldArchive));
+        Folder fSpamEmpty = mockImapFolder("Spam", Collections.emptyList());
+        Folder fInboxSpam = mockImapFolder("INBOX.Spam", List.of(oldSpam));
+        Folder fSnoozedEmpty = mockImapFolder("Snoozed", Collections.emptyList());
+        when(fInboxSnoozed.exists()).thenReturn(true);
+        when(fInboxSnoozed.isOpen()).thenReturn(true);
+        when(fInboxSnoozed.getFullName()).thenReturn("INBOX.Snoozed");
+        when(fInboxSnoozed.getMessageCount()).thenReturn(1);
+        when(((UIDFolder) fInboxSnoozed).getUID(oldSnoozed)).thenReturn(101L);
+        when(fInboxSnoozed.getMessages(1, 1)).thenReturn(new Message[]{oldSnoozed});
+
+        when(store.getFolder("Drafts")).thenReturn(fDraftsEmpty);
+        when(store.getFolder("INBOX.Drafts")).thenReturn(fInboxDrafts);
+        when(store.getFolder("Trash")).thenReturn(fTrashEmpty);
+        when(store.getFolder("INBOX.Trash")).thenReturn(fInboxTrash);
+        when(store.getFolder("Archive")).thenReturn(fArchiveEmpty);
+        when(store.getFolder("INBOX.Archive")).thenReturn(fInboxArchive);
+        when(store.getFolder("Spam")).thenReturn(fSpamEmpty);
+        when(store.getFolder("INBOX.Spam")).thenReturn(fInboxSpam);
+        when(store.getFolder("Snoozed")).thenReturn(fSnoozedEmpty);
+        when(store.getFolder("INBOX.Snoozed")).thenReturn(fInboxSnoozed);
+
+        when(snoozedRepo.findByUserEmailAndProcessedFalse(userEmail)).thenReturn(List.of(
+                SnoozedEmail.builder()
+                        .id(1L)
+                        .userEmail(userEmail)
+                        .uid("101")
+                        .originalFolderName("INBOX")
+                        .wakeUpAt(LocalDateTime.now().plusDays(2))
+                        .processed(false)
+                        .build()
+        ));
+
+        doReturn(store).when(mailReceiveService).connect(userEmail, "secret");
+
+        FolderResult draftsRes = mailReceiveService.getDrafts(userEmail, "secret", 1, 20);
+        assertEquals(1, draftsRes.getTotalCount());
+        assertEquals("Old Draft 2024", draftsRes.getEmails().get(0).getSubject());
+
+        FolderResult trashRes = mailReceiveService.getTrash(userEmail, "secret", 1, 20);
+        assertEquals(1, trashRes.getTotalCount());
+        assertEquals("Old Trash 2024", trashRes.getEmails().get(0).getSubject());
+
+        FolderResult archiveRes = mailReceiveService.getArchive(userEmail, "secret", 1, 20);
+        assertEquals(1, archiveRes.getTotalCount());
+        assertEquals("Old Archive 2024", archiveRes.getEmails().get(0).getSubject());
+
+        FolderResult spamRes = mailReceiveService.getSpam(userEmail, "secret", 1, 20);
+        assertEquals(1, spamRes.getTotalCount());
+        assertEquals("Old Spam 2024", spamRes.getEmails().get(0).getSubject());
+
+        FolderResult snoozedRes = mailReceiveService.getSnoozed(userEmail, "secret", 1, 20);
+        assertEquals(1, snoozedRes.getTotalCount());
+        assertEquals("Snoozed Followup", snoozedRes.getEmails().get(0).getSubject());
+        assertNotNull(snoozedRes.getEmails().get(0).getWakeUpAt());
+    }
+
+    @Test
+    @DisplayName("All Mail returns retained messages across Inbox, Sent, Drafts, Archive, Snoozed excluding Trash/Spam across pages")
+    void testGetAllMailReturnsHistoricalEmailsAcrossFolders() throws Exception {
+        String userEmail = "dave@bnxmail.com";
+        Store store = createBlankMockStore();
+
+        MimeMessage mInbox = buildMimeMessage("a@ex.com", userEmail, "Inbox Ancient", "Body 1",
+                Date.from(Instant.now().minus(500, ChronoUnit.DAYS)), "<m-inbox-1@ex.com>", true);
+        MimeMessage mSent = buildMimeMessage(userEmail, "b@ex.com", "Sent Ancient", "Body 2",
+                Date.from(Instant.now().minus(400, ChronoUnit.DAYS)), "<m-sent-1@ex.com>", true);
+        MimeMessage mDraft = buildMimeMessage(userEmail, "c@ex.com", "Draft Ancient", "Body 3",
+                Date.from(Instant.now().minus(300, ChronoUnit.DAYS)), "<m-draft-1@ex.com>", true);
+        MimeMessage mArchive = buildMimeMessage("d@ex.com", userEmail, "Archive Ancient", "Body 4",
+                Date.from(Instant.now().minus(200, ChronoUnit.DAYS)), "<m-archive-1@ex.com>", true);
+        MimeMessage mSnoozed = buildMimeMessage("e@ex.com", userEmail, "Snoozed Recent", "Body 5",
+                Date.from(Instant.now().minus(10, ChronoUnit.DAYS)), "<m-snooze-1@ex.com>", true);
+        MimeMessage mTrash = buildMimeMessage("f@ex.com", userEmail, "Trash Excluded", "Body 6",
+                Date.from(Instant.now().minus(5, ChronoUnit.DAYS)), "<m-trash-1@ex.com>", true);
+        MimeMessage mSpam = buildMimeMessage("g@ex.com", userEmail, "Spam Excluded", "Body 7",
+                Date.from(Instant.now().minus(2, ChronoUnit.DAYS)), "<m-spam-1@ex.com>", false);
+
+        Folder fInbox = mockImapFolder("INBOX", List.of(mInbox));
+        Folder fInboxSent = mockImapFolder("INBOX.Sent", List.of(mSent));
+        Folder fDrafts = mockImapFolder("Drafts", List.of(mDraft));
+        Folder fArchive = mockImapFolder("Archive", List.of(mArchive));
+        Folder fSnoozed = mockImapFolder("Snoozed", List.of(mSnoozed));
+        Folder fTrash = mockImapFolder("Trash", List.of(mTrash));
+        Folder fSpam = mockImapFolder("Spam", List.of(mSpam));
+
+        when(store.getFolder("INBOX")).thenReturn(fInbox);
+        when(store.getFolder("INBOX.Sent")).thenReturn(fInboxSent);
+        when(store.getFolder("Drafts")).thenReturn(fDrafts);
+        when(store.getFolder("Archive")).thenReturn(fArchive);
+        when(store.getFolder("Snoozed")).thenReturn(fSnoozed);
+        when(store.getFolder("Trash")).thenReturn(fTrash);
+        when(store.getFolder("Spam")).thenReturn(fSpam);
+        doReturn(store).when(mailReceiveService).connect(userEmail, "secret");
+
+        FolderResult page1 = mailReceiveService.getAllMail(userEmail, "secret", 1, 3);
+        assertEquals(5, page1.getTotalCount());
+        assertEquals(3, page1.getEmails().size());
+        assertEquals("Snoozed Recent", page1.getEmails().get(0).getSubject());
+
+        FolderResult page2 = mailReceiveService.getAllMail(userEmail, "secret", 2, 3);
+        assertEquals(5, page2.getTotalCount());
+        assertEquals(2, page2.getEmails().size());
+        assertEquals("Inbox Ancient", page2.getEmails().get(1).getSubject());
+    }
+
+    @Test
+    @DisplayName("Important, Starred, and Label queries preserve distinct folders with identical UIDs and scan full category history")
+    void testCrossFolderUidPreservationAndFullCategoryScan() throws Exception {
+        String userEmail = "eve@bnxmail.com";
+        Store store = createBlankMockStore();
+
+        // UID 101 in BOTH INBOX and INBOX.Sent must not collide or drop one another
+        Folder inboxFolder = mock(Folder.class, withSettings().extraInterfaces(UIDFolder.class));
+        Folder sentFolder = mock(Folder.class, withSettings().extraInterfaces(UIDFolder.class));
+        MimeMessage inboxMsg = new MimeMessage(Session.getInstance(new Properties())) {
+            @Override public Folder getFolder() { return inboxFolder; }
+        };
+        inboxMsg.setHeader("From", "alice@ex.com");
+        inboxMsg.setHeader("To", userEmail);
+        inboxMsg.setSubject("Important Inbox UID 101", "UTF-8");
+        inboxMsg.setSentDate(Date.from(Instant.now().minus(200, ChronoUnit.DAYS)));
+        inboxMsg.setText("Body", "UTF-8");
+        inboxMsg.saveChanges();
+        inboxMsg.setHeader("Message-ID", "<imp-inbox@ex.com>");
+
+        MimeMessage sentMsg = new MimeMessage(Session.getInstance(new Properties())) {
+            @Override public Folder getFolder() { return sentFolder; }
+        };
+        sentMsg.setHeader("From", userEmail);
+        sentMsg.setHeader("To", "bob@ex.com");
+        sentMsg.setSubject("Important Sent UID 101", "UTF-8");
+        sentMsg.setSentDate(Date.from(Instant.now().minus(100, ChronoUnit.DAYS)));
+        sentMsg.setText("Body", "UTF-8");
+        sentMsg.saveChanges();
+        sentMsg.setHeader("Message-ID", "<imp-sent@ex.com>");
+
+        when(inboxFolder.exists()).thenReturn(true);
+        when(inboxFolder.isOpen()).thenReturn(true);
+        when(inboxFolder.getFullName()).thenReturn("INBOX");
+        when(inboxFolder.getMessageCount()).thenReturn(1);
+        when(((UIDFolder) inboxFolder).getUID(inboxMsg)).thenReturn(101L);
+        when(((UIDFolder) inboxFolder).getMessageByUID(101L)).thenReturn(inboxMsg);
+
+        when(sentFolder.exists()).thenReturn(true);
+        when(sentFolder.isOpen()).thenReturn(true);
+        when(sentFolder.getFullName()).thenReturn("INBOX.Sent");
+        when(sentFolder.getMessageCount()).thenReturn(1);
+        when(((UIDFolder) sentFolder).getUID(sentMsg)).thenReturn(101L);
+        when(((UIDFolder) sentFolder).getMessageByUID(101L)).thenReturn(sentMsg);
+
+        when(store.getFolder("INBOX")).thenReturn(inboxFolder);
+        when(store.getFolder("INBOX.Sent")).thenReturn(sentFolder);
+
+        when(importantRepo.findByUserEmailAndIsImportantTrue(userEmail)).thenReturn(new java.util.ArrayList<>(List.of(
+                ImportantEmail.builder().id(1L).userEmail(userEmail).uid("101").folderName("INBOX").isImportant(true).score(90.0).build(),
+                ImportantEmail.builder().id(2L).userEmail(userEmail).uid("101").folderName("Sent").isImportant(true).score(85.0).build()
+        )));
+        when(starredRepo.findByUserEmail(userEmail)).thenReturn(new java.util.ArrayList<>(List.of(
+                StarredEmail.builder().id(1L).userEmail(userEmail).uid("101").folderName("INBOX").build(),
+                StarredEmail.builder().id(2L).userEmail(userEmail).uid("101").folderName("Sent").build()
+        )));
+        MailLabel workLabel = MailLabel.builder().id(77L).userEmail(userEmail).name("Work").build();
+        when(labelRepo.findByUserEmailAndLabelId(userEmail, 77L)).thenReturn(new java.util.ArrayList<>(List.of(
+                MailLabelMapping.builder().id(1L).userEmail(userEmail).emailUid("101").folderName("INBOX").label(workLabel).build(),
+                MailLabelMapping.builder().id(2L).userEmail(userEmail).emailUid("101").folderName("Sent").label(workLabel).build()
+        )));
+
+        doReturn(store).when(mailReceiveService).connect(userEmail, "secret");
+
+        FolderResult impRes = mailReceiveService.getImportant(userEmail, "secret", 1, 20);
+        assertEquals(2, impRes.getTotalCount());
+        assertEquals(2, impRes.getEmails().size());
+
+        FolderResult starRes = mailReceiveService.getStarred(userEmail, "secret", 1, 20);
+        assertEquals(2, starRes.getTotalCount());
+        assertEquals(2, starRes.getEmails().size());
+
+        FolderResult lblRes = mailReceiveService.getEmailsByLabel(userEmail, "secret", 77L, 1, 20);
+        assertEquals(2, lblRes.getTotalCount());
+        assertEquals(2, lblRes.getEmails().size());
+
+        // Category scan beyond 100 messages: oldest message #0 is PROMOTIONS among 120 INBOX emails
+        List<MimeMessage> largeInbox = new java.util.ArrayList<>();
+        SpamClassificationResult promoVerdict = new SpamClassificationResult();
+        promoVerdict.setVerdict(SpamClassificationResult.Verdict.INBOX);
+        promoVerdict.setCategory("PROMOTIONS");
+        SpamClassificationResult primaryVerdict = new SpamClassificationResult();
+        primaryVerdict.setVerdict(SpamClassificationResult.Verdict.INBOX);
+        primaryVerdict.setCategory("PRIMARY");
+
+        for (int i = 0; i < 120; i++) {
+            MimeMessage m = buildMimeMessage("sender" + i + "@ex.com", userEmail,
+                    i == 0 ? "Ancient Promo 300d" : "Primary Msg #" + i,
+                    "Body " + i,
+                    Date.from(Instant.now().minus(300L - i, ChronoUnit.DAYS)),
+                    "<cat-" + i + "@ex.com>", true);
+            largeInbox.add(m);
+            when(spamClassifierService.classify(m, userEmail)).thenReturn(i == 0 ? promoVerdict : primaryVerdict);
+        }
+        Folder largeInboxFolder = mockImapFolder("INBOX", largeInbox);
+        when(store.getFolder("INBOX")).thenReturn(largeInboxFolder);
+
+        FolderResult promoRes = mailReceiveService.getEmailsByCategory(userEmail, "secret", "PROMOTIONS", 1, 20);
+        assertEquals(1, promoRes.getTotalCount());
+        assertEquals("Ancient Promo 300d", promoRes.getEmails().get(0).getSubject());
     }
 }

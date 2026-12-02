@@ -19,9 +19,18 @@ public class MailLabelController {
 
     private final MailLabelService labelService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.btctech.mailapp.service.MailboxService mailboxService;
+
+    private String resolveEmail(Authentication authentication) {
+        if (authentication == null) return null;
+        String name = authentication.getName();
+        return mailboxService != null ? mailboxService.resolveMailboxEmail(name) : name;
+    }
+
     @GetMapping
     public ResponseEntity<ApiResponse<List<MailLabel>>> getLabels(Authentication authentication) {
-        String email = authentication.getName();
+        String email = resolveEmail(authentication);
         return ResponseEntity.ok(ApiResponse.success(labelService.getLabels(email), "Labels retrieved"));
     }
 
@@ -29,7 +38,7 @@ public class MailLabelController {
     public ResponseEntity<ApiResponse<MailLabel>> createLabel(
             @RequestBody MailLabel request,
             Authentication authentication) {
-        String email = authentication.getName();
+        String email = resolveEmail(authentication);
         MailLabel label = labelService.createLabel(email, request.getName(), request.getColorHex(), request.getParentId());
         return ResponseEntity.ok(ApiResponse.success(label, "Label created successfully"));
     }
@@ -39,7 +48,7 @@ public class MailLabelController {
             @PathVariable Long id,
             @RequestBody MailLabel request,
             Authentication authentication) {
-        String email = authentication.getName();
+        String email = resolveEmail(authentication);
         MailLabel label = labelService.updateLabel(email, id, request.getName(), request.getColorHex(), request.getParentId());
         return ResponseEntity.ok(ApiResponse.success(label, "Label updated successfully"));
     }
@@ -48,7 +57,7 @@ public class MailLabelController {
     public ResponseEntity<ApiResponse<Void>> deleteLabel(
             @PathVariable Long id,
             Authentication authentication) {
-        String email = authentication.getName();
+        String email = resolveEmail(authentication);
         labelService.deleteLabel(email, id);
         return ResponseEntity.ok(ApiResponse.success(null, "Label deleted successfully"));
     }
@@ -59,7 +68,7 @@ public class MailLabelController {
             @RequestParam String folder,
             @RequestParam Long labelId,
             Authentication authentication) {
-        String email = authentication.getName();
+        String email = resolveEmail(authentication);
         labelService.applyLabelToEmail(email, uid, folder, labelId);
         return ResponseEntity.ok(ApiResponse.success(null, "Label applied successfully"));
     }
@@ -70,7 +79,7 @@ public class MailLabelController {
             @RequestParam String folder,
             @RequestParam Long labelId,
             Authentication authentication) {
-        String email = authentication.getName();
+        String email = resolveEmail(authentication);
         labelService.removeLabelFromEmail(email, uid, folder, labelId);
         return ResponseEntity.ok(ApiResponse.success(null, "Label removed successfully"));
     }

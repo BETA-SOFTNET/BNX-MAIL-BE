@@ -275,6 +275,55 @@ public class MailReceiveController {
     }
 
     /**
+     * Get all retained mail across Inbox, Sent, Drafts, Archive, and Snoozed
+     */
+    @GetMapping("/all-mail")
+    public ResponseEntity<ApiResponse<InboxResponse>> getAllMail(
+            @RequestParam(defaultValue = "1") int page,
+            @RequestParam(defaultValue = "50") int limit,
+            @RequestHeader("Authorization") String authHeader,
+            Authentication authentication) {
+
+        try {
+            String email = resolveEmail(authentication);
+            log.info("Get all-mail request from: {}", email);
+
+            String token = authHeader.substring(7);
+            String password = sessionService.getPasswordFromSession(token);
+
+            if (password == null) {
+                return ResponseEntity.status(401)
+                        .body(ApiResponse.error("Session expired. Please login again."));
+            }
+
+            com.btctech.mailapp.dto.FolderResult result = mailReceiveService.getAllMail(email, password, page, limit);
+            List<EmailDTO> emails = result.getEmails() != null ? result.getEmails() : new java.util.ArrayList<>();
+            int totalCount = result.getTotalCount();
+            int unreadCount = result.getUnreadCount();
+
+            InboxResponse response = InboxResponse.builder()
+                    .email(email)
+                    .totalCount(totalCount)
+                    .unreadCount(unreadCount)
+                    .emails(emails)
+                    .build();
+
+            return ResponseEntity.ok(
+                    ApiResponse.success(response, "All mail fetched successfully"));
+
+        } catch (Throwable e) {
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            if (isAuthenticationOrSessionError(e)) {
+                return ResponseEntity.status(401)
+                        .body(ApiResponse.error("Session expired or invalid credentials. Please login again."));
+            }
+            log.error("CRITICAL error fetching all mail for {}: {}", userEmail, e.getMessage(), e);
+            return ResponseEntity.status(500)
+                    .body(ApiResponse.error("Failed to fetch all mail: " + e.getMessage()));
+        }
+    }
+
+    /**
      * Get sent emails
      */
     @GetMapping("/sent")
@@ -447,7 +496,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Toggle star request for {} in folder {} from {}", uid, folder, email);
 
             // Get password from session
@@ -545,7 +594,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Toggle/set important request for {} in folder {} from {}. Requested: {}", uid, folder, email, isImportant);
 
             String token = authHeader.substring(7);
@@ -839,7 +888,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Save draft request from: {} (existing UID: {})", email, request.getUid());
 
             String token = authHeader.substring(7);
@@ -877,7 +926,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Move to trash request for {} in folder {} from {}", uid, folder, email);
 
             String token = authHeader.substring(7);
@@ -909,7 +958,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Clear all spam request from {}", email);
 
             String token = authHeader.substring(7);
@@ -943,7 +992,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Mark as spam request for {} in folder {} from {}", uid, folder, email);
 
             String token = authHeader.substring(7);
@@ -978,7 +1027,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Snooze request for {} in folder {} until {}", uid, folder, wakeUpAt);
 
             String token = authHeader.substring(7);
@@ -1027,7 +1076,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Archive email request for {} in folder {} from {}", uid, folder, email);
 
             String token = authHeader.substring(7);
@@ -1061,7 +1110,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Unarchive email request for {} from {}", uid, email);
 
             String token = authHeader.substring(7);
@@ -1097,7 +1146,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Restore from trash request for {} from {}", uid, email);
 
             String token = authHeader.substring(7);
@@ -1130,7 +1179,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Restore from spam request for {} from {}", uid, email);
 
             String token = authHeader.substring(7);
@@ -1163,7 +1212,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Permanent delete request for {} from {}", uid, email);
 
             String token = authHeader.substring(7);
@@ -1196,7 +1245,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Get email {} request from: {}", uid, email);
 
             // Get password from session
@@ -1232,7 +1281,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Mark as read request for {} from {}", uid, email);
 
             // Get password from session
@@ -1266,7 +1315,7 @@ public class MailReceiveController {
             Authentication authentication) {
 
         try {
-            String email = authentication.getName();
+            String email = resolveEmail(authentication);
             log.info("Mark as unread request for {} from {}", uid, email);
 
             String token = authHeader.substring(7);
@@ -1301,7 +1350,7 @@ public class MailReceiveController {
             Authentication authentication,
             jakarta.servlet.http.HttpServletResponse response) {
         
-        String email = authentication.getName();
+        String email = resolveEmail(authentication);
         String token = authHeader.substring(7);
         String password = sessionService.getPasswordFromSession(token);
         

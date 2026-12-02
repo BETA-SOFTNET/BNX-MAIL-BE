@@ -42,6 +42,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
 import java.io.IOException;
+import java.util.Collections;
 import java.util.Date;
 import java.util.ArrayList;
 import java.util.List;
@@ -124,6 +125,8 @@ public class MailReceiveService {
     private FolderResult getEmailsFromFolder(String email, String password, String folderName, int page, int limit) {
         log.info("Fetching messages from folder '{}' for: {}", folderName, email);
 
+        int safePage = Math.max(1, page);
+        int safeLimit = Math.max(1, limit);
         Store store = null;
         Folder folder = null;
 
@@ -135,26 +138,36 @@ public class MailReceiveService {
                 triggerAsyncSpamProcessing(email, password);
             }
 
-            String actualFolderName = folderName;
-            if ("Sent".equalsIgnoreCase(folderName)) {
-                actualFolderName = resolveSentFolderName(store);
-            } else if ("Trash".equalsIgnoreCase(folderName)) {
-                actualFolderName = resolveTrashFolderName(store);
-            } else if ("Spam".equalsIgnoreCase(folderName)) {
-                actualFolderName = resolveSpamFolderName(store);
-            } else if ("Snoozed".equalsIgnoreCase(folderName)) {
-                actualFolderName = resolveSnoozedFolderName(store);
-            } else if ("Archive".equalsIgnoreCase(folderName)) {
-                actualFolderName = resolveArchiveFolderName(store);
-            } else if ("Drafts".equalsIgnoreCase(folderName) || "Draft".equalsIgnoreCase(folderName)) {
-                actualFolderName = resolveDraftsFolderName(store);
+            Map<String, LocalDateTime> blockedMap = new HashMap<>();
+            if ("INBOX".equalsIgnoreCase(folderName)) {
+                blockedContactRepository.findByUserEmail(email).forEach(c ->
+                    blockedMap.put(c.getBlockedEmail().toLowerCase(), c.getBlockedAt())
+                );
             }
 
-            folder = store.getFolder(actualFolderName);
-            log.info("Attempting to open folder: '{}' (Resolved from: '{}')", actualFolderName, folderName);
+            String canonicalRole = resolveCanonicalRole(folderName);
+            if (canonicalRole != null && !"INBOX".equalsIgnoreCase(canonicalRole)) {
+                List<String> roleCandidates = resolveAllFoldersForRole(store, canonicalRole);
+                List<String> nonEmptyFolders = inspectNonEmptyFolders(store, roleCandidates);
+                if (nonEmptyFolders.isEmpty()) {
+                    return new FolderResult(new ArrayList<>(), 0, 0);
+                }
+
+                // Multi-folder merge (or Spam deduplication across copies) ensures empty primary folders
+                // or legacy prefixed folders (e.g. INBOX.Drafts / INBOX.Trash / INBOX.Archive) never hide old mail.
+                if (nonEmptyFolders.size() > 1 || "Spam".equalsIgnoreCase(canonicalRole)) {
+                    return fetchMergedFolderResult(store, email, canonicalRole, nonEmptyFolders, safePage, safeLimit, blockedMap);
+                }
+
+                folder = store.getFolder(nonEmptyFolders.get(0));
+            } else {
+                folder = store.getFolder(folderName);
+            }
+
+            log.info("Attempting to open folder: '{}' (Requested: '{}')", folder.getFullName(), folderName);
             
             if (!folder.exists()) {
-                log.warn("⚠ FOLDER MISSING: '{}' does not exist for user {}. Returning empty list.", actualFolderName, email);
+                log.warn("⚠ FOLDER MISSING: '{}' does not exist for user {}. Returning empty list.", folder.getFullName(), email);
                 return new FolderResult(new ArrayList<>(), 0);
             }
             
@@ -164,66 +177,18 @@ public class MailReceiveService {
             try {
                 unreadCount = folder.getUnreadMessageCount();
             } catch (Exception ex) {
-                log.debug("Could not get unread count for {}: {}", actualFolderName, ex.getMessage());
+                log.debug("Could not get unread count for {}: {}", folder.getFullName(), ex.getMessage());
             }
-            log.info("Successfully opened '{}'. Message count: {} (unread: {})", actualFolderName, messageCount, unreadCount);
+            log.info("Successfully opened '{}'. Message count: {} (unread: {})", folder.getFullName(), messageCount, unreadCount);
 
             if (!(folder instanceof UIDFolder)) {
-                log.error("Folder {} does not support UIDs, falling back to message numbers (NOT RECOMMENDED)", actualFolderName);
+                log.error("Folder {} does not support UIDs, falling back to message numbers (NOT RECOMMENDED)", folder.getFullName());
             }
 
             UIDFolder uidFolder = (folder instanceof UIDFolder) ? (UIDFolder) folder : null;
 
-            // SPECIAL HANDLING FOR SPAM:
-            // Deduplicate by Message-ID / fingerprint so duplicate copies from repeated processing
-            // or previous runs NEVER produce duplicate items or inflated spam counts.
-            if ("Spam".equalsIgnoreCase(folderName)) {
-                int totalInFolder = folder.getMessageCount();
-                if (totalInFolder == 0) return new FolderResult(new ArrayList<>(), 0);
-
-                Message[] allSpam = folder.getMessages();
-                FetchProfile fp = new FetchProfile();
-                fp.add(FetchProfile.Item.ENVELOPE);
-                fp.add("Message-ID");
-                if (folder instanceof UIDFolder) {
-                    fp.add(UIDFolder.FetchProfileItem.UID);
-                }
-                folder.fetch(allSpam, fp);
-
-                Set<String> seenIds = new HashSet<>();
-                List<Message> uniqueSpamMessages = new ArrayList<>();
-                // Iterate newest to oldest to show latest copy of unique messages
-                for (int i = allSpam.length - 1; i >= 0; i--) {
-                    Message sm = allSpam[i];
-                    String identifier = getMessageIdentifier(sm, email);
-                    if (identifier != null && seenIds.add(identifier)) {
-                        uniqueSpamMessages.add(sm);
-                    }
-                }
-
-                int uniqueCount = uniqueSpamMessages.size();
-                int start = (page - 1) * limit;
-                int end = Math.min(start + limit, uniqueCount);
-
-                List<EmailDTO> spamEmails = new ArrayList<>();
-                if (start < uniqueCount) {
-                    for (int i = start; i < end; i++) {
-                        try {
-                            spamEmails.add(convertToDTO(uniqueSpamMessages.get(i), uidFolder, email));
-                        } catch (Exception e) {
-                            log.warn("Failed to parse spam message: {}", e.getMessage());
-                        }
-                    }
-                }
-                return new FolderResult(spamEmails, uniqueCount);
-            }
-
-            messageCount = folder.getMessageCount();
-
             if (messageCount == 0) return new FolderResult(new ArrayList<>(), 0, unreadCount);
 
-            int safePage = Math.max(1, page);
-            int safeLimit = Math.max(1, limit);
             int endIndex = messageCount - (safePage - 1) * safeLimit;
             int startIndex = Math.max(1, endIndex - safeLimit + 1);
 
@@ -231,16 +196,9 @@ public class MailReceiveService {
                 return new FolderResult(new ArrayList<>(), messageCount, unreadCount);
             }
 
-            Map<String, LocalDateTime> blockedMap = new HashMap<>();
-            if ("INBOX".equalsIgnoreCase(folderName)) {
-                blockedContactRepository.findByUserEmail(email).forEach(c ->
-                    blockedMap.put(c.getBlockedEmail().toLowerCase(), c.getBlockedAt())
-                );
-            }
+            List<EmailDTO> emails = fetchFolderMessages(folder, uidFolder, canonicalRole != null ? canonicalRole : folderName, email, startIndex, endIndex, blockedMap);
 
-            List<EmailDTO> emails = fetchFolderMessages(folder, uidFolder, folderName, email, startIndex, endIndex, blockedMap);
-
-            if ("Drafts".equalsIgnoreCase(folderName)) {
+            if ("Drafts".equalsIgnoreCase(canonicalRole != null ? canonicalRole : folderName)) {
                 emails = deduplicateDrafts(emails);
             }
 
@@ -260,6 +218,136 @@ public class MailReceiveService {
         } finally {
             cleanup(store, folder);
         }
+    }
+
+    private String resolveCanonicalRole(String folderName) {
+        if (folderName == null) return null;
+        String trim = folderName.trim();
+        if ("INBOX".equalsIgnoreCase(trim)) return "INBOX";
+        if ("Sent".equalsIgnoreCase(trim)) return "Sent";
+        if ("Trash".equalsIgnoreCase(trim)) return "Trash";
+        if ("Spam".equalsIgnoreCase(trim)) return "Spam";
+        if ("Snoozed".equalsIgnoreCase(trim)) return "Snoozed";
+        if ("Archive".equalsIgnoreCase(trim)) return "Archive";
+        if ("Drafts".equalsIgnoreCase(trim) || "Draft".equalsIgnoreCase(trim)) return "Drafts";
+        return null;
+    }
+
+    private List<String> inspectNonEmptyFolders(Store store, List<String> candidateNames) {
+        List<String> nonEmptyFolders = new ArrayList<>();
+        if (store == null || candidateNames == null) return nonEmptyFolders;
+        for (String candidateName : candidateNames) {
+            try {
+                Folder cand = store.getFolder(candidateName);
+                if (cand != null && cand.exists() && cand.getMessageCount() > 0) {
+                    nonEmptyFolders.add(candidateName);
+                }
+            } catch (Exception ex) {
+                log.debug("Could not inspect folder '{}': {}", candidateName, ex.getMessage());
+            }
+        }
+        return nonEmptyFolders;
+    }
+
+    private FolderResult fetchMergedFolderResult(
+            Store store,
+            String email,
+            String canonicalRole,
+            List<String> folderNames,
+            int safePage,
+            int safeLimit,
+            Map<String, LocalDateTime> blockedMap) {
+        boolean isSpam = "Spam".equalsIgnoreCase(canonicalRole);
+        boolean isDrafts = "Drafts".equalsIgnoreCase(canonicalRole);
+
+        List<EmailDTO> combined = new ArrayList<>();
+        Set<String> seenKeys = new HashSet<>();
+        int unreadCount = 0;
+
+        for (String folderName : folderNames) {
+            Folder f = null;
+            try {
+                f = store.getFolder(folderName);
+                if (f == null || !f.exists()) continue;
+                f.open(Folder.READ_ONLY);
+                int count = f.getMessageCount();
+                if (count <= 0) continue;
+
+                UIDFolder uidFolder = (f instanceof UIDFolder) ? (UIDFolder) f : null;
+                Message[] rawMsgs = f.getMessages(1, count);
+                try {
+                    FetchProfile fp = new FetchProfile();
+                    fp.add(FetchProfile.Item.ENVELOPE);
+                    fp.add(FetchProfile.Item.FLAGS);
+                    fp.add(FetchProfile.Item.CONTENT_INFO);
+                    if (uidFolder != null) fp.add(UIDFolder.FetchProfileItem.UID);
+                    fp.add("Message-ID");
+                    fp.add("Date");
+                    f.fetch(rawMsgs, fp);
+                } catch (Exception fetchEx) {
+                    log.debug("FetchProfile prefetch note for {}: {}", folderName, fetchEx.getMessage());
+                }
+
+                for (int i = rawMsgs.length - 1; i >= 0; i--) {
+                    try {
+                        Message msg = rawMsgs[i];
+                        if (msg.isExpunged() || msg.isSet(Flags.Flag.DELETED)) continue;
+                        String subject = msg.getSubject();
+                        if (subject != null && subject.toLowerCase().contains("[colab#")) continue;
+
+                        if (isSpam) {
+                            String spamKey = getMessageIdentifier(msg, email);
+                            if (spamKey != null && !seenKeys.add("spam:" + spamKey)) {
+                                continue;
+                            }
+                        } else {
+                            String rawMsgId = extractMessageId(msg);
+                            if (rawMsgId != null && !rawMsgId.isBlank() && !seenKeys.add("msg:" + rawMsgId.trim())) {
+                                continue;
+                            }
+                        }
+
+                        EmailDTO dto = convertToDTO(msg, uidFolder, email);
+                        if (dto.getMessageId() != null && !dto.getMessageId().isBlank() && !"Spam".equalsIgnoreCase(canonicalRole)) {
+                            // Ensure fallback non-Message-ID entries still remain distinct across folders by UID
+                            if (extractMessageId(msg) == null) {
+                                String locKey = "loc:" + folderName + ":" + dto.getUid();
+                                if (!seenKeys.add(locKey)) continue;
+                            }
+                        }
+                        if (!dto.isRead()) {
+                            unreadCount++;
+                        }
+                        combined.add(dto);
+                    } catch (Exception msgEx) {
+                        log.warn("Failed to parse message in '{}': {}", folderName, msgEx.getMessage());
+                    }
+                }
+            } catch (Exception ex) {
+                log.warn("Failed to read {} folder '{}' for {}: {}", canonicalRole, folderName, email, ex.getMessage());
+            } finally {
+                if (f != null && f.isOpen()) {
+                    try { f.close(false); } catch (Exception ignored) {}
+                }
+            }
+        }
+
+        if (isDrafts) {
+            combined = deduplicateDrafts(combined);
+            unreadCount = (int) combined.stream().filter(d -> !d.isRead()).count();
+        }
+
+        if (!isSpam) {
+            sortEmailsDescending(combined);
+        }
+
+        int totalCount = combined.size();
+        int startIdx = (safePage - 1) * safeLimit;
+        if (startIdx >= totalCount) {
+            return new FolderResult(new ArrayList<>(), totalCount, unreadCount);
+        }
+        int endIdx = Math.min(startIdx + safeLimit, totalCount);
+        return new FolderResult(new ArrayList<>(combined.subList(startIdx, endIdx)), totalCount, unreadCount);
     }
 
     /**
@@ -622,18 +710,7 @@ public class MailReceiveService {
         try {
             store = connect(email, password);
             List<String> sentFolderNames = resolveAllSentFolderNames(store);
-
-            List<String> nonEmptyFolders = new ArrayList<>();
-            for (String candidateName : sentFolderNames) {
-                try {
-                    Folder cand = store.getFolder(candidateName);
-                    if (cand.exists() && cand.getMessageCount() > 0) {
-                        nonEmptyFolders.add(candidateName);
-                    }
-                } catch (Exception ex) {
-                    log.debug("Could not inspect Sent folder '{}': {}", candidateName, ex.getMessage());
-                }
-            }
+            List<String> nonEmptyFolders = inspectNonEmptyFolders(store, sentFolderNames);
 
             if (nonEmptyFolders.isEmpty()) {
                 return new FolderResult(new ArrayList<>(), 0, 0);
@@ -667,43 +744,8 @@ public class MailReceiveService {
             }
 
             // Multi-folder path: merge old and new Sent emails across legacy/primary Sent folders without duplicates
-            List<EmailDTO> combined = new ArrayList<>();
-            Set<String> seenKeys = new HashSet<>();
-            for (String folderName : nonEmptyFolders) {
-                Folder f = null;
-                try {
-                    f = store.getFolder(folderName);
-                    if (!f.exists()) continue;
-                    f.open(Folder.READ_ONLY);
-                    int count = f.getMessageCount();
-                    if (count <= 0) continue;
-                    UIDFolder uidFolder = (f instanceof UIDFolder) ? (UIDFolder) f : null;
-                    List<EmailDTO> folderMsgs = fetchFolderMessages(f, uidFolder, "Sent", email, 1, count, null);
-                    for (EmailDTO dto : folderMsgs) {
-                        String dedupKey = (dto.getMessageId() != null && !dto.getMessageId().isBlank())
-                                ? "msg:" + dto.getMessageId().trim()
-                                : "loc:" + folderName + ":" + dto.getUid();
-                        if (seenKeys.add(dedupKey)) {
-                            combined.add(dto);
-                        }
-                    }
-                } catch (Exception ex) {
-                    log.warn("Failed to read Sent folder '{}' for {}: {}", folderName, email, ex.getMessage());
-                } finally {
-                    if (f != null && f.isOpen()) {
-                        try { f.close(false); } catch (Exception ignored) {}
-                    }
-                }
-            }
-
-            sortEmailsDescending(combined);
-            int totalCount = combined.size();
-            int startIdx = (safePage - 1) * safeLimit;
-            if (startIdx >= totalCount) {
-                return new FolderResult(new ArrayList<>(), totalCount, 0);
-            }
-            int endIdx = Math.min(startIdx + safeLimit, totalCount);
-            return new FolderResult(new ArrayList<>(combined.subList(startIdx, endIdx)), totalCount, 0);
+            FolderResult merged = fetchMergedFolderResult(store, email, "Sent", nonEmptyFolders, safePage, safeLimit, null);
+            return new FolderResult(merged.getEmails(), merged.getTotalCount(), 0);
         } catch (MessagingException e) {
             String msg = e.getMessage() != null ? e.getMessage() : "";
             if (e instanceof FolderNotFoundException || msg.contains("does not exist") || msg.contains("Mailbox doesn't exist")) {
@@ -733,103 +775,292 @@ public class MailReceiveService {
         return getEmailsFromFolder(email, password, "Archive", page, limit);
     }
 
-    public FolderResult getEmailsByCategory(String email, String password, String category, int page, int limit) {
-        log.info("Fetching emails for category '{}' for: {}", category, email);
-        
-        // Strategy: Fetch a larger batch from Inbox and filter by calculated category
-        int scanLimit = Math.max(limit * 4, 100); 
-        List<EmailDTO> allInbox = getInbox(email, password, 1, scanLimit).getEmails();
-        
-        List<EmailDTO> filtered = allInbox.stream()
-                .filter(e -> {
-                    if ("UNREAD".equalsIgnoreCase(category)) {
-                        return !e.isRead();
-                    }
-                    return category.equalsIgnoreCase(e.getCategory());
-                })
-                .collect(java.util.stream.Collectors.toList());
+    /**
+     * Retrieves all retained non-Trash, non-Spam emails across INBOX, Sent, Drafts, Archive, and Snoozed
+     * (including legacy/prefixed variants) without duplicates and sorted newest-first.
+     */
+    public FolderResult getAllMail(String email, String password, int page, int limit) {
+        log.info("Fetching All Mail across all retained folders for: {}", email);
+        int safePage = Math.max(1, page);
+        int safeLimit = Math.max(1, limit);
+        Store store = null;
 
-        int totalCount = filtered.size();
-        int startIndex = (page - 1) * limit;
-        List<EmailDTO> paginated = new ArrayList<>();
-        if (startIndex < totalCount) {
-            paginated = filtered.subList(startIndex, Math.min(startIndex + limit, totalCount));
+        try {
+            store = connect(email, password);
+            List<String> targetFolders = new ArrayList<>();
+            Set<String> seenLower = new HashSet<>();
+
+            if (seenLower.add("inbox")) {
+                Folder inbox = store.getFolder("INBOX");
+                if (inbox != null && inbox.exists() && inbox.getMessageCount() > 0) {
+                    targetFolders.add("INBOX");
+                }
+            }
+            for (String role : new String[]{"Sent", "Drafts", "Archive", "Snoozed"}) {
+                for (String cand : resolveAllFoldersForRole(store, role)) {
+                    if (seenLower.add(cand.toLowerCase())) {
+                        try {
+                            Folder f = store.getFolder(cand);
+                            if (f != null && f.exists() && f.getMessageCount() > 0) {
+                                targetFolders.add(cand);
+                            }
+                        } catch (Exception ignored) {}
+                    }
+                }
+            }
+
+            if (targetFolders.isEmpty()) {
+                return new FolderResult(new ArrayList<>(), 0, 0);
+            }
+            return fetchMergedFolderResult(store, email, "ALL_MAIL", targetFolders, safePage, safeLimit, null);
+        } catch (MessagingException e) {
+            log.error("Failed to fetch All Mail for {}: {}", email, e.getMessage(), e);
+            throw new MailException("Failed to fetch All Mail: " + e.getMessage());
+        } finally {
+            cleanup(store, null);
         }
-        return new FolderResult(paginated, totalCount);
     }
 
+    public FolderResult getEmailsByCategory(String email, String password, String category, int page, int limit) {
+        log.info("Fetching all historical emails for category '{}' for: {}", category, email);
+        int safePage = Math.max(1, page);
+        int safeLimit = Math.max(1, limit);
+        Store store = null;
+        Folder inbox = null;
 
+        try {
+            store = connect(email, password);
+            inbox = store.getFolder("INBOX");
+            if (inbox == null || !inbox.exists()) {
+                return new FolderResult(new ArrayList<>(), 0, 0);
+            }
+            inbox.open(Folder.READ_ONLY);
+            int messageCount = inbox.getMessageCount();
+            if (messageCount <= 0) {
+                return new FolderResult(new ArrayList<>(), 0, 0);
+            }
+
+            UIDFolder uidFolder = (inbox instanceof UIDFolder) ? (UIDFolder) inbox : null;
+            Map<String, LocalDateTime> blockedMap = new HashMap<>();
+            blockedContactRepository.findByUserEmail(email).forEach(c ->
+                blockedMap.put(c.getBlockedEmail().toLowerCase(), c.getBlockedAt())
+            );
+
+            Message[] allMsgs = inbox.getMessages(1, messageCount);
+            try {
+                FetchProfile fp = new FetchProfile();
+                fp.add(FetchProfile.Item.ENVELOPE);
+                fp.add(FetchProfile.Item.FLAGS);
+                fp.add(FetchProfile.Item.CONTENT_INFO);
+                if (uidFolder != null) fp.add(UIDFolder.FetchProfileItem.UID);
+                fp.add("Message-ID");
+                fp.add("Date");
+                inbox.fetch(allMsgs, fp);
+            } catch (Exception fetchEx) {
+                log.debug("FetchProfile prefetch note in category '{}': {}", category, fetchEx.getMessage());
+            }
+
+            List<EmailDTO> matching = new ArrayList<>();
+            int unreadMatching = 0;
+            boolean wantUnread = "UNREAD".equalsIgnoreCase(category);
+
+            for (int i = allMsgs.length - 1; i >= 0; i--) {
+                try {
+                    Message msg = allMsgs[i];
+                    if (msg.isExpunged() || msg.isSet(Flags.Flag.DELETED)) continue;
+                    String subject = msg.getSubject();
+                    if (subject != null && subject.toLowerCase().contains("[colab#")) continue;
+
+                    if (blockedMap != null && !blockedMap.isEmpty()) {
+                        String fromRaw = safeExtractFromRaw(msg);
+                        String cleanFrom = fromRaw != null ? extractEmailAddress(fromRaw) : null;
+                        if (cleanFrom != null && blockedMap.containsKey(cleanFrom.toLowerCase())) {
+                            LocalDateTime blockedAt = blockedMap.get(cleanFrom.toLowerCase());
+                            java.util.Date sentDate = safeExtractSentDate(msg);
+                            LocalDateTime msgTime = (sentDate != null)
+                                ? sentDate.toInstant().atZone(ZoneId.systemDefault()).toLocalDateTime()
+                                : LocalDateTime.now();
+                            if (!msgTime.isBefore(blockedAt)) continue;
+                        }
+                    }
+
+                    if (wantUnread) {
+                        if (msg.isSet(Flags.Flag.SEEN)) continue;
+                    } else {
+                        String msgCat = categorizeEmail(msg, email);
+                        if (!category.equalsIgnoreCase(msgCat)) continue;
+                    }
+
+                    EmailDTO dto = convertToDTO(msg, uidFolder, email);
+                    if (!dto.isRead()) unreadMatching++;
+                    matching.add(dto);
+                } catch (Exception msgEx) {
+                    log.debug("Skipped message while scanning category '{}': {}", category, msgEx.getMessage());
+                }
+            }
+
+            sortEmailsDescending(matching);
+            int totalCount = matching.size();
+            int startIndex = (safePage - 1) * safeLimit;
+            if (startIndex >= totalCount) {
+                return new FolderResult(new ArrayList<>(), totalCount, unreadMatching);
+            }
+            int endIndex = Math.min(startIndex + safeLimit, totalCount);
+            return new FolderResult(new ArrayList<>(matching.subList(startIndex, endIndex)), totalCount, unreadMatching);
+        } catch (MessagingException e) {
+            log.error("Failed to fetch category '{}' for {}: {}", category, email, e.getMessage(), e);
+            throw new MailException("Failed to fetch category " + category + ": " + e.getMessage());
+        } finally {
+            cleanup(store, inbox);
+        }
+    }
+
+    private List<String> buildLookupFolderCandidates(Store store, String recordedFolder) throws MessagingException {
+        List<String> candidates = new ArrayList<>();
+        Set<String> seenLower = new HashSet<>();
+
+        String normRecorded = getStaticNormalizedFolderName(recordedFolder);
+        if (recordedFolder != null && !recordedFolder.isBlank()) {
+            String upper = recordedFolder.toUpperCase();
+            if (!upper.contains("STARRED") && !upper.contains("IMPORTANT") && !upper.contains("ALLMAIL") && !upper.contains("ALL-MAIL") && !upper.contains("LABEL")) {
+                if (!"INBOX".equalsIgnoreCase(normRecorded)) {
+                    for (String roleVariant : resolveAllFoldersForRole(store, normRecorded)) {
+                        if (seenLower.add(roleVariant.toLowerCase())) {
+                            candidates.add(roleVariant);
+                        }
+                    }
+                }
+                if (seenLower.add(recordedFolder.toLowerCase())) {
+                    candidates.add(recordedFolder);
+                }
+            }
+        }
+
+        if (seenLower.add("inbox")) {
+            candidates.add("INBOX");
+        }
+        for (String role : new String[]{"Sent", "Drafts", "Archive", "Snoozed"}) {
+            for (String fName : resolveAllFoldersForRole(store, role)) {
+                if (seenLower.add(fName.toLowerCase())) {
+                    candidates.add(fName);
+                }
+            }
+        }
+        return candidates;
+    }
+
+    private Message findMessageAcrossCandidates(
+            Store store,
+            Map<String, Folder> openFolders,
+            long numericUid,
+            List<String> candidates) {
+        for (String candidate : candidates) {
+            if (candidate == null) continue;
+            String upper = candidate.toUpperCase();
+            if (upper.contains("STARRED") || upper.contains("IMPORTANT") || upper.contains("ALLMAIL") || upper.contains("ALL-MAIL") || upper.contains("LABEL")) {
+                continue;
+            }
+            try {
+                Folder f = openFolders.get(candidate);
+                if (f == null && !openFolders.containsKey(candidate)) {
+                    Folder raw = store.getFolder(candidate);
+                    if (raw != null && raw.exists()) {
+                        if (!raw.isOpen()) raw.open(Folder.READ_ONLY);
+                        f = raw;
+                    }
+                    openFolders.put(candidate, f);
+                }
+                if (f instanceof UIDFolder uidFolder) {
+                    Message msg = uidFolder.getMessageByUID(numericUid);
+                    if (msg != null && !msg.isExpunged() && !msg.isSet(Flags.Flag.DELETED)) {
+                        return msg;
+                    }
+                }
+            } catch (Exception e) {
+                log.debug("Failed candidate {} for email UID {}: {}", candidate, numericUid, e.getMessage());
+            }
+        }
+        return null;
+    }
+
+    private void closeCachedFolders(Map<String, Folder> openFolders) {
+        if (openFolders == null) return;
+        for (Folder f : openFolders.values()) {
+            if (f != null && f.isOpen()) {
+                try { f.close(false); } catch (Exception ignored) {}
+            }
+        }
+    }
 
     public FolderResult getEmailsByLabel(String email, String password, Long labelId, int page, int limit) {
         log.info("Fetching emails for label ID {} for: {}", labelId, email);
-        
+        int safePage = Math.max(1, page);
+        int safeLimit = Math.max(1, limit);
+
         List<MailLabelMapping> mappings = labelMappingRepository.findByUserEmailAndLabelId(email, labelId);
         if (mappings.isEmpty()) return new FolderResult(new ArrayList<>(), 0);
 
-        int totalCount = mappings.size();
-        mappings.sort((a, b) -> b.getId().compareTo(a.getId())); // Newest first
+        // Deduplicate by normalized folder + UID so identically numbered UIDs in different folders are preserved
+        Map<String, MailLabelMapping> uniqueMappings = new java.util.LinkedHashMap<>();
+        mappings.sort((a, b) -> Long.compare(
+                b.getId() != null ? b.getId() : 0L,
+                a.getId() != null ? a.getId() : 0L));
+        for (MailLabelMapping m : mappings) {
+            if (m.getEmailUid() == null) continue;
+            String key = getStaticNormalizedFolderName(m.getFolderName()) + ":" + m.getEmailUid();
+            uniqueMappings.putIfAbsent(key, m);
+        }
 
-        int startIndex = (page - 1) * limit;
-        if (startIndex >= totalCount) return new FolderResult(new ArrayList<>(), totalCount);
-        List<MailLabelMapping> pageMappings = mappings.subList(startIndex, Math.min(startIndex + limit, totalCount));
-
-        jakarta.mail.Store store = null;
+        Store store = null;
+        Map<String, Folder> openFolders = new HashMap<>();
         try {
             store = connect(email, password);
             List<EmailDTO> labeledEmails = new ArrayList<>();
-            
-            for (MailLabelMapping mapping : pageMappings) {
-                try {
-                    String folderToOpen = mapping.getFolderName();
-                    if ("Sent".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveSentFolderName(store);
-                    else if ("Trash".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveTrashFolderName(store);
-                    else if ("Spam".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveSpamFolderName(store);
-                    else if ("Archive".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveArchiveFolderName(store);
+            Set<String> seenFolderUids = new HashSet<>();
 
-                    String[] candidates = { folderToOpen, "INBOX", resolveSentFolderName(store), resolveArchiveFolderName(store) };
-                    for (String candidate : candidates) {
-                        if (candidate == null || candidate.toUpperCase().contains("STARRED") || candidate.toUpperCase().contains("ALL") || candidate.toUpperCase().contains("LABEL")) continue;
-                        jakarta.mail.Folder f = null;
-                        try {
-                            f = store.getFolder(candidate);
-                            if (f.exists()) {
-                                if (!f.isOpen()) f.open(jakarta.mail.Folder.READ_ONLY);
-                                if (f instanceof jakarta.mail.UIDFolder) {
-                                    jakarta.mail.UIDFolder uidFolder = (jakarta.mail.UIDFolder) f;
-                                    jakarta.mail.Message msg = uidFolder.getMessageByUID(Long.parseLong(mapping.getEmailUid()));
-                                    if (msg != null) {
-                                        labeledEmails.add(convertToDTO(msg, uidFolder, email));
-                                        try { if (f != null && f.isOpen()) f.close(false); } catch (Exception ex) {}
-                                        break;
-                                    }
-                                }
-                            }
-                        } catch (Exception e) {
-                            log.debug("Failed candidate {} for label email UID {}", candidate, mapping.getEmailUid());
-                        } finally {
-                            try { if (f != null && f.isOpen()) f.close(false); } catch (Exception ex) {}
+            for (MailLabelMapping mapping : uniqueMappings.values()) {
+                try {
+                    long numericUid = Long.parseLong(mapping.getEmailUid().trim());
+                    List<String> candidates = buildLookupFolderCandidates(store, mapping.getFolderName());
+                    Message msg = findMessageAcrossCandidates(store, openFolders, numericUid, candidates);
+                    if (msg != null) {
+                        Folder msgFolder = msg.getFolder();
+                        UIDFolder uidFolder = (msgFolder instanceof UIDFolder) ? (UIDFolder) msgFolder : null;
+                        String folderKey = getStaticNormalizedFolderName(msgFolder != null ? msgFolder.getFullName() : mapping.getFolderName()) + ":" + numericUid;
+                        if (seenFolderUids.add(folderKey)) {
+                            labeledEmails.add(convertToDTO(msg, uidFolder, email));
                         }
                     }
                 } catch (Exception e) {
                     log.warn("Failed to fetch labeled email for UID {}: {}", mapping.getEmailUid(), e.getMessage());
                 }
             }
-            return new FolderResult(labeledEmails, totalCount);
+
+            sortEmailsDescending(labeledEmails);
+            int totalCount = labeledEmails.size();
+            int startIndex = (safePage - 1) * safeLimit;
+            if (startIndex >= totalCount) {
+                return new FolderResult(new ArrayList<>(), totalCount);
+            }
+            int endIndex = Math.min(startIndex + safeLimit, totalCount);
+            return new FolderResult(new ArrayList<>(labeledEmails.subList(startIndex, endIndex)), totalCount);
         } catch (jakarta.mail.MessagingException e) {
             log.error("Failed to connect for labeled emails: {}", e.getMessage());
             throw new MailException("Failed to fetch labeled emails.");
         } finally {
+            closeCachedFolders(openFolders);
             cleanup(store, null);
         }
     }
 
     public FolderResult getStarred(String email, String password, int page, int limit) {
         log.info("Fetching starred emails for: {}", email);
-        
+        int safePage = Math.max(1, page);
+        int safeLimit = Math.max(1, limit);
+
         List<StarredEmail> starredMappings = starredEmailRepository.findByUserEmail(email);
         if (starredMappings.isEmpty()) return new FolderResult(new ArrayList<>(), 0);
 
-        // Sort starredMappings newest first by starredAt / ID
         starredMappings.sort((a, b) -> {
             if (a.getStarredAt() != null && b.getStarredAt() != null) {
                 int cmp = b.getStarredAt().compareTo(a.getStarredAt());
@@ -845,49 +1076,33 @@ public class MailReceiveService {
             return 0;
         });
 
-        int totalCount = starredMappings.size();
-        int startIndex = (page - 1) * limit;
-        if (startIndex >= totalCount) return new FolderResult(new ArrayList<>(), totalCount);
-        List<StarredEmail> pageMappings = starredMappings.subList(startIndex, Math.min(startIndex + limit, totalCount));
+        Map<String, StarredEmail> uniqueMappings = new java.util.LinkedHashMap<>();
+        for (StarredEmail s : starredMappings) {
+            if (s.getUid() == null) continue;
+            String key = getStaticNormalizedFolderName(s.getFolderName()) + ":" + s.getUid();
+            uniqueMappings.putIfAbsent(key, s);
+        }
 
         Store store = null;
+        Map<String, Folder> openFolders = new HashMap<>();
         try {
             store = connect(email, password);
             List<EmailDTO> starredEmails = new ArrayList<>();
-            
-            for (StarredEmail mapping : pageMappings) {
-                try {
-                    String folderToOpen = mapping.getFolderName();
-                    if ("Sent".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveSentFolderName(store);
-                    else if ("Trash".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveTrashFolderName(store);
-                    else if ("Spam".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveSpamFolderName(store);
-                    else if ("Archive".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveArchiveFolderName(store);
-                    else if ("Draft".equalsIgnoreCase(folderToOpen) || "Drafts".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveDraftsFolderName(store);
+            Set<String> seenFolderUids = new HashSet<>();
 
-                    String[] candidates = { folderToOpen, "INBOX", resolveSentFolderName(store), resolveDraftsFolderName(store), resolveArchiveFolderName(store) };
-                    for (String candidate : candidates) {
-                        if (candidate == null || candidate.toUpperCase().contains("STARRED") || candidate.toUpperCase().contains("ALL") || candidate.toUpperCase().contains("LABEL")) continue;
-                        Folder f = null;
-                        try {
-                            f = store.getFolder(candidate);
-                            if (f.exists()) {
-                                if (!f.isOpen()) f.open(Folder.READ_ONLY);
-                                if (f instanceof UIDFolder) {
-                                    UIDFolder uidFolder = (UIDFolder) f;
-                                    Message msg = uidFolder.getMessageByUID(Long.parseLong(mapping.getUid()));
-                                    if (msg != null) {
-                                        EmailDTO dto = convertToDTO(msg, uidFolder, email);
-                                        dto.setStarred(true); 
-                                        starredEmails.add(dto);
-                                        try { if (f != null && f.isOpen()) f.close(false); } catch (Exception ex) {}
-                                        break;
-                                    }
-                                }
-                            }
-                        } catch (Exception e) {
-                            log.debug("Failed candidate {} for starred email UID {}", candidate, mapping.getUid());
-                        } finally {
-                            try { if (f != null && f.isOpen()) f.close(false); } catch (Exception ex) {}
+            for (StarredEmail mapping : uniqueMappings.values()) {
+                try {
+                    long numericUid = Long.parseLong(mapping.getUid().trim());
+                    List<String> candidates = buildLookupFolderCandidates(store, mapping.getFolderName());
+                    Message msg = findMessageAcrossCandidates(store, openFolders, numericUid, candidates);
+                    if (msg != null) {
+                        Folder msgFolder = msg.getFolder();
+                        UIDFolder uidFolder = (msgFolder instanceof UIDFolder) ? (UIDFolder) msgFolder : null;
+                        String folderKey = getStaticNormalizedFolderName(msgFolder != null ? msgFolder.getFullName() : mapping.getFolderName()) + ":" + numericUid;
+                        if (seenFolderUids.add(folderKey)) {
+                            EmailDTO dto = convertToDTO(msg, uidFolder, email);
+                            dto.setStarred(true);
+                            starredEmails.add(dto);
                         }
                     }
                 } catch (Exception e) {
@@ -895,32 +1110,19 @@ public class MailReceiveService {
                 }
             }
 
-            // Sort starred emails descending by actual sent/received timestamp (newest first)
-            starredEmails.sort((a, b) -> {
-                java.util.Date dateA = a.getReceivedDate() != null ? a.getReceivedDate() : a.getSentDate();
-                java.util.Date dateB = b.getReceivedDate() != null ? b.getReceivedDate() : b.getSentDate();
-                if (dateA == null && dateB == null) return 0;
-                if (dateA == null) return 1; // null dates go to bottom
-                if (dateB == null) return -1;
-                int cmp = dateB.compareTo(dateA);
-                if (cmp != 0) return cmp;
-                if (a.getUid() != null && b.getUid() != null) {
-                    try {
-                        long uidA = Long.parseLong(a.getUid());
-                        long uidB = Long.parseLong(b.getUid());
-                        return Long.compare(uidB, uidA);
-                    } catch (NumberFormatException ignored) {
-                        return b.getUid().compareTo(a.getUid());
-                    }
-                }
-                return 0;
-            });
-
-            return new FolderResult(starredEmails, totalCount);
+            sortEmailsDescending(starredEmails);
+            int totalCount = starredEmails.size();
+            int startIndex = (safePage - 1) * safeLimit;
+            if (startIndex >= totalCount) {
+                return new FolderResult(new ArrayList<>(), totalCount);
+            }
+            int endIndex = Math.min(startIndex + safeLimit, totalCount);
+            return new FolderResult(new ArrayList<>(starredEmails.subList(startIndex, endIndex)), totalCount);
         } catch (MessagingException e) {
             log.error("Failed to connect for starred emails: {}", e.getMessage());
             throw new MailException("Failed to fetch starred emails.");
         } finally {
+            closeCachedFolders(openFolders);
             cleanup(store, null);
         }
     }
@@ -928,16 +1130,23 @@ public class MailReceiveService {
     @Transactional
     public void toggleStar(String email, String password, String folderName, String uid) {
         log.info("Toggling star for email UID {} in folder {} from local DB mapping", uid, folderName);
-        List<StarredEmail> list = starredEmailRepository.findByUserEmailAndUid(email, uid);
-        
-        if (!list.isEmpty()) {
-            starredEmailRepository.deleteAll(list);
-            log.info("Successfully UNSTARRED UID {}", uid);
-        } else {
-            String resolvedFolder = getStaticNormalizedFolderName(folderName);
-            if (resolvedFolder.toUpperCase().contains("STARRED") || resolvedFolder.toUpperCase().contains("ALLMAIL") || resolvedFolder.toUpperCase().contains("ALL-MAIL") || resolvedFolder.toUpperCase().contains("LABEL")) {
-                resolvedFolder = "INBOX";
+        String resolvedFolder = getStaticNormalizedFolderName(folderName);
+        if (resolvedFolder.toUpperCase().contains("STARRED") || resolvedFolder.toUpperCase().contains("ALLMAIL") || resolvedFolder.toUpperCase().contains("ALL-MAIL") || resolvedFolder.toUpperCase().contains("LABEL")) {
+            resolvedFolder = "INBOX";
+        }
+
+        List<StarredEmail> allWithUid = starredEmailRepository.findByUserEmailAndUid(email, uid);
+        List<StarredEmail> matchingFolderStars = new ArrayList<>();
+        for (StarredEmail s : allWithUid) {
+            if (s.getFolderName() == null || getStaticNormalizedFolderName(s.getFolderName()).equalsIgnoreCase(resolvedFolder)) {
+                matchingFolderStars.add(s);
             }
+        }
+
+        if (!matchingFolderStars.isEmpty()) {
+            starredEmailRepository.deleteAll(matchingFolderStars);
+            log.info("Successfully UNSTARRED UID {} in {}", uid, resolvedFolder);
+        } else {
             StarredEmail star = StarredEmail.builder()
                 .userEmail(email)
                 .uid(uid)
@@ -951,12 +1160,14 @@ public class MailReceiveService {
 
     public FolderResult getImportant(String email, String password, int page, int limit) {
         log.info("Fetching important emails for: {}", email);
+        int safePage = Math.max(1, page);
+        int safeLimit = Math.max(1, limit);
 
         List<ImportantEmail> importantMappings = importantEmailRepository.findByUserEmailAndIsImportantTrue(email);
         if (importantMappings.isEmpty()) return new FolderResult(new ArrayList<>(), 0);
 
-        // Deduplicate mappings by UID (keep newest)
-        java.util.Map<String, ImportantEmail> uniqueMappingsByUid = new java.util.LinkedHashMap<>();
+        // Deduplicate mappings by (normalizedFolder + UID) so identically numbered UIDs in different folders are preserved
+        java.util.Map<String, ImportantEmail> uniqueMappingsByFolderUid = new java.util.LinkedHashMap<>();
         importantMappings.sort((a, b) -> {
             LocalDateTime timeA = a.getUpdatedAt() != null ? a.getUpdatedAt() : a.getCreatedAt();
             LocalDateTime timeB = b.getUpdatedAt() != null ? b.getUpdatedAt() : b.getCreatedAt();
@@ -975,59 +1186,34 @@ public class MailReceiveService {
         });
 
         for (ImportantEmail m : importantMappings) {
-            uniqueMappingsByUid.putIfAbsent(m.getUid(), m);
+            if (m.getUid() == null) continue;
+            String key = getStaticNormalizedFolderName(m.getFolderName()) + ":" + m.getUid();
+            uniqueMappingsByFolderUid.putIfAbsent(key, m);
         }
 
-        List<ImportantEmail> deduplicatedList = new ArrayList<>(uniqueMappingsByUid.values());
-        int totalCount = deduplicatedList.size();
-        int startIndex = (page - 1) * limit;
-        if (startIndex >= totalCount) return new FolderResult(new ArrayList<>(), totalCount);
-        List<ImportantEmail> pageMappings = deduplicatedList.subList(startIndex, Math.min(startIndex + limit, totalCount));
-
         Store store = null;
+        Map<String, Folder> openFolders = new HashMap<>();
         try {
             store = connect(email, password);
             List<EmailDTO> importantEmails = new ArrayList<>();
-            Set<String> seenUids = new HashSet<>();
+            Set<String> seenFolderUids = new HashSet<>();
 
-            for (ImportantEmail mapping : pageMappings) {
+            for (ImportantEmail mapping : uniqueMappingsByFolderUid.values()) {
                 try {
-                    String folderToOpen = mapping.getFolderName();
-                    if ("Sent".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveSentFolderName(store);
-                    else if ("Trash".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveTrashFolderName(store);
-                    else if ("Spam".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveSpamFolderName(store);
-                    else if ("Archive".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveArchiveFolderName(store);
-                    else if ("Draft".equalsIgnoreCase(folderToOpen) || "Drafts".equalsIgnoreCase(folderToOpen)) folderToOpen = resolveDraftsFolderName(store);
-
-                    String[] candidates = { folderToOpen, "INBOX", resolveSentFolderName(store), resolveDraftsFolderName(store), resolveArchiveFolderName(store) };
-                    for (String candidate : candidates) {
-                        if (candidate == null || candidate.toUpperCase().contains("IMPORTANT") || candidate.toUpperCase().contains("ALL") || candidate.toUpperCase().contains("LABEL")) continue;
-                        Folder f = null;
-                        try {
-                            f = store.getFolder(candidate);
-                            if (f.exists()) {
-                                if (!f.isOpen()) f.open(Folder.READ_ONLY);
-                                if (f instanceof UIDFolder) {
-                                    UIDFolder uidFolder = (UIDFolder) f;
-                                    Message msg = uidFolder.getMessageByUID(Long.parseLong(mapping.getUid()));
-                                    if (msg != null) {
-                                        EmailDTO dto = convertToDTO(msg, uidFolder, email);
-                                        dto.setImportant(true);
-                                        if (mapping.getScore() != null) {
-                                            dto.setImportanceScore(mapping.getScore());
-                                        }
-                                        if (seenUids.add(dto.getUid())) {
-                                            importantEmails.add(dto);
-                                        }
-                                        try { if (f != null && f.isOpen()) f.close(false); } catch (Exception ex) {}
-                                        break;
-                                    }
-                                }
+                    long numericUid = Long.parseLong(mapping.getUid().trim());
+                    List<String> candidates = buildLookupFolderCandidates(store, mapping.getFolderName());
+                    Message msg = findMessageAcrossCandidates(store, openFolders, numericUid, candidates);
+                    if (msg != null) {
+                        Folder msgFolder = msg.getFolder();
+                        UIDFolder uidFolder = (msgFolder instanceof UIDFolder) ? (UIDFolder) msgFolder : null;
+                        String folderKey = getStaticNormalizedFolderName(msgFolder != null ? msgFolder.getFullName() : mapping.getFolderName()) + ":" + numericUid;
+                        if (seenFolderUids.add(folderKey)) {
+                            EmailDTO dto = convertToDTO(msg, uidFolder, email);
+                            dto.setImportant(true);
+                            if (mapping.getScore() != null) {
+                                dto.setImportanceScore(mapping.getScore());
                             }
-                        } catch (Exception e) {
-                            log.debug("Failed candidate {} for important email UID {}", candidate, mapping.getUid());
-                        } finally {
-                            try { if (f != null && f.isOpen()) f.close(false); } catch (Exception ex) {}
+                            importantEmails.add(dto);
                         }
                     }
                 } catch (Exception e) {
@@ -1035,32 +1221,19 @@ public class MailReceiveService {
                 }
             }
 
-            // Sort important emails descending by actual sent/received timestamp (newest first)
-            importantEmails.sort((a, b) -> {
-                java.util.Date dateA = a.getReceivedDate() != null ? a.getReceivedDate() : a.getSentDate();
-                java.util.Date dateB = b.getReceivedDate() != null ? b.getReceivedDate() : b.getSentDate();
-                if (dateA == null && dateB == null) return 0;
-                if (dateA == null) return 1;
-                if (dateB == null) return -1;
-                int cmp = dateB.compareTo(dateA);
-                if (cmp != 0) return cmp;
-                if (a.getUid() != null && b.getUid() != null) {
-                    try {
-                        long uidA = Long.parseLong(a.getUid());
-                        long uidB = Long.parseLong(b.getUid());
-                        return Long.compare(uidB, uidA);
-                    } catch (NumberFormatException ignored) {
-                        return b.getUid().compareTo(a.getUid());
-                    }
-                }
-                return 0;
-            });
-
-            return new FolderResult(importantEmails, totalCount);
+            sortEmailsDescending(importantEmails);
+            int totalCount = importantEmails.size();
+            int startIndex = (safePage - 1) * safeLimit;
+            if (startIndex >= totalCount) {
+                return new FolderResult(new ArrayList<>(), totalCount);
+            }
+            int endIndex = Math.min(startIndex + safeLimit, totalCount);
+            return new FolderResult(new ArrayList<>(importantEmails.subList(startIndex, endIndex)), totalCount);
         } catch (MessagingException e) {
             log.error("Failed to connect for important emails: {}", e.getMessage());
             throw new MailException("Failed to fetch important emails.");
         } finally {
+            closeCachedFolders(openFolders);
             cleanup(store, null);
         }
     }
@@ -1177,10 +1350,21 @@ public class MailReceiveService {
                 }
 
                 List<String> candidateList = new ArrayList<>();
-                if (resolvedSourceFolderName != null) {
-                    candidateList.add(resolvedSourceFolderName);
+                Set<String> seenCandLower = new HashSet<>();
+                if (resolvedSourceFolderName != null && !resolvedSourceFolderName.isBlank()) {
+                    if (seenCandLower.add(resolvedSourceFolderName.toLowerCase())) {
+                        candidateList.add(resolvedSourceFolderName);
+                    }
+                    String srcRole = getStaticNormalizedFolderName(resolvedSourceFolderName);
+                    if (!"INBOX".equalsIgnoreCase(srcRole)) {
+                        for (String v : resolveAllFoldersForRole(store, srcRole)) {
+                            if (seenCandLower.add(v.toLowerCase())) {
+                                candidateList.add(v);
+                            }
+                        }
+                    }
                 }
-                if (!candidateList.contains("INBOX")) {
+                if (seenCandLower.add("inbox")) {
                     candidateList.add("INBOX");
                 }
 
@@ -1289,10 +1473,13 @@ public class MailReceiveService {
 
                 source.copyMessages(new Message[]{message}, target);
 
-                List<StarredEmail> stars = starredEmailRepository.findByUserEmailAndUid(email, uid);
-                List<MailLabelMapping> labels = labelMappingRepository.findByUserEmailAndEmailUid(email, uid);
+                String actualSourceNorm = getStaticNormalizedFolderName(source.getFullName());
+                String targetNorm = getStaticNormalizedFolderName(resolvedTargetFolderName);
+                List<StarredEmail> stars = filterStarsForSourceFolder(starredEmailRepository.findByUserEmailAndUid(email, uid), actualSourceNorm);
+                List<MailLabelMapping> labels = filterLabelsForSourceFolder(labelMappingRepository.findByUserEmailAndEmailUid(email, uid), actualSourceNorm);
+                List<ImportantEmail> importants = filterImportantForSourceFolder(importantEmailRepository.findByUserEmailAndUid(email, uid), actualSourceNorm);
 
-                if (!stars.isEmpty() || !labels.isEmpty()) {
+                if (!stars.isEmpty() || !labels.isEmpty() || !importants.isEmpty()) {
                     try {
                         target.open(Folder.READ_WRITE);
                         if (target instanceof UIDFolder) {
@@ -1301,19 +1488,7 @@ public class MailReceiveService {
                                 Message newMsg = target.getMessage(count);
                                 String newUidStr = String.valueOf(((UIDFolder) target).getUID(newMsg));
                                 resultingUid = newUidStr;
-                                log.info("Updating DB mappings from old UID {} to new UID {} in folder {}", uid, newUidStr, resolvedTargetFolderName);
-
-                                for (StarredEmail star : stars) {
-                                    star.setUid(newUidStr);
-                                    star.setFolderName(resolvedTargetFolderName);
-                                    starredEmailRepository.save(star);
-                                }
-
-                                for (MailLabelMapping label : labels) {
-                                    label.setEmailUid(newUidStr);
-                                    label.setFolderName(resolvedTargetFolderName);
-                                    labelMappingRepository.save(label);
-                                }
+                                migrateMappingsAfterMove(email, newUidStr, targetNorm, stars, labels, importants);
                             }
                         }
                     } catch (Exception ex) {
@@ -1344,6 +1519,75 @@ public class MailReceiveService {
     }
 
 
+    private List<StarredEmail> filterStarsForSourceFolder(List<StarredEmail> list, String sourceNormFolder) {
+        if (list == null || list.isEmpty()) return Collections.emptyList();
+        List<StarredEmail> matched = new ArrayList<>();
+        for (StarredEmail s : list) {
+            if (s.getFolderName() == null || getStaticNormalizedFolderName(s.getFolderName()).equalsIgnoreCase(sourceNormFolder)) {
+                matched.add(s);
+            }
+        }
+        return matched.isEmpty() && list.size() == 1 ? list : matched;
+    }
+
+    private List<MailLabelMapping> filterLabelsForSourceFolder(List<MailLabelMapping> list, String sourceNormFolder) {
+        if (list == null || list.isEmpty()) return Collections.emptyList();
+        List<MailLabelMapping> matched = new ArrayList<>();
+        for (MailLabelMapping m : list) {
+            if (m.getFolderName() == null || getStaticNormalizedFolderName(m.getFolderName()).equalsIgnoreCase(sourceNormFolder)) {
+                matched.add(m);
+            }
+        }
+        return matched.isEmpty() && list.size() == 1 ? list : matched;
+    }
+
+    private List<ImportantEmail> filterImportantForSourceFolder(List<ImportantEmail> list, String sourceNormFolder) {
+        if (list == null || list.isEmpty()) return Collections.emptyList();
+        List<ImportantEmail> matched = new ArrayList<>();
+        for (ImportantEmail imp : list) {
+            if (imp.getFolderName() == null || getStaticNormalizedFolderName(imp.getFolderName()).equalsIgnoreCase(sourceNormFolder)) {
+                matched.add(imp);
+            }
+        }
+        return matched.isEmpty() && list.size() == 1 ? list : matched;
+    }
+
+    private void migrateMappingsAfterMove(
+            String email,
+            String newUidStr,
+            String targetNormFolder,
+            List<StarredEmail> stars,
+            List<MailLabelMapping> labels,
+            List<ImportantEmail> importants) {
+        if (newUidStr == null || newUidStr.isBlank()) return;
+
+        for (StarredEmail star : stars) {
+            if (!starredEmailRepository.existsByUserEmailAndUidAndFolderName(email, newUidStr, targetNormFolder)) {
+                star.setUid(newUidStr);
+                star.setFolderName(targetNormFolder);
+                starredEmailRepository.save(star);
+            }
+        }
+
+        for (MailLabelMapping label : labels) {
+            Long lblId = label.getLabel() != null ? label.getLabel().getId() : null;
+            if (lblId == null || labelMappingRepository.findByUserEmailAndEmailUidAndFolderNameAndLabelId(email, newUidStr, targetNormFolder, lblId).isEmpty()) {
+                label.setEmailUid(newUidStr);
+                label.setFolderName(targetNormFolder);
+                labelMappingRepository.save(label);
+            }
+        }
+
+        for (ImportantEmail imp : importants) {
+            if (importantEmailRepository.findByUserEmailAndUidAndFolderName(email, newUidStr, targetNormFolder).isEmpty()) {
+                imp.setUid(newUidStr);
+                imp.setFolderName(targetNormFolder);
+                imp.setUpdatedAt(LocalDateTime.now());
+                importantEmailRepository.save(imp);
+            }
+        }
+    }
+
     public void restoreFromTrash(String email, String password, String uid) {
         log.info("Restoring email UID {} from Trash to Inbox for {}", uid, email);
         restoreFromFolder(email, password, uid, "Trash");
@@ -1363,34 +1607,34 @@ public class MailReceiveService {
 
             try {
                 store = connect(email, password);
-                String spamName = resolveSpamFolderName(store);
                 String trashName = resolveTrashFolderName(store);
-
-                spam = store.getFolder(spamName);
-                if (!spam.exists() || spam.getMessageCount() == 0) {
+                List<String> spamFolders = inspectNonEmptyFolders(store, resolveAllFoldersForRole(store, "Spam"));
+                if (spamFolders.isEmpty()) {
                     log.info("Spam folder is empty or does not exist for {}", email);
                     return;
                 }
-                spam.open(Folder.READ_WRITE);
 
                 trash = store.getFolder(trashName);
                 if (!trash.exists()) trash.create(Folder.HOLDS_MESSAGES);
 
-                Message[] messages = spam.getMessages();
-                if (messages.length > 0) {
-                    spam.copyMessages(messages, trash);
-                    for (Message m : messages) {
-                        try {
-                            m.setFlag(Flags.Flag.DELETED, true);
-                        } catch (Exception ignored) {}
+                int totalCleared = 0;
+                for (String spamName : spamFolders) {
+                    spam = store.getFolder(spamName);
+                    if (spam == null || !spam.exists() || spam.getMessageCount() == 0) continue;
+                    spam.open(Folder.READ_WRITE);
+                    Message[] messages = spam.getMessages();
+                    if (messages.length > 0) {
+                        spam.copyMessages(messages, trash);
+                        for (Message m : messages) {
+                            try { m.setFlag(Flags.Flag.DELETED, true); } catch (Exception ignored) {}
+                        }
+                        try { spam.expunge(); } catch (Exception ignored) {}
+                        totalCleared += messages.length;
                     }
-                    try {
-                        spam.expunge();
-                    } catch (Exception expEx) {
-                        log.debug("Expunge notice for Spam: {}", expEx.getMessage());
-                    }
+                    spam.close(false);
+                    spam = null;
                 }
-                log.info("Successfully cleared {} spam messages to Trash for {}", messages.length, email);
+                log.info("Successfully cleared {} spam messages to Trash for {}", totalCleared, email);
             } catch (Exception e) {
                 log.error("Failed to clear spam for {}: {}", email, e.getMessage(), e);
                 throw new MailException("Failed to clear spam: " + e.getMessage());
@@ -1411,21 +1655,6 @@ public class MailReceiveService {
             try {
                 store = connect(email, password);
 
-                String solvedSource;
-                if ("Trash".equalsIgnoreCase(sourceAlias)) solvedSource = resolveTrashFolderName(store);
-                else if ("Spam".equalsIgnoreCase(sourceAlias)) solvedSource = resolveSpamFolderName(store);
-                else if ("Archive".equalsIgnoreCase(sourceAlias)) solvedSource = resolveArchiveFolderName(store);
-                else solvedSource = sourceAlias;
-
-                source = store.getFolder(solvedSource);
-                if (!source.exists()) return;
-                source.open(Folder.READ_WRITE);
-
-                if (!(source instanceof UIDFolder)) {
-                    throw new MailException(sourceAlias + " folder does not support persistent UIDs.");
-                }
-                UIDFolder uidSource = (UIDFolder) source;
-
                 long numericUid;
                 try {
                     numericUid = Long.parseLong(uid);
@@ -1433,9 +1662,32 @@ public class MailReceiveService {
                     log.warn("Invalid UID for restore: {}", uid);
                     return;
                 }
-                Message message = uidSource.getMessageByUID(numericUid);
 
-                if (message == null) {
+                List<String> sourceCandidates = resolveAllFoldersForRole(store, sourceAlias);
+                if (sourceCandidates.isEmpty()) {
+                    sourceCandidates = java.util.List.of(sourceAlias);
+                }
+
+                Message message = null;
+                for (String cand : sourceCandidates) {
+                    try {
+                        Folder f = store.getFolder(cand);
+                        if (f != null && f.exists()) {
+                            f.open(Folder.READ_WRITE);
+                            if (f instanceof UIDFolder uidSrc) {
+                                Message m = uidSrc.getMessageByUID(numericUid);
+                                if (m != null) {
+                                    source = f;
+                                    message = m;
+                                    break;
+                                }
+                            }
+                            f.close(false);
+                        }
+                    } catch (Exception ignored) {}
+                }
+
+                if (message == null || source == null) {
                     log.info("Email with UID {} no longer exists in {}", uid, sourceAlias);
                     return;
                 }
@@ -1471,10 +1723,13 @@ public class MailReceiveService {
 
                 source.copyMessages(new Message[]{message}, inbox);
 
-                List<StarredEmail> stars = starredEmailRepository.findByUserEmailAndUid(email, uid);
-                List<MailLabelMapping> labels = labelMappingRepository.findByUserEmailAndEmailUid(email, uid);
+                String actualSourceNorm = getStaticNormalizedFolderName(source.getFullName());
+                String targetNorm = getStaticNormalizedFolderName(targetFolderName);
+                List<StarredEmail> stars = filterStarsForSourceFolder(starredEmailRepository.findByUserEmailAndUid(email, uid), actualSourceNorm);
+                List<MailLabelMapping> labels = filterLabelsForSourceFolder(labelMappingRepository.findByUserEmailAndEmailUid(email, uid), actualSourceNorm);
+                List<ImportantEmail> importants = filterImportantForSourceFolder(importantEmailRepository.findByUserEmailAndUid(email, uid), actualSourceNorm);
 
-                if (!stars.isEmpty() || !labels.isEmpty()) {
+                if (!stars.isEmpty() || !labels.isEmpty() || !importants.isEmpty()) {
                     try {
                         inbox.open(Folder.READ_WRITE);
                         if (inbox instanceof UIDFolder) {
@@ -1482,19 +1737,7 @@ public class MailReceiveService {
                             if (count > 0) {
                                 Message newMsg = inbox.getMessage(count);
                                 String newUidStr = String.valueOf(((UIDFolder) inbox).getUID(newMsg));
-                                log.info("Updating DB mappings from old UID {} to new UID {} in folder {}", uid, newUidStr, targetFolderName);
-
-                                for (StarredEmail star : stars) {
-                                    star.setUid(newUidStr);
-                                    star.setFolderName(targetFolderName);
-                                    starredEmailRepository.save(star);
-                                }
-
-                                for (MailLabelMapping label : labels) {
-                                    label.setEmailUid(newUidStr);
-                                    label.setFolderName(targetFolderName);
-                                    labelMappingRepository.save(label);
-                                }
+                                migrateMappingsAfterMove(email, newUidStr, targetNorm, stars, labels, importants);
                             }
                         }
                     } catch (Exception ex) {
@@ -1508,7 +1751,7 @@ public class MailReceiveService {
                 try {
                     source.expunge();
                 } catch (Exception expEx) {
-                    log.debug("Expunge notice for {}: {}", solvedSource, expEx.getMessage());
+                    log.debug("Expunge notice for {}: {}", source.getFullName(), expEx.getMessage());
                 }
 
                 log.info("Successfully restored message {} from {} to {}", uid, sourceAlias, targetFolderName);
@@ -1626,34 +1869,54 @@ public class MailReceiveService {
             store = connect(email, password);
             long numericUid = Long.parseLong(uid);
 
-            String[] candidates = {"INBOX", "Archive", "Trash", "Spam", "Sent"};
+            List<String> candidates = new ArrayList<>();
+            Set<String> seenCand = new HashSet<>();
+            seenCand.add("inbox");
+            candidates.add("INBOX");
+            for (String role : new String[]{"Archive", "Sent", "Drafts", "Snoozed", "Trash", "Spam"}) {
+                for (String v : resolveAllFoldersForRole(store, role)) {
+                    if (seenCand.add(v.toLowerCase())) {
+                        candidates.add(v);
+                    }
+                }
+            }
+
             jakarta.mail.Message message = null;
 
             for (String cand : candidates) {
                 try {
                     jakarta.mail.Folder f = store.getFolder(cand);
-                    if (f.exists()) {
+                    if (f != null && f.exists()) {
                         f.open(jakarta.mail.Folder.READ_WRITE);
                         if (f instanceof jakarta.mail.UIDFolder) {
                             jakarta.mail.Message m = ((jakarta.mail.UIDFolder) f).getMessageByUID(numericUid);
-                            if (m != null) {
+                            if (m != null && !m.isExpunged()) {
                                 message = m;
                                 folder = f;
                                 break;
                             }
                         }
-                        // Fallback by message number if not found by UID
-                        if (numericUid > 0 && numericUid <= f.getMessageCount()) {
-                            try {
-                                jakarta.mail.Message msgByNum = f.getMessage((int) numericUid);
-                                if (msgByNum != null && !msgByNum.isExpunged()) {
-                                    message = msgByNum;
-                                    folder = f;
-                                    break;
-                                }
-                            } catch (Exception ignored) {}
-                        }
                         f.close(false);
+                    }
+                } catch (Exception ignored) {}
+            }
+
+            // Fallback by message number in INBOX only if UID lookup missed across all folders
+            if (message == null) {
+                try {
+                    jakarta.mail.Folder inboxFallback = store.getFolder("INBOX");
+                    if (inboxFallback != null && inboxFallback.exists()) {
+                        inboxFallback.open(jakarta.mail.Folder.READ_WRITE);
+                        if (numericUid > 0 && numericUid <= inboxFallback.getMessageCount()) {
+                            jakarta.mail.Message msgByNum = inboxFallback.getMessage((int) numericUid);
+                            if (msgByNum != null && !msgByNum.isExpunged()) {
+                                message = msgByNum;
+                                folder = inboxFallback;
+                            }
+                        }
+                        if (message == null) {
+                            inboxFallback.close(false);
+                        }
                     }
                 } catch (Exception ignored) {}
             }
@@ -1703,11 +1966,22 @@ public class MailReceiveService {
 
             jakarta.mail.search.SearchTerm searchFlag = new jakarta.mail.search.FlagTerm(new Flags(Flags.Flag.SEEN), false);
             Message[] messages = inbox.search(searchFlag);
+            if (messages != null && messages.length > 0) {
+                try {
+                    FetchProfile fp = new FetchProfile();
+                    fp.add(FetchProfile.Item.ENVELOPE);
+                    fp.add(FetchProfile.Item.FLAGS);
+                    fp.add("Date");
+                    inbox.fetch(messages, fp);
+                } catch (Exception ignored) {}
+            }
 
             int unreadCount = 0;
-            for (Message msg : messages) {
-                if (isEligibleUnreadInboxMessage(msg, blockedMap)) {
-                    unreadCount++;
+            if (messages != null) {
+                for (Message msg : messages) {
+                    if (isEligibleUnreadInboxMessage(msg, blockedMap)) {
+                        unreadCount++;
+                    }
                 }
             }
             return unreadCount;
@@ -1721,6 +1995,8 @@ public class MailReceiveService {
 
     public FolderResult getUnreadEmails(String email, String password, int page, int limit) {
         log.info("Fetching unread messages from INBOX for: {}", email);
+        int safePage = Math.max(1, page);
+        int safeLimit = Math.max(1, limit);
 
         Store store = null;
         Folder folder = null;
@@ -1753,6 +2029,14 @@ public class MailReceiveService {
                 return new FolderResult(new ArrayList<>(), 0);
             }
 
+            try {
+                FetchProfile fp = new FetchProfile();
+                fp.add(FetchProfile.Item.ENVELOPE);
+                fp.add(FetchProfile.Item.FLAGS);
+                fp.add("Date");
+                folder.fetch(messages, fp);
+            } catch (Exception ignored) {}
+
             // Filter out deleted, seen, blocked senders and Colab messages
             List<Message> filteredMessages = new ArrayList<>();
             for (Message msg : messages) {
@@ -1766,10 +2050,9 @@ public class MailReceiveService {
                 return new FolderResult(new ArrayList<>(), 0);
             }
 
-            // Sort: newer first (search results are normally older first).
-            // Calculate paginated sub-list bounds
-            int endIndex = totalCount - (page - 1) * limit;
-            int startIndex = Math.max(0, endIndex - limit);
+            // Reverse order: newest first
+            int endIndex = totalCount - (safePage - 1) * safeLimit;
+            int startIndex = Math.max(0, endIndex - safeLimit);
 
             List<EmailDTO> emails = new ArrayList<>();
             if (endIndex > 0) {
@@ -1802,6 +2085,7 @@ public class MailReceiveService {
                         log.warn("Failed to convert unread message to DTO: {}", e.getMessage());
                     }
                 }
+                sortEmailsDescending(emails);
             }
 
             return new FolderResult(emails, totalCount);
@@ -1817,100 +2101,165 @@ public class MailReceiveService {
     public EmailDTO getEmail(String email, String password, String uid) {
         log.info("Fetching single email details for UID: {}", uid);
         Store store = null;
-        Folder inbox = null;
+        Map<String, Folder> openFolders = new HashMap<>();
         try {
             store = connect(email, password);
-            inbox = store.getFolder("INBOX");
-            inbox.open(Folder.READ_ONLY);
-
-            if (!(inbox instanceof UIDFolder)) {
-                throw new MailException("INBOX does not support persistent UIDs.");
-            }
-            UIDFolder uidInbox = (UIDFolder) inbox;
-
             long numericUid = Long.parseLong(uid);
-            Message message = uidInbox.getMessageByUID(numericUid);
-
+            List<String> candidates = buildLookupFolderCandidates(store, null);
+            for (String role : new String[]{"Trash", "Spam"}) {
+                for (String v : resolveAllFoldersForRole(store, role)) {
+                    if (!candidates.contains(v)) candidates.add(v);
+                }
+            }
+            Message message = findMessageAcrossCandidates(store, openFolders, numericUid, candidates);
             if (message == null) {
                 throw new MailException("Email with UID " + uid + " not found");
             }
-
-            return convertToDTO(message, uidInbox, email);
+            Folder msgFolder = message.getFolder();
+            UIDFolder uidFolder = (msgFolder instanceof UIDFolder) ? (UIDFolder) msgFolder : null;
+            return convertToDTO(message, uidFolder, email);
         } catch (Exception e) {
             log.error("Failed to fetch email details: {}", e.getMessage());
             throw new MailException("Failed to fetch email: " + e.getMessage());
         } finally {
-            cleanup(store, inbox);
+            closeCachedFolders(openFolders);
+            cleanup(store, null);
         }
+    }
+
+    private List<String> resolveAllFoldersForRole(Store store, String role) throws MessagingException {
+        List<String> existing = new ArrayList<>();
+        Set<String> seenLower = new HashSet<>();
+        if (store == null || role == null) return existing;
+
+        String cleanRole = getStaticNormalizedFolderName(role);
+        String[] candidates;
+        if ("Sent".equalsIgnoreCase(cleanRole)) {
+            candidates = new String[]{"Sent", "SENT", "Sent Messages", "Sent Items", "INBOX.Sent", "INBOX/Sent", "[Gmail]/Sent Mail", "Sent Mail", "SentMessages", "Sent messages"};
+        } else if ("Drafts".equalsIgnoreCase(cleanRole)) {
+            candidates = new String[]{"Drafts", "DRAFTS", "Draft", "Draft Messages", "INBOX.Drafts", "INBOX/Drafts", "[Gmail]/Drafts", "Drafts Items", "INBOX.Draft", "INBOX/Draft", "Drafts messages"};
+        } else if ("Trash".equalsIgnoreCase(cleanRole)) {
+            candidates = new String[]{"Trash", "TRASH", "Deleted Items", "Deleted", "Deleted Messages", "INBOX.Trash", "INBOX/Trash", "INBOX.Deleted", "INBOX/Deleted", "[Gmail]/Trash"};
+        } else if ("Spam".equalsIgnoreCase(cleanRole)) {
+            candidates = new String[]{"Spam", "SPAM", "Junk", "JUNK", "Junk Email", "INBOX.Spam", "INBOX/Spam", "INBOX.Junk", "INBOX/Junk", "[Gmail]/Spam"};
+        } else if ("Archive".equalsIgnoreCase(cleanRole)) {
+            candidates = new String[]{"Archive", "ARCHIVE", "INBOX.Archive", "INBOX/Archive", "Archived", "INBOX.Archived", "INBOX/Archived"};
+        } else if ("Snoozed".equalsIgnoreCase(cleanRole)) {
+            candidates = new String[]{"Snoozed", "SNOOZED", "INBOX.Snoozed", "INBOX/Snoozed", "Snooze", "INBOX.Snooze"};
+        } else {
+            return existing;
+        }
+
+        for (String name : candidates) {
+            if (!seenLower.add(name.toLowerCase())) continue;
+            try {
+                Folder f = store.getFolder(name);
+                if (f != null && f.exists()) {
+                    existing.add(name);
+                }
+            } catch (Exception e) {
+                log.trace("Folder candidate '{}' check failed: {}", name, e.getMessage());
+            }
+        }
+
+        try {
+            Folder defaultFolder = store.getDefaultFolder();
+            if (defaultFolder != null) {
+                Folder[] folders = defaultFolder.list("*");
+                if (folders != null) {
+                    for (Folder f : folders) {
+                        addMatchingRoleFolder(f, cleanRole, seenLower, existing);
+                        if ((f.getType() & Folder.HOLDS_FOLDERS) != 0) {
+                            Folder[] subs = f.list("*");
+                            if (subs != null) {
+                                for (Folder s : subs) {
+                                    addMatchingRoleFolder(s, cleanRole, seenLower, existing);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Folder inbox = store.getFolder("INBOX");
+            if (inbox != null && inbox.exists()) {
+                Folder[] inboxSubs = inbox.list("*");
+                if (inboxSubs != null) {
+                    for (Folder f : inboxSubs) {
+                        addMatchingRoleFolder(f, cleanRole, seenLower, existing);
+                    }
+                }
+            }
+        } catch (MessagingException e) {
+            log.warn("Failed to list all folders for {} resolution: {}", cleanRole, e.getMessage());
+        }
+
+        return existing;
+    }
+
+    private void addMatchingRoleFolder(Folder f, String cleanRole, Set<String> seenLower, List<String> existing) {
+        if (f == null) return;
+        try {
+            String name = f.getFullName();
+            if (name == null || seenLower.contains(name.toLowerCase())) return;
+            if (matchesRolePattern(name, cleanRole) && f.exists()) {
+                seenLower.add(name.toLowerCase());
+                existing.add(name);
+            }
+        } catch (Exception ignored) {}
+    }
+
+    private boolean matchesRolePattern(String folderName, String cleanRole) {
+        if (folderName == null) return false;
+        String upper = folderName.toUpperCase();
+        if ("Sent".equalsIgnoreCase(cleanRole)) return upper.contains("SENT") && !upper.contains("OUTBOX");
+        if ("Drafts".equalsIgnoreCase(cleanRole)) return upper.contains("DRAFT");
+        if ("Trash".equalsIgnoreCase(cleanRole)) return upper.contains("TRASH") || upper.contains("DELETED");
+        if ("Spam".equalsIgnoreCase(cleanRole)) return upper.contains("SPAM") || upper.contains("JUNK");
+        if ("Archive".equalsIgnoreCase(cleanRole)) return upper.contains("ARCHIVE");
+        if ("Snoozed".equalsIgnoreCase(cleanRole)) return upper.contains("SNOOZE");
+        return false;
+    }
+
+    private String resolvePreferredFolderName(Store store, String role, String defaultFallback) throws MessagingException {
+        List<String> existing = resolveAllFoldersForRole(store, role);
+        for (String name : existing) {
+            try {
+                Folder f = store.getFolder(name);
+                if (f != null && f.exists() && f.getMessageCount() > 0) {
+                    return name;
+                }
+            } catch (Exception ignored) {}
+        }
+        if (!existing.isEmpty()) {
+            return existing.get(0);
+        }
+        return defaultFallback;
     }
 
     private String resolveTrashFolderName(Store store) throws MessagingException {
-        String[] candidates = {"Trash", "TRASH", "Deleted Items", "Deleted", "INBOX.Trash", "INBOX/Trash"};
-        for (String name : candidates) {
-            try { 
-                Folder f = store.getFolder(name);
-                if (f.exists()) return name; 
-            } catch (Exception e) {
-                log.debug("Folder candidate '{}' check failed: {}", name, e.getMessage());
-            }
-        }
-        try {
-            Folder[] folders = store.getDefaultFolder().list("*");
-            for (Folder f : folders) {
-                String name = f.getFullName();
-                if (name.equalsIgnoreCase("Trash") || name.toUpperCase().contains("TRASH") || name.toUpperCase().contains("DELETED")) return name;
-            }
-        } catch (MessagingException e) {
-            log.warn("Failed to list all folders for trash resolution, falling back to 'Trash'");
-        }
-        return "Trash";
+        return resolvePreferredFolderName(store, "Trash", "Trash");
     }
 
     private String resolveSpamFolderName(Store store) throws MessagingException {
-        String[] candidates = {"Spam", "SPAM", "Junk", "JUNK", "Junk Email", "INBOX.Spam", "INBOX.Junk", "[Gmail]/Spam"};
-        for (String name : candidates) {
-            try { 
-                Folder f = store.getFolder(name);
-                if (f.exists()) return name; 
-            } catch (Exception e) {
-                log.debug("Folder candidate '{}' check failed: {}", name, e.getMessage());
-            }
-        }
-        try {
-            Folder[] folders = store.getDefaultFolder().list("*");
-            for (Folder f : folders) {
-                String name = f.getFullName();
-                if (name.equalsIgnoreCase("Spam") || name.toUpperCase().contains("SPAM") || name.toUpperCase().contains("JUNK")) return name;
-            }
-        } catch (MessagingException e) {
-            log.warn("Failed to list all folders for spam resolution, falling back to 'Spam'");
-        }
-        return "Spam";
+        return resolvePreferredFolderName(store, "Spam", "Spam");
     }
 
     private String resolveSnoozedFolderName(Store store) throws MessagingException {
-        String[] candidates = {"Snoozed", "SNOOZED", "INBOX.Snoozed", "INBOX/Snoozed", "Snooze"};
-        for (String name : candidates) {
-            try { 
+        List<String> existing = resolveAllFoldersForRole(store, "Snoozed");
+        for (String name : existing) {
+            try {
                 Folder f = store.getFolder(name);
-                if (f.exists()) return name; 
-            } catch (Exception e) {
-                log.debug("Folder candidate '{}' check failed: {}", name, e.getMessage());
-            }
+                if (f != null && f.exists() && f.getMessageCount() > 0) {
+                    return name;
+                }
+            } catch (Exception ignored) {}
         }
-        
-        // Scan for anything similar
-        try {
-            Folder[] folders = store.getDefaultFolder().list("*");
-            for (Folder f : folders) {
-                String name = f.getFullName();
-                if (name.equalsIgnoreCase("Snoozed") || name.toUpperCase().contains("SNOOZE")) return name;
-            }
-        } catch (MessagingException e) {
-            log.warn("Failed to scan folders for snoozed resolution");
+        if (!existing.isEmpty()) {
+            return existing.get(0);
         }
 
-        // If not found, try to create it. Prefer INBOX prefix if candidates failed
+        // If not found, try to create it. Prefer root then INBOX prefix
         log.info("Snoozed folder not found, attempting to create 'Snoozed'");
         try {
             Folder f = store.getFolder("Snoozed");
@@ -1925,137 +2274,19 @@ public class MailReceiveService {
     }
 
     private String resolveArchiveFolderName(Store store) throws MessagingException {
-        String[] candidates = {"Archive", "ARCHIVE", "INBOX.Archive", "INBOX/Archive", "Archived", "INBOX.Archived"};
-        for (String name : candidates) {
-            try { 
-                Folder f = store.getFolder(name);
-                if (f.exists()) return name; 
-            } catch (Exception e) {
-                log.debug("Folder candidate '{}' check failed: {}", name, e.getMessage());
-            }
-        }
-        try {
-            Folder[] folders = store.getDefaultFolder().list("*");
-            for (Folder f : folders) {
-                String name = f.getFullName();
-                if (name.equalsIgnoreCase("Archive") || name.toUpperCase().contains("ARCHIVE")) return name;
-            }
-        } catch (MessagingException e) {
-            log.warn("Failed to list all folders for archive resolution");
-        }
-        return "Archive";
+        return resolvePreferredFolderName(store, "Archive", "Archive");
     }
 
     public String resolveDraftsFolderName(Store store) throws MessagingException {
-        String[] candidates = {
-            "Drafts", "DRAFTS", "Draft", "Draft Messages", 
-            "INBOX.Drafts", "INBOX/Drafts", "[Gmail]/Drafts", "Drafts Items",
-            "INBOX.Draft", "INBOX/Draft", "Drafts messages"
-        };
-        for (String name : candidates) {
-            try { 
-                Folder f = store.getFolder(name);
-                if (f.exists()) return name; 
-            } catch (Exception e) {
-                log.debug("Folder candidate '{}' check failed: {}", name, e.getMessage());
-            }
-        }
-        try {
-            Folder[] folders = store.getDefaultFolder().list("*");
-            for (Folder f : folders) {
-                String name = f.getFullName();
-                if (name.equalsIgnoreCase("Drafts") || name.toUpperCase().contains("DRAFT")) return name;
-            }
-        } catch (MessagingException e) {
-            log.warn("Failed to list all folders for drafts resolution, falling back to 'Drafts'");
-        }
-        return "Drafts";
+        return resolvePreferredFolderName(store, "Drafts", "Drafts");
     }
 
     public List<String> resolveAllSentFolderNames(Store store) throws MessagingException {
-        List<String> existing = new ArrayList<>();
-        Set<String> seenLower = new HashSet<>();
-
-        String[] candidates = {
-            "Sent", "SENT", "Sent Messages", "Sent Items",
-            "INBOX.Sent", "INBOX/Sent", "[Gmail]/Sent Mail", "Sent Mail",
-            "SentMessages", "Sent messages"
-        };
-
-        for (String name : candidates) {
-            if (!seenLower.add(name.toLowerCase())) continue;
-            try {
-                Folder f = store.getFolder(name);
-                if (f.exists()) {
-                    existing.add(name);
-                }
-            } catch (Exception e) {
-                log.trace("Folder candidate '{}' check failed: {}", name, e.getMessage());
-            }
-        }
-
-        try {
-            Folder defaultFolder = store.getDefaultFolder();
-            Folder[] folders = defaultFolder.list("*");
-            for (Folder f : folders) {
-                String name = f.getFullName();
-                String upper = name.toUpperCase();
-                if ((name.equalsIgnoreCase("Sent") || upper.contains("SENT")) && !upper.contains("OUTBOX")) {
-                    if (seenLower.add(name.toLowerCase()) && f.exists()) {
-                        existing.add(name);
-                    }
-                }
-                if ((f.getType() & Folder.HOLDS_FOLDERS) != 0) {
-                    for (Folder s : f.list("*")) {
-                        String subName = s.getFullName();
-                        String subUpper = subName.toUpperCase();
-                        if (subUpper.contains("SENT") && !subUpper.contains("OUTBOX")) {
-                            if (seenLower.add(subName.toLowerCase()) && s.exists()) {
-                                existing.add(subName);
-                            }
-                        }
-                    }
-                }
-            }
-
-            Folder inbox = store.getFolder("INBOX");
-            if (inbox.exists()) {
-                for (Folder f : inbox.list("*")) {
-                    String name = f.getFullName();
-                    String upper = name.toUpperCase();
-                    if (upper.contains("SENT") && !upper.contains("OUTBOX")) {
-                        if (seenLower.add(name.toLowerCase()) && f.exists()) {
-                            existing.add(name);
-                        }
-                    }
-                }
-            }
-        } catch (MessagingException e) {
-            log.warn("Failed to list all folders for sent resolution: {}", e.getMessage());
-        }
-
-        return existing;
+        return resolveAllFoldersForRole(store, "Sent");
     }
 
     public String resolveSentFolderName(Store store) throws MessagingException {
-        List<String> existing = resolveAllSentFolderNames(store);
-        // Prefer the first existing Sent folder that actually contains messages so an empty folder does not hide older sent mail
-        for (String name : existing) {
-            try {
-                Folder f = store.getFolder(name);
-                if (f.exists() && f.getMessageCount() > 0) {
-                    log.debug("✓ Found non-empty Sent folder: {}", name);
-                    return name;
-                }
-            } catch (Exception ignored) {}
-        }
-        if (!existing.isEmpty()) {
-            log.debug("✓ Found Sent folder: {}", existing.get(0));
-            return existing.get(0);
-        }
-
-        log.warn("⚠ NO SENT FOLDER DETECTED for user. Using default 'Sent'.");
-        return "Sent";
+        return resolvePreferredFolderName(store, "Sent", "Sent");
     }
 
     private String getStaticNormalizedFolderName(String folderName) {
@@ -2136,7 +2367,10 @@ public class MailReceiveService {
         
         String normFolder = getStaticNormalizedFolderName(actualFolderName);
         dto.setFolderName(normFolder);
-        dto.setStarred(!starredEmailRepository.findByUserEmailAndUid(userEmail, uidStr).isEmpty());
+        boolean isStarred = starredEmailRepository.findByUserEmailAndUid(userEmail, uidStr).stream()
+                .anyMatch(s -> s.getFolderName() == null
+                        || getStaticNormalizedFolderName(s.getFolderName()).equalsIgnoreCase(normFolder));
+        dto.setStarred(isStarred);
         dto.setSize(message.getSize());
         
         try {
@@ -2169,13 +2403,16 @@ public class MailReceiveService {
         // Labels (V3)
         dto.setLabels(labelMappingRepository.findByUserEmailAndEmailUid(userEmail, dto.getUid())
                 .stream()
+                .filter(m -> m.getFolderName() == null
+                        || getStaticNormalizedFolderName(m.getFolderName()).equalsIgnoreCase(normFolder))
                 .map(MailLabelMapping::getLabel)
                 .distinct()
                 .collect(java.util.stream.Collectors.toList()));
 
         String msgId = extractMessageId(message);
         if (msgId == null || msgId.trim().isEmpty()) {
-            msgId = generateEmailFingerprint(dto.getFrom(), userEmail, dto.getSentDate(), dto.getReceivedDate(), dto.getSubject(), dto.getBody());
+            String recipientTarget = (dto.getTo() != null && !dto.getTo().trim().isEmpty()) ? dto.getTo() : userEmail;
+            msgId = generateEmailFingerprint(dto.getFrom(), recipientTarget, dto.getSentDate(), dto.getReceivedDate(), dto.getSubject(), dto.getBody());
         }
         dto.setMessageId(msgId);
 
@@ -2183,6 +2420,22 @@ public class MailReceiveService {
             smartImportanceService.enrichEmail(userEmail, dto, normFolder);
         } catch (Exception e) {
             log.debug("Failed to enrich importance for UID {}: {}", dto.getUid(), e.getMessage());
+        }
+
+        if ("Snoozed".equalsIgnoreCase(normFolder) && snoozedEmailRepository != null && userEmail != null) {
+            try {
+                snoozedEmailRepository.findByUserEmailAndProcessedFalse(userEmail).stream()
+                        .filter(se -> uidStr.equals(se.getUid()))
+                        .findFirst()
+                        .ifPresent(se -> {
+                            if (se.getWakeUpAt() != null) {
+                                dto.setWakeUpAt(se.getWakeUpAt().atZone(ZoneId.systemDefault()).toInstant().toString());
+                            }
+                            dto.setOriginalFolderName(se.getOriginalFolderName());
+                        });
+            } catch (Exception e) {
+                log.debug("Failed to enrich snooze schedule for UID {}: {}", dto.getUid(), e.getMessage());
+            }
         }
 
         // Read Receipt Inspection & Enrichment
@@ -2703,78 +2956,27 @@ public class MailReceiveService {
     }
 
     public void downloadAttachment(String email, String password, String folderName, String uid, String fileName, java.io.OutputStream os) {
-        Store store = null; Folder folder = null;
+        Store store = null;
+        Map<String, Folder> openFolders = new HashMap<>();
         try {
             store = connect(email, password);
-            String actualFolderName = folderName;
-            if ("Sent".equalsIgnoreCase(folderName)) {
-                actualFolderName = resolveSentFolderName(store);
-            } else if ("Trash".equalsIgnoreCase(folderName)) {
-                actualFolderName = resolveTrashFolderName(store);
-            } else if ("Spam".equalsIgnoreCase(folderName)) {
-                actualFolderName = resolveSpamFolderName(store);
-            } else if ("Snoozed".equalsIgnoreCase(folderName)) {
-                actualFolderName = resolveSnoozedFolderName(store);
-            } else if ("Archive".equalsIgnoreCase(folderName)) {
-                actualFolderName = resolveArchiveFolderName(store);
-            } else if ("Drafts".equalsIgnoreCase(folderName) || "Draft".equalsIgnoreCase(folderName)) {
-                actualFolderName = resolveDraftsFolderName(store);
-            } else if (folderName == null || folderName.isEmpty()) {
-                actualFolderName = "INBOX";
-            }
-
-            folder = store.getFolder(actualFolderName);
-            folder.open(Folder.READ_ONLY);
-
-            if (!(folder instanceof UIDFolder)) {
-                 throw new MailException(actualFolderName + " does not support persistent UIDs.");
-            }
-            UIDFolder uidFolder = (UIDFolder) folder;
-
-            Message message = null;
-            try {
-                message = uidFolder.getMessageByUID(Long.parseLong(uid));
-            } catch (Exception ex) {
-                log.debug("UID lookup failed in {}: {}", actualFolderName, ex.getMessage());
-            }
-
-            // Fallback: If not found in requested folder, check alternative folder (e.g. Sent or INBOX)
-            if (message == null) {
-                try {
-                    String altFolder = "Sent".equalsIgnoreCase(actualFolderName) || actualFolderName.toUpperCase().contains("SENT")
-                            ? "INBOX"
-                            : resolveSentFolderName(store);
-                    if (altFolder != null && !altFolder.equalsIgnoreCase(actualFolderName)) {
-                        Folder fallbackFolder = store.getFolder(altFolder);
-                        if (fallbackFolder != null && fallbackFolder.exists()) {
-                            fallbackFolder.open(Folder.READ_ONLY);
-                            if (fallbackFolder instanceof UIDFolder) {
-                                message = ((UIDFolder) fallbackFolder).getMessageByUID(Long.parseLong(uid));
-                                if (message != null) {
-                                    folder.close(false);
-                                    folder = fallbackFolder;
-                                } else {
-                                    fallbackFolder.close(false);
-                                }
-                            } else {
-                                fallbackFolder.close(false);
-                            }
-                        }
-                    }
-                } catch (Exception ex) {
-                    log.debug("Fallback folder search failed: {}", ex.getMessage());
+            long numericUid = Long.parseLong(uid);
+            List<String> candidates = buildLookupFolderCandidates(store, folderName);
+            for (String role : new String[]{"Trash", "Spam"}) {
+                for (String v : resolveAllFoldersForRole(store, role)) {
+                    if (!candidates.contains(v)) candidates.add(v);
                 }
             }
-
+            Message message = findMessageAcrossCandidates(store, openFolders, numericUid, candidates);
             if (message == null) throw new MailException("Email with UID " + uid + " not found");
-
             if (message.getContent() instanceof Multipart) findAndWriteAttachment((Multipart) message.getContent(), fileName, os);
             else throw new MailException("No attachments found");
         } catch (Exception e) {
             log.error("Download failed for UID {}: {}", uid, e.getMessage());
             throw new MailException("Download failed: " + e.getMessage());
         } finally {
-            cleanup(store, folder);
+            closeCachedFolders(openFolders);
+            cleanup(store, null);
         }
     }
 
