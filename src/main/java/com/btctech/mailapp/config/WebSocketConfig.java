@@ -140,9 +140,12 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                                 }
                             } catch (org.springframework.messaging.simp.stomp.StompConversionException sce) {
                                 throw sce;
+                            } catch (io.jsonwebtoken.ExpiredJwtException expiredEx) {
+                                log.warn("✗ WebSocket STOMP rejected: Access token expired");
+                                throw new org.springframework.messaging.simp.stomp.StompConversionException("Unauthorized: Access token expired");
                             } catch (Exception e) {
                                 log.warn("✗ WebSocket STOMP token validation error: {}", e.getMessage());
-                                throw new org.springframework.messaging.simp.stomp.StompConversionException("Unauthorized: " + e.getMessage());
+                                throw new org.springframework.messaging.simp.stomp.StompConversionException("Unauthorized: Invalid token");
                             }
                         } else {
                             log.warn("✗ WebSocket STOMP CONNECT without Authorization header (session={})", accessor.getSessionId());

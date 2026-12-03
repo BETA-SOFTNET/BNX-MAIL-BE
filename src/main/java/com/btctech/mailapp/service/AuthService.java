@@ -62,7 +62,8 @@ public class AuthService {
                 || "127.0.0.1".equals(smtpHost.trim())) {
             return true;
         }
-        if (smtpAuth && (smtpUsername == null || smtpUsername.trim().isEmpty() || smtpPassword == null || smtpPassword.trim().isEmpty())) {
+        if (smtpAuth && (smtpUsername == null || smtpUsername.trim().isEmpty() || smtpPassword == null
+                || smtpPassword.trim().isEmpty())) {
             return true;
         }
         return false;
@@ -152,11 +153,13 @@ public class AuthService {
     private void sendParentOtpEmail(String toAddress, String otp) {
         try {
             SimpleMailMessage message = new SimpleMailMessage();
-            String fromAddress = (mailFrom != null && !mailFrom.trim().isEmpty()) ? mailFrom.trim() : "noreply@bnxmail.com";
+            String fromAddress = (mailFrom != null && !mailFrom.trim().isEmpty()) ? mailFrom.trim()
+                    : "noreply@bnxmail.com";
             message.setFrom(fromAddress);
             message.setTo(toAddress);
             message.setSubject("BNX Mail Parent Consent Verification");
-            message.setText("Your verification code is: " + otp + "\nUse this code to verify your contact details and approve your child's BNX Mail account registration.\nThis code will expire in 15 minutes.");
+            message.setText("Your verification code is: " + otp
+                    + "\nUse this code to verify your contact details and approve your child's BNX Mail account registration.\nThis code will expire in 15 minutes.");
             javaMailSender.send(message);
             log.info("Sent parent OTP verification email to {}", toAddress);
         } catch (Exception e) {
@@ -187,8 +190,10 @@ public class AuthService {
     }
 
     /**
-     * Resiliently resolve SMS authentication key from @Value injection or direct environment lookup.
-     * Prevents empty application.properties property (sms.provider.authkey="") from masking
+     * Resiliently resolve SMS authentication key from @Value injection or direct
+     * environment lookup.
+     * Prevents empty application.properties property (sms.provider.authkey="") from
+     * masking
      * valid environment variables defined on host or container.
      */
     private String resolveSmsAuthKey() {
@@ -196,15 +201,15 @@ public class AuthService {
             return smsAuthKey.trim();
         }
         String[] candidateEnvVars = {
-            "SMS_PROVIDER_AUTHKEY",
-            "SMS_PROVIDER_AUTH_KEY",
-            "SMS_AUTH_KEY",
-            "MSG91_AUTH_KEY",
-            "MSG91_AUTHKEY",
-            "MSG91_KEY",
-            "sms.provider.authkey",
-            "sms.auth.key",
-            "sms_auth_key"
+                "SMS_PROVIDER_AUTHKEY",
+                "SMS_PROVIDER_AUTH_KEY",
+                "SMS_AUTH_KEY",
+                "MSG91_AUTH_KEY",
+                "MSG91_AUTHKEY",
+                "MSG91_KEY",
+                "sms.provider.authkey",
+                "sms.auth.key",
+                "sms_auth_key"
         };
         for (String varName : candidateEnvVars) {
             String val = System.getenv(varName);
@@ -221,8 +226,10 @@ public class AuthService {
 
     /**
      * Resiliently resolve Registration SMS Template ID / Flow ID.
-     * Checks specificTemplateId, injected smsTemplateId, and queries OS environment variables directly
-     * to prevent empty application.properties property (sms.provider.templateId="") from overriding valid environment variables.
+     * Checks specificTemplateId, injected smsTemplateId, and queries OS environment
+     * variables directly
+     * to prevent empty application.properties property (sms.provider.templateId="")
+     * from overriding valid environment variables.
      */
     private String resolveSmsTemplateId(String specificTemplateId) {
         if (specificTemplateId != null && !specificTemplateId.trim().isEmpty()) {
@@ -232,15 +239,15 @@ public class AuthService {
             return smsTemplateId.trim();
         }
         String[] candidateEnvVars = {
-            "SMS_PROVIDER_TEMPLATEID",
-            "SMS_PROVIDER_TEMPLATE_ID",
-            "SMS_TEMPLATE_ID",
-            "MSG91_TEMPLATE_ID",
-            "MSG91_FLOW_TEMPLATE_ID",
-            "MSG91_FLOW_ID",
-            "sms.provider.templateId",
-            "sms.template.id",
-            "sms_template_id"
+                "SMS_PROVIDER_TEMPLATEID",
+                "SMS_PROVIDER_TEMPLATE_ID",
+                "SMS_TEMPLATE_ID",
+                "MSG91_TEMPLATE_ID",
+                "MSG91_FLOW_TEMPLATE_ID",
+                "MSG91_FLOW_ID",
+                "sms.provider.templateId",
+                "sms.template.id",
+                "sms_template_id"
         };
         for (String varName : candidateEnvVars) {
             String val = System.getenv(varName);
@@ -263,13 +270,13 @@ public class AuthService {
             return smsForgotPasswordTemplateId.trim();
         }
         String[] candidateEnvVars = {
-            "SMS_PROVIDER_FORGOTPASSWORDTEMPLATEID",
-            "SMS_PROVIDER_FORGOT_PASSWORD_TEMPLATE_ID",
-            "SMS_FORGOT_PASSWORD_TEMPLATE_ID",
-            "MSG91_FORGOT_PASSWORD_TEMPLATE_ID",
-            "sms.provider.forgotPasswordTemplateId",
-            "sms.forgot.password.template.id",
-            "sms_forgot_password_template_id"
+                "SMS_PROVIDER_FORGOTPASSWORDTEMPLATEID",
+                "SMS_PROVIDER_FORGOT_PASSWORD_TEMPLATE_ID",
+                "SMS_FORGOT_PASSWORD_TEMPLATE_ID",
+                "MSG91_FORGOT_PASSWORD_TEMPLATE_ID",
+                "sms.provider.forgotPasswordTemplateId",
+                "sms.forgot.password.template.id",
+                "sms_forgot_password_template_id"
         };
         for (String varName : candidateEnvVars) {
             String val = System.getenv(varName);
@@ -285,19 +292,23 @@ public class AuthService {
     }
 
     /**
-     * Resiliently resolve SMS Template ID specifically for Recovery Phone verification in Settings.
-     * 1. Checks dedicated recovery environment variables (SMS_PROVIDER_RECOVERYTEMPLATEID, etc.).
-     * 2. Reuses the active, verified SMS template ID (resolveSmsTemplateId(null)) used by working mobile verification.
-     * 3. Falls back to forgot password template only if no working registration template is configured.
+     * Resiliently resolve SMS Template ID specifically for Recovery Phone
+     * verification in Settings.
+     * 1. Checks dedicated recovery environment variables
+     * (SMS_PROVIDER_RECOVERYTEMPLATEID, etc.).
+     * 2. Reuses the active, verified SMS template ID (resolveSmsTemplateId(null))
+     * used by working mobile verification.
+     * 3. Falls back to forgot password template only if no working registration
+     * template is configured.
      */
     private String resolveRecoveryContactSmsTemplateId() {
         String[] candidateEnvVars = {
-            "SMS_PROVIDER_RECOVERYTEMPLATEID",
-            "SMS_PROVIDER_RECOVERY_TEMPLATE_ID",
-            "SMS_RECOVERY_TEMPLATE_ID",
-            "MSG91_RECOVERY_TEMPLATE_ID",
-            "sms.provider.recoveryTemplateId",
-            "sms.recovery.template.id"
+                "SMS_PROVIDER_RECOVERYTEMPLATEID",
+                "SMS_PROVIDER_RECOVERY_TEMPLATE_ID",
+                "SMS_RECOVERY_TEMPLATE_ID",
+                "MSG91_RECOVERY_TEMPLATE_ID",
+                "sms.provider.recoveryTemplateId",
+                "sms.recovery.template.id"
         };
         for (String varName : candidateEnvVars) {
             String val = System.getenv(varName);
@@ -309,7 +320,8 @@ public class AuthService {
                 return val.trim();
             }
         }
-        // Reuse the verified active working SMS template ID (same MSG91 Flow ID powering mobile verification)
+        // Reuse the verified active working SMS template ID (same MSG91 Flow ID
+        // powering mobile verification)
         String workingTemplate = resolveSmsTemplateId(null);
         if (workingTemplate != null && !workingTemplate.trim().isEmpty()) {
             log.info("[SMS CONFIG] Reusing active working SMS template ID for recovery contact OTP");
@@ -324,13 +336,16 @@ public class AuthService {
         String authKeyToUse = resolveSmsAuthKey();
 
         if (templateIdToUse == null || templateIdToUse.trim().isEmpty()) {
-            log.error("[MSG91 DIAGNOSTIC] MSG91 Delivery blocked: Template ID is not configured (checked sms.provider.templateId and environment variables [SMS_PROVIDER_TEMPLATEID, SMS_PROVIDER_TEMPLATE_ID, SMS_TEMPLATE_ID, MSG91_TEMPLATE_ID, MSG91_FLOW_TEMPLATE_ID, MSG91_FLOW_ID]).");
-            throw new MailException("SMS template ID is missing. Please configure 'SMS_PROVIDER_TEMPLATEID' in the server environment.");
+            log.error(
+                    "[MSG91 DIAGNOSTIC] MSG91 Delivery blocked: Template ID is not configured (checked sms.provider.templateId and environment variables [SMS_PROVIDER_TEMPLATEID, SMS_PROVIDER_TEMPLATE_ID, SMS_TEMPLATE_ID, MSG91_TEMPLATE_ID, MSG91_FLOW_TEMPLATE_ID, MSG91_FLOW_ID]).");
+            throw new MailException(
+                    "SMS template ID is missing. Please configure 'SMS_PROVIDER_TEMPLATEID' in the server environment.");
         }
 
         if (authKeyToUse == null || authKeyToUse.trim().isEmpty()) {
             log.error("[MSG91 DIAGNOSTIC] MSG91 Delivery blocked: Auth key is not configured.");
-            throw new MailException("SMS service authentication is not configured. Please contact support or use Email recovery.");
+            throw new MailException(
+                    "SMS service authentication is not configured. Please contact support or use Email recovery.");
         }
 
         try {
@@ -342,10 +357,12 @@ public class AuthService {
             headers.set("Accept", "application/json");
             headers.set("Content-Type", "application/json");
 
-            // Omit sender field if default "BNXML" or empty to allow MSG91 Flow's native approved sender ID to handle delivery without rejection
-            String senderField = (smsSenderId != null && !smsSenderId.trim().isEmpty() && !"BNXML".equalsIgnoreCase(smsSenderId.trim()))
-                    ? "  \"sender\": \"" + smsSenderId.trim() + "\",\n"
-                    : "";
+            // Omit sender field if default "BNXML" or empty to allow MSG91 Flow's native
+            // approved sender ID to handle delivery without rejection
+            String senderField = (smsSenderId != null && !smsSenderId.trim().isEmpty()
+                    && !"BNXML".equalsIgnoreCase(smsSenderId.trim()))
+                            ? "  \"sender\": \"" + smsSenderId.trim() + "\",\n"
+                            : "";
 
             String templateField = templateIdToUse.trim();
 
@@ -366,13 +383,16 @@ public class AuthService {
                     "  ]\n" +
                     "}";
 
-            log.info("[MSG91 DIAGNOSTIC] Dispatching Flow API request -> URL: {}, Template ID: {}, Mobile: {}, Sender: {}", 
-                    url, templateField, maskPhone(cleanMobile), (senderField.isEmpty() ? "Flow Native" : smsSenderId.trim()));
+            log.info(
+                    "[MSG91 DIAGNOSTIC] Dispatching Flow API request -> URL: {}, Template ID: {}, Mobile: {}, Sender: {}",
+                    url, templateField, maskPhone(cleanMobile),
+                    (senderField.isEmpty() ? "Flow Native" : smsSenderId.trim()));
 
             HttpEntity<String> entity = new HttpEntity<>(requestBody, headers);
             ResponseEntity<String> response = restTemplate.exchange(url, HttpMethod.POST, entity, String.class);
             String responseBody = response.getBody();
-            log.info("[MSG91 DIAGNOSTIC] MSG91 Flow Response -> Status: {}, Body: {}", response.getStatusCode(), responseBody);
+            log.info("[MSG91 DIAGNOSTIC] MSG91 Flow Response -> Status: {}, Body: {}", response.getStatusCode(),
+                    responseBody);
 
             com.fasterxml.jackson.databind.ObjectMapper mapper = new com.fasterxml.jackson.databind.ObjectMapper();
             if (responseBody != null) {
@@ -387,9 +407,11 @@ public class AuthService {
         } catch (MailException me) {
             throw me;
         } catch (org.springframework.web.client.HttpStatusCodeException e) {
-            log.error("[MSG91 DIAGNOSTIC] MSG91 HTTP Error: status {}, body: {}", e.getStatusCode(), e.getResponseBodyAsString());
+            log.error("[MSG91 DIAGNOSTIC] MSG91 HTTP Error: status {}, body: {}", e.getStatusCode(),
+                    e.getResponseBodyAsString());
             try {
-                com.fasterxml.jackson.databind.JsonNode root = new com.fasterxml.jackson.databind.ObjectMapper().readTree(e.getResponseBodyAsString());
+                com.fasterxml.jackson.databind.JsonNode root = new com.fasterxml.jackson.databind.ObjectMapper()
+                        .readTree(e.getResponseBodyAsString());
                 String errorMessage = root.has("message") ? root.get("message").asText() : "SMS Provider Error";
                 throw new MailException(errorMessage);
             } catch (Exception ex) {
@@ -425,7 +447,8 @@ public class AuthService {
         int otpValue = 100000 + random.nextInt(900000);
         String otp = String.valueOf(otpValue);
 
-        // Registration OTP uses resolved registration template ID directly as in commit 0ef70b6
+        // Registration OTP uses resolved registration template ID directly as in commit
+        // 0ef70b6
         String templateId = resolveSmsTemplateId(null);
         sendSmsViaMsg91(cleanMobile, otp, templateId);
         mobileOtpCache.put(key, new MobileOtpData(otp, 15));
@@ -441,7 +464,8 @@ public class AuthService {
         }
 
         String normTarget = target != null ? target.trim().toLowerCase() : null;
-        if (normTarget == null || (!"email".equals(normTarget) && !"phone".equals(normTarget) && !"mobile".equals(normTarget) && !"sms".equals(normTarget))) {
+        if (normTarget == null || (!"email".equals(normTarget) && !"phone".equals(normTarget)
+                && !"mobile".equals(normTarget) && !"sms".equals(normTarget))) {
             if (contact.contains("@")) {
                 normTarget = "email";
             } else if (contact.replaceAll("[^0-9]", "").length() >= 10) {
@@ -485,16 +509,19 @@ public class AuthService {
         if ("email".equals(normTarget)) {
             try {
                 SimpleMailMessage message = new SimpleMailMessage();
-                String fromAddress = (mailFrom != null && !mailFrom.trim().isEmpty()) ? mailFrom.trim() : "noreply@bnxmail.com";
+                String fromAddress = (mailFrom != null && !mailFrom.trim().isEmpty()) ? mailFrom.trim()
+                        : "noreply@bnxmail.com";
                 message.setFrom(fromAddress);
                 message.setTo(cleanContact);
                 message.setSubject("BNX Mail Recovery Email Verification");
-                message.setText("Your verification code for BNX Mail Recovery Email is: " + otp + "\n\nUse this code to verify your recovery contact details in BNX Mail settings.\nThis code will expire in 15 minutes.\n\nIf you did not request this verification, please secure your account immediately.");
+                message.setText("Your verification code for BNX Mail Recovery Email is: " + otp
+                        + "\n\nUse this code to verify your recovery contact details in BNX Mail settings.\nThis code will expire in 15 minutes.\n\nIf you did not request this verification, please secure your account immediately.");
                 javaMailSender.send(message);
                 log.info("Sent recovery verification OTP email to masked recipient: {}", maskEmail(cleanContact));
             } catch (Exception e) {
                 log.error("Failed to send recovery OTP email: {}", e.getMessage());
-                throw new MailException("Failed to send verification email. Please check the email address or try again later.");
+                throw new MailException(
+                        "Failed to send verification email. Please check the email address or try again later.");
             }
         } else {
             String recoveryTemplate = resolveRecoveryContactSmsTemplateId();
@@ -503,8 +530,10 @@ public class AuthService {
             log.info("Dispatched recovery verification OTP SMS to: {}", maskPhone(mobileToSend));
         }
 
-        // Cache after successful dispatch so cooldown and verification only apply to delivered OTPs
-        recoveryContactOtpCache.put(cacheKey, new RecoveryContactOtpData(user.getId(), normTarget, cleanContact, otp, 15));
+        // Cache after successful dispatch so cooldown and verification only apply to
+        // delivered OTPs
+        recoveryContactOtpCache.put(cacheKey,
+                new RecoveryContactOtpData(user.getId(), normTarget, cleanContact, otp, 15));
     }
 
     public void verifyRecoveryContactOtp(User user, String target, String contact, String otp) {
@@ -519,7 +548,8 @@ public class AuthService {
         }
 
         String normTarget = target != null ? target.trim().toLowerCase() : null;
-        if (normTarget == null || (!"email".equals(normTarget) && !"phone".equals(normTarget) && !"mobile".equals(normTarget) && !"sms".equals(normTarget))) {
+        if (normTarget == null || (!"email".equals(normTarget) && !"phone".equals(normTarget)
+                && !"mobile".equals(normTarget) && !"sms".equals(normTarget))) {
             if (contact.contains("@")) {
                 normTarget = "email";
             } else if (contact.replaceAll("[^0-9]", "").length() >= 10) {
@@ -620,7 +650,7 @@ public class AuthService {
         if (user == null) {
             throw new MailException("User not found");
         }
-        
+
         com.btctech.mailapp.entity.Appeal appeal = new com.btctech.mailapp.entity.Appeal();
         appeal.setBannedUser(user);
         appeal.setAppealMessage(message);
@@ -639,12 +669,12 @@ public class AuthService {
 
         String fn = firstName.trim().toLowerCase().replaceAll("[^a-z0-9]", "");
         String ln = (lastName != null) ? lastName.trim().toLowerCase().replaceAll("[^a-z0-9]", "") : "";
-        
+
         String yearStr = "89"; // default fallback
         String fullYearStr = "1989";
         String dayStr = "01";
         String monthStr = "01";
-        
+
         if (dob != null && !dob.trim().isEmpty()) {
             try {
                 String[] parts = dob.split("-");
@@ -681,23 +711,25 @@ public class AuthService {
         final String finalMonth = monthStr;
         final String finalDay = dayStr;
         templates = templates.stream()
-            .map(base -> enforceUsernameRules(base, finalFn, finalLn, finalYear, finalMonth, finalDay))
-            .collect(Collectors.toList());
+                .map(base -> enforceUsernameRules(base, finalFn, finalLn, finalYear, finalMonth, finalDay))
+                .collect(Collectors.toList());
 
         // Filter and check database uniqueness
         for (String candidate : templates) {
-            if (suggestions.size() >= 3) break;
+            if (suggestions.size() >= 3)
+                break;
             if (candidate.length() >= 3 && isUsernameAvailable(candidate)) {
                 suggestions.add(candidate);
             }
         }
 
-        // If we still don't have 3, append numeric suffix to first option until we get 3
+        // If we still don't have 3, append numeric suffix to first option until we get
+        // 3
         int suffix = 1;
         while (suggestions.size() < 3) {
             String candidate = fn + yearStr + suffix;
             candidate = enforceUsernameRules(candidate, fn, ln, fullYearStr, monthStr, dayStr);
-            
+
             if (isUsernameAvailable(candidate)) {
                 suggestions.add(candidate);
             }
@@ -710,14 +742,16 @@ public class AuthService {
     private String enforceUsernameRules(String base, String fn, String ln, String year, String month, String day) {
         StringBuilder letters = new StringBuilder();
         StringBuilder digits = new StringBuilder();
-        
+
         for (char c : base.toCharArray()) {
-            if (Character.isLetter(c)) letters.append(c);
-            else if (Character.isDigit(c)) digits.append(c);
+            if (Character.isLetter(c))
+                letters.append(c);
+            else if (Character.isDigit(c))
+                digits.append(c);
         }
-        
+
         if (letters.length() < 7) {
-            String extraLetters = fn + ln + fn + ln; 
+            String extraLetters = fn + ln + fn + ln;
             int idx = 0;
             while (letters.length() < 7 && idx < extraLetters.length()) {
                 letters.append(extraLetters.charAt(idx++));
@@ -726,7 +760,7 @@ public class AuthService {
                 letters.append('a'); // extreme fallback for tiny names like "a"
             }
         }
-        
+
         if (digits.length() < 3) {
             String extraDigits = year + month + day;
             int idx = 0;
@@ -738,27 +772,29 @@ public class AuthService {
                 digits.append(num++);
             }
         }
-        
+
         if (letters.length() + digits.length() <= 10) {
             String extraCombined = ln + fn + year + month + day;
             int idx = 0;
             while (letters.length() + digits.length() <= 10 && idx < extraCombined.length()) {
                 char c = extraCombined.charAt(idx++);
-                if (Character.isLetter(c)) letters.append(c);
-                else if (Character.isDigit(c)) digits.append(c);
+                if (Character.isLetter(c))
+                    letters.append(c);
+                else if (Character.isDigit(c))
+                    digits.append(c);
             }
             int num = 1;
             while (letters.length() + digits.length() <= 10) {
                 digits.append(num++);
             }
         }
-        
+
         return letters.toString() + digits.toString();
     }
 
     private boolean isUsernameAvailable(String username) {
-        return !userRepository.existsByUsername(username) && 
-               !mailAccountRepository.existsByEmail(username + "@bnxmail.com");
+        return !userRepository.existsByUsername(username) &&
+                !mailAccountRepository.existsByEmail(username + "@bnxmail.com");
     }
 
     /**
@@ -770,7 +806,7 @@ public class AuthService {
                 ? user.getEmail().trim().toLowerCase()
                 : user.getUsername().trim().toLowerCase();
         String tokenStr = jwtUtil.generateRefreshTokenForUser(user, subject);
-        
+
         String safeUserAgent = userAgent;
         if (safeUserAgent != null && safeUserAgent.length() > 250) {
             safeUserAgent = safeUserAgent.substring(0, 250);
@@ -792,8 +828,10 @@ public class AuthService {
         final RefreshToken savedToken = refreshTokenRepository.save(refreshToken);
         final Long tokenId = savedToken.getId();
 
-        // Asynchronously resolve location in background so token refresh and login return in milliseconds
-        if (ipAddress != null && !ipAddress.equals("127.0.0.1") && !ipAddress.equals("0:0:0:0:0:0:0:1") && !ipAddress.startsWith("192.168.")) {
+        // Asynchronously resolve location in background so token refresh and login
+        // return in milliseconds
+        if (ipAddress != null && !ipAddress.equals("127.0.0.1") && !ipAddress.equals("0:0:0:0:0:0:0:1")
+                && !ipAddress.startsWith("192.168.")) {
             final String finalIp = ipAddress;
             java.util.concurrent.CompletableFuture.runAsync(() -> {
                 try {
@@ -802,15 +840,16 @@ public class AuthService {
                     con.setRequestMethod("GET");
                     con.setConnectTimeout(2000);
                     con.setReadTimeout(2000);
-                    
-                    java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(con.getInputStream()));
+
+                    java.io.BufferedReader in = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(con.getInputStream()));
                     java.util.List<String> lines = new java.util.ArrayList<>();
                     String line;
                     while ((line = in.readLine()) != null) {
                         lines.add(line);
                     }
                     in.close();
-                    
+
                     if (lines.size() >= 14 && "success".equals(lines.get(0))) {
                         String loc = lines.get(5) + ", " + lines.get(4) + ", " + lines.get(2);
                         refreshTokenRepository.findById(tokenId).ifPresent(rt -> {
@@ -830,7 +869,8 @@ public class AuthService {
     /**
      * Get all active sessions for current user
      */
-    public java.util.List<com.btctech.mailapp.dto.SessionResponse> getActiveSessions(User user, String ipAddress, String userAgent) {
+    public java.util.List<com.btctech.mailapp.dto.SessionResponse> getActiveSessions(User user, String ipAddress,
+            String userAgent) {
         return refreshTokenRepository.findAllByUserAndRevokedFalse(user).stream()
                 .filter(token -> !token.isExpired())
                 .map(token -> com.btctech.mailapp.dto.SessionResponse.builder()
@@ -841,9 +881,8 @@ public class AuthService {
                         .createdAt(token.getCreatedAt())
                         .expiresAt(token.getExpiryDate())
                         .isCurrentSession(
-                            (ipAddress != null && ipAddress.equals(token.getIpAddress())) &&
-                            (userAgent != null && userAgent.equals(token.getUserAgent()))
-                        )
+                                (ipAddress != null && ipAddress.equals(token.getIpAddress())) &&
+                                        (userAgent != null && userAgent.equals(token.getUserAgent())))
                         .build())
                 .collect(Collectors.toList());
     }
@@ -880,7 +919,8 @@ public class AuthService {
 
         // Multi-tab session resilience:
         // If the exact refresh token string was rotated or desynchronized across tabs,
-        // extract the userId/subject from the signed token and match against active DB sessions.
+        // extract the userId/subject from the signed token and match against active DB
+        // sessions.
         if (tokenOpt.isEmpty()) {
             try {
                 String subject = jwtUtil.extractUsername(requestRefreshToken);
@@ -893,7 +933,8 @@ public class AuthService {
                                     .filter(t -> !t.isExpired() && !t.isRevoked())
                                     .max(java.util.Comparator.comparing(RefreshToken::getExpiryDate));
                             if (tokenOpt.isPresent()) {
-                                log.info("[AUTH] Multi-tab session reconciled for user: {} (ID: {})", user.getUsername(), user.getId());
+                                log.info("[AUTH] Multi-tab session reconciled for user: {} (ID: {})",
+                                        user.getUsername(), user.getId());
                             }
                         }
                     }
@@ -922,8 +963,10 @@ public class AuthService {
                         throw new MailException("User not associated with refresh token");
                     }
                     String canonicalRefreshToken = token.getToken();
-                    // Identify the primary mailbox account for token subject and IMAP password migration
-                    List<MailAccount> userMailboxes = user.getId() != null ? mailboxService.getUserEmails(user.getId()) : null;
+                    // Identify the primary mailbox account for token subject and IMAP password
+                    // migration
+                    List<MailAccount> userMailboxes = user.getId() != null ? mailboxService.getUserEmails(user.getId())
+                            : null;
                     MailAccount primaryAccount = userMailboxes != null ? userMailboxes.stream()
                             .filter(a -> Boolean.TRUE.equals(a.getIsPrimary()))
                             .findFirst()
@@ -931,16 +974,19 @@ public class AuthService {
 
                     String identifier = (primaryAccount != null && primaryAccount.getEmail() != null)
                             ? primaryAccount.getEmail()
-                            : (user.getEmail() != null && !user.getEmail().trim().isEmpty() ? user.getEmail() : user.getUsername());
+                            : (user.getEmail() != null && !user.getEmail().trim().isEmpty() ? user.getEmail()
+                                    : user.getUsername());
 
                     String accessToken = jwtUtil.generateTokenForUser(user, identifier);
-                    
+
                     // Migrate password session to new access token
                     try {
-                        String password = user.getId() != null ? sessionService.getPasswordByUserId(user.getId()) : null;
-                        
+                        String password = user.getId() != null ? sessionService.getPasswordByUserId(user.getId())
+                                : null;
+
                         // Fallback 1: check primaryAccount persistent encrypted password
-                        if (password == null && primaryAccount != null && primaryAccount.getEncryptedPassword() != null) {
+                        if (password == null && primaryAccount != null
+                                && primaryAccount.getEncryptedPassword() != null) {
                             try {
                                 password = sessionService.decrypt(primaryAccount.getEncryptedPassword());
                             } catch (Exception ex) {
@@ -948,26 +994,39 @@ public class AuthService {
                             }
                         }
 
-                        // Fallback 2: search all user mailboxes if primaryAccount didn't have AES password
+                        // Fallback 2: search all user mailboxes if primaryAccount didn't have AES
+                        // password
                         if (password == null && userMailboxes != null) {
                             for (MailAccount acc : userMailboxes) {
-                                if (acc.getEncryptedPassword() != null && !acc.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
+                                if (acc.getEncryptedPassword() != null
+                                        && !acc.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
                                     try {
                                         String dec = sessionService.decrypt(acc.getEncryptedPassword());
                                         if (dec != null && !dec.isEmpty()) {
                                             password = dec;
                                             break;
                                         }
-                                    } catch (Exception ignored) {}
+                                    } catch (Exception ignored) {
+                                    }
                                 }
                             }
                         }
 
-                        if (password != null && primaryAccount != null && primaryAccount.getId() != null && user.getId() != null) {
+                        if (password != null && primaryAccount != null && primaryAccount.getId() != null
+                                && user.getId() != null) {
                             sessionService.createSession(user.getId(), primaryAccount.getId(), password, accessToken);
-                            log.info("✓ Migrated session to new access token for user: {} (account: {})", user.getUsername(), primaryAccount.getEmail());
+                            if (primaryAccount.getEncryptedPassword() == null
+                                    || primaryAccount.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
+                                try {
+                                    primaryAccount.setEncryptedPassword(sessionService.encrypt(password));
+                                    mailboxService.saveMailAccount(primaryAccount);
+                                } catch (Exception ignored) {}
+                            }
+                            log.info("✓ Migrated session to new access token for user: {} (account: {})",
+                                    user.getUsername(), primaryAccount.getEmail());
                         } else {
-                            log.warn("⚠ Session password unavailable during token refresh for user: {}", user.getUsername());
+                            log.warn("⚠ Session password unavailable during token refresh for user: {}",
+                                    user.getUsername());
                         }
                     } catch (Exception e) {
                         log.warn("⚠ Could not migrate password session during token refresh: {}", e.getMessage());
@@ -1001,9 +1060,10 @@ public class AuthService {
     /**
      * Build the complex SaaS login response
      */
-    public LoginResponseData buildLoginResponse(User user, boolean autoUpgraded, String accessToken, String refreshToken) {
+    public LoginResponseData buildLoginResponse(User user, boolean autoUpgraded, String accessToken,
+            String refreshToken) {
         List<MailAccount> userMailboxes = mailboxService.getUserEmails(user.getId());
-        
+
         List<LoginResponseData.MailboxSummary> boxSummaries = userMailboxes != null ? userMailboxes.stream()
                 .map(box -> LoginResponseData.MailboxSummary.builder()
                         .emailId(box.getId())
@@ -1052,7 +1112,8 @@ public class AuthService {
                 .accessTokenExpiresIn(accessExpiresIn)
                 .refreshTokenExpiresIn(refreshExpiresIn)
                 .profilePicture(user.getProfilePicture())
-                .profilePictureUrl(user.getProfilePicture() != null ? "/api/users/profile-picture/" + user.getUsername() : null)
+                .profilePictureUrl(
+                        user.getProfilePicture() != null ? "/api/users/profile-picture/" + user.getUsername() : null)
                 .mailboxes(boxSummaries)
                 .isAutoUpgraded(autoUpgraded)
                 .onboarded(onboardedVal)
@@ -1161,26 +1222,32 @@ public class AuthService {
         }
 
         if (isSmtpConfigMissing()) {
-            log.error("Cannot deliver OTP email: SMTP host is not configured. Please set SPRING_MAIL_HOST / SMTP_HOST in the environment.");
-            throw new MailException("SMTP configuration is missing. Please configure an external SMTP host (SPRING_MAIL_HOST) and credentials.");
+            log.error(
+                    "Cannot deliver OTP email: SMTP host is not configured. Please set SPRING_MAIL_HOST / SMTP_HOST in the environment.");
+            throw new MailException(
+                    "SMTP configuration is missing. Please configure an external SMTP host (SPRING_MAIL_HOST) and credentials.");
         }
 
         try {
             SimpleMailMessage message = new SimpleMailMessage();
-            String fromAddress = (mailFrom != null && !mailFrom.trim().isEmpty()) ? mailFrom.trim() : "noreply@bnxmail.com";
+            String fromAddress = (mailFrom != null && !mailFrom.trim().isEmpty()) ? mailFrom.trim()
+                    : "noreply@bnxmail.com";
             message.setFrom(fromAddress);
             message.setTo(recipient);
             message.setSubject("Your BNX Mail Password Reset OTP");
-            message.setText("Your OTP for password reset is: " + otp + "\nThis code will expire in 15 minutes.\n\nIf you did not request this code, please ignore this email or contact support.");
-            
+            message.setText("Your OTP for password reset is: " + otp
+                    + "\nThis code will expire in 15 minutes.\n\nIf you did not request this code, please ignore this email or contact support.");
+
             javaMailSender.send(message);
             log.info("Sent recovery OTP email to masked recipient: {}", maskEmail(recipient));
         } catch (org.springframework.mail.MailAuthenticationException mae) {
             log.error("SMTP Authentication failed: Check SMTP credentials. Details: {}", mae.getMessage());
-            throw new MailException("SMTP authentication failed. Please verify mail credentials or contact administrator.");
+            throw new MailException(
+                    "SMTP authentication failed. Please verify mail credentials or contact administrator.");
         } catch (org.springframework.mail.MailSendException mse) {
             log.error("Failed to deliver OTP email via SMTP: {}", mse.getMessage());
-            throw new MailException("Failed to send OTP email via SMTP. Please check mail server configuration or try again later.");
+            throw new MailException(
+                    "Failed to send OTP email via SMTP. Please check mail server configuration or try again later.");
         } catch (org.springframework.mail.MailException me) {
             log.error("Failed to send OTP email via Spring Mail: {}", me.getMessage());
             throw new MailException("Failed to send OTP email via mail server. Please try again later.");
@@ -1241,7 +1308,8 @@ public class AuthService {
         String cleanId = request.getIdentifier().trim();
         User user = userService.getUserByEmailOrUsername(cleanId);
 
-        PasswordResetToken token = passwordResetTokenRepository.findByUserAndToken(user, request.getOtp() != null ? request.getOtp().trim() : "")
+        PasswordResetToken token = passwordResetTokenRepository
+                .findByUserAndToken(user, request.getOtp() != null ? request.getOtp().trim() : "")
                 .orElseThrow(() -> new MailException("Invalid OTP"));
 
         if (token.isExpired()) {
@@ -1262,7 +1330,8 @@ public class AuthService {
             refreshTokenRepository.save(rt);
         }
 
-        // Clean up active UserSession records so stale passwords don't trigger IMAP 500 errors
+        // Clean up active UserSession records so stale passwords don't trigger IMAP 500
+        // errors
         sessionService.deleteSessionsByUserId(user.getId());
 
         log.info("Revoked all active sessions for user {} after password reset", user.getUsername());
@@ -1286,7 +1355,7 @@ public class AuthService {
             passwordResetTokenRepository.delete(token);
             throw new MailException("OTP has expired");
         }
-        
+
         log.info("✓ OTP verified successfully for: {}", cleanId);
     }
 
@@ -1294,7 +1363,8 @@ public class AuthService {
      * Consume and delete OTP token (used for 2FA bypass recovery)
      */
     public void consumeOtp(String identifier, String otp) {
-        if (identifier == null || identifier.trim().isEmpty()) return;
+        if (identifier == null || identifier.trim().isEmpty())
+            return;
         String cleanId = identifier.trim();
         User user = userService.getUserByEmailOrUsername(cleanId);
         passwordResetTokenRepository.findByUserAndToken(user, otp != null ? otp.trim() : "")
@@ -1308,7 +1378,8 @@ public class AuthService {
      * Get all active external application sessions for current user
      */
     public List<com.btctech.mailapp.dto.ExternalSessionResponse> getExternalSessions(User user) {
-        List<com.btctech.mailapp.entity.ExternalAppSession> all = externalAppSessionRepository.findByUserOrderByLoggedInAtDesc(user);
+        List<com.btctech.mailapp.entity.ExternalAppSession> all = externalAppSessionRepository
+                .findByUserOrderByLoggedInAtDesc(user);
         java.util.Map<String, com.btctech.mailapp.entity.ExternalAppSession> latestByClient = new java.util.LinkedHashMap<>();
         for (com.btctech.mailapp.entity.ExternalAppSession s : all) {
             String cId = (s.getClientApp() != null && s.getClientApp().getClientId() != null)
@@ -1322,7 +1393,8 @@ public class AuthService {
                     boolean isRevoked = Boolean.TRUE.equals(session.getRevoked());
                     return com.btctech.mailapp.dto.ExternalSessionResponse.builder()
                             .id(session.getId())
-                            .appName(session.getClientApp() != null ? session.getClientApp().getAppName() : "Unknown App")
+                            .appName(session.getClientApp() != null ? session.getClientApp().getAppName()
+                                    : "Unknown App")
                             .clientId(session.getClientApp() != null ? session.getClientApp().getClientId() : null)
                             .loggedInAt(session.getLoggedInAt())
                             .ipAddress(session.getIpAddress())
@@ -1352,10 +1424,11 @@ public class AuthService {
         session.setRevokedAt(LocalDateTime.now(java.time.ZoneId.of("Asia/Kolkata")));
         externalAppSessionRepository.save(session);
 
-        // Invalidate other active sessions for this client for this user to guarantee full revocation
+        // Invalidate other active sessions for this client for this user to guarantee
+        // full revocation
         if (session.getClientApp() != null && session.getClientApp().getClientId() != null) {
-            List<com.btctech.mailapp.entity.ExternalAppSession> activeOthers =
-                    externalAppSessionRepository.findActiveByUserAndClientId(user, session.getClientApp().getClientId());
+            List<com.btctech.mailapp.entity.ExternalAppSession> activeOthers = externalAppSessionRepository
+                    .findActiveByUserAndClientId(user, session.getClientApp().getClientId());
             for (com.btctech.mailapp.entity.ExternalAppSession other : activeOthers) {
                 if (!other.getId().equals(session.getId())) {
                     other.setRevoked(true);
@@ -1365,13 +1438,15 @@ public class AuthService {
             }
         }
 
-        log.info("✓ External session {} ({}) marked revoked for user {}", sessionId, session.getClientApp().getAppName(), user.getUsername());
+        log.info("✓ External session {} ({}) marked revoked for user {}", sessionId,
+                session.getClientApp().getAppName(), user.getUsername());
 
         broadcastSessionRevocation(session, user);
     }
 
     public void broadcastSessionRevocation(com.btctech.mailapp.entity.ExternalAppSession session, User user) {
-        if (messagingTemplate == null) return;
+        if (messagingTemplate == null)
+            return;
         try {
             java.util.Map<String, Object> payload = new java.util.HashMap<>();
             payload.put("type", "SESSION_REVOKED");
@@ -1388,15 +1463,18 @@ public class AuthService {
             messagingTemplate.convertAndSend("/topic/session-revocation", payload);
             messagingTemplate.convertAndSend("/topic/oauth-revocation", payload);
             messagingTemplate.convertAndSend("/topic/user/" + user.getId() + "/session-revocation", payload);
-            messagingTemplate.convertAndSend("/topic/client/" + session.getClientApp().getClientId() + "/session-revocation", payload);
-            log.info("✓ Broadcasted revocation event for session {} ({}) over WebSocket", session.getId(), session.getClientApp().getClientId());
+            messagingTemplate.convertAndSend(
+                    "/topic/client/" + session.getClientApp().getClientId() + "/session-revocation", payload);
+            log.info("✓ Broadcasted revocation event for session {} ({}) over WebSocket", session.getId(),
+                    session.getClientApp().getClientId());
         } catch (Exception e) {
             log.warn("Could not broadcast session revocation over WebSocket: {}", e.getMessage());
         }
     }
 
     private String maskEmail(String email) {
-        if (email == null || !email.contains("@")) return null;
+        if (email == null || !email.contains("@"))
+            return null;
         String[] parts = email.split("@");
         String name = parts[0];
         String domain = parts[1];
@@ -1407,7 +1485,8 @@ public class AuthService {
     }
 
     private String maskPhone(String phone) {
-        if (phone == null || phone.length() < 4) return null;
+        if (phone == null || phone.length() < 4)
+            return null;
         return "*******" + phone.substring(phone.length() - 3);
     }
 }

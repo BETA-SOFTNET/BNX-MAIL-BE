@@ -85,7 +85,9 @@ public class MailSendController {
             if (password == null || password.isEmpty()) {
                 log.error("[MAIL DIAGNOSTIC] ✗ 401 REJECTION on /api/mail/send: Password not found in session for {}", fromEmail);
                 return ResponseEntity.status(401)
-                        .body(ApiResponse.error("Session expired or invalid. Please login again."));
+                        .body(ApiResponse.error(
+                                "Mailbox credentials unavailable for current session. Please re-authenticate.",
+                                "MAILBOX_SESSION_MISSING"));
             }
 
             // Verify user has this email account active

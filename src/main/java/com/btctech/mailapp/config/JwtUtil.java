@@ -128,8 +128,12 @@ public class JwtUtil {
     }
 
     private String generateToken(Map<String, Object> claims, String subject, long expirationDuration) {
+        Map<String, Object> tokenClaims = claims != null ? new HashMap<>(claims) : new HashMap<>();
+        if (!tokenClaims.containsKey("jti")) {
+            tokenClaims.put("jti", java.util.UUID.randomUUID().toString());
+        }
         return Jwts.builder()
-                .setClaims(claims)
+                .setClaims(tokenClaims)
                 .setSubject(subject)
                 .setIssuedAt(new Date(System.currentTimeMillis()))
                 .setExpiration(new Date(System.currentTimeMillis() + expirationDuration))
@@ -145,11 +149,11 @@ public class JwtUtil {
 
     public Boolean validateToken(String token, UserDetails userDetails) {
         final String username = extractUsername(token);
-        return (username.equals(userDetails.getUsername()) && !isTokenExpired(token));
+        return (username != null && userDetails != null && username.equalsIgnoreCase(userDetails.getUsername()) && !isTokenExpired(token));
     }
 
     public Boolean validateToken(String token, String username) {
         final String extractedUsername = extractUsername(token);
-        return (extractedUsername.equals(username) && !isTokenExpired(token));
+        return (extractedUsername != null && username != null && extractedUsername.equalsIgnoreCase(username) && !isTokenExpired(token));
     }
 }

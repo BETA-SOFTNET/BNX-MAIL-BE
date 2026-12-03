@@ -602,15 +602,19 @@ public class AuthController {
         } catch (com.btctech.mailapp.exception.MailSecurityException e) {
             log.warn("[AUTH DIAGNOSTIC] 403 Forbidden during token refresh: {}", e.getMessage());
             return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN)
-                    .body(ApiResponse.error(e.getMessage()));
+                    .body(ApiResponse.error(e.getMessage(), "ACCOUNT_SUSPENDED_OR_MISMATCH"));
         } catch (com.btctech.mailapp.exception.MailException e) {
             log.warn("[AUTH DIAGNOSTIC] 401 Unauthorized during token refresh: {}", e.getMessage());
             return ResponseEntity.status(org.springframework.http.HttpStatus.UNAUTHORIZED)
-                    .body(ApiResponse.error(e.getMessage()));
-        } catch (Exception e) {
-            log.error("[AUTH DIAGNOSTIC] Unexpected error during token refresh: ", e);
+                    .body(ApiResponse.error(e.getMessage(), "REFRESH_TOKEN_INVALID"));
+        } catch (io.jsonwebtoken.JwtException e) {
+            log.warn("[AUTH DIAGNOSTIC] 401 Invalid JWT during token refresh: {}", e.getMessage());
             return ResponseEntity.status(org.springframework.http.HttpStatus.UNAUTHORIZED)
-                    .body(ApiResponse.error("Invalid or expired refresh token: " + e.getMessage()));
+                    .body(ApiResponse.error("Invalid or expired refresh token", "REFRESH_TOKEN_INVALID"));
+        } catch (Exception e) {
+            log.error("[AUTH DIAGNOSTIC] Transient/unexpected error during token refresh: {}", e.getMessage(), e);
+            return ResponseEntity.status(org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(ApiResponse.error("Temporary server error during token refresh. Please try again.", "REFRESH_TEMPORARY_ERROR"));
         }
     }
 
@@ -619,19 +623,23 @@ public class AuthController {
      */
     @PostMapping("/logout")
     public ResponseEntity<ApiResponse<Void>> logout(
-            @RequestHeader("Authorization") String authHeader,
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
             @Valid @RequestBody com.btctech.mailapp.dto.TokenRefreshRequest request) {
 
-        String accessToken = authHeader.substring(7);
+        String accessToken = (authHeader != null && authHeader.startsWith("Bearer "))
+                ? authHeader.substring(7).trim()
+                : null;
         String refreshToken = request.getRefreshToken();
 
-        log.info("Logout request for session: {}", accessToken);
+        log.info("Logout request received");
 
         // 1. Revoke refresh token in DB
         authService.logout(refreshToken);
 
         // 2. Cleanup password session
-        sessionService.deleteSession(accessToken);
+        if (accessToken != null && !accessToken.isEmpty()) {
+            sessionService.deleteSession(accessToken);
+        }
 
         return ResponseEntity.ok(
                 ApiResponse.success(null, "Logged out successfully"));

@@ -31,6 +31,28 @@ public class JwtFilter extends OncePerRequestFilter {
     private final com.btctech.mailapp.repository.SystemSettingRepository systemSettingRepository;
     private final com.btctech.mailapp.repository.RefreshTokenRepository refreshTokenRepository;
     private final com.btctech.mailapp.repository.ExternalAppSessionRepository externalAppSessionRepository;
+
+    private void writeUnauthorizedJson(
+            HttpServletRequest request,
+            HttpServletResponse response,
+            String errorCode,
+            String message) throws IOException {
+        String origin = request.getHeader("Origin");
+        if (origin != null && !origin.trim().isEmpty()) {
+            response.setHeader("Access-Control-Allow-Origin", origin);
+            response.setHeader("Access-Control-Allow-Credentials", "true");
+            response.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, PATCH, OPTIONS");
+            response.setHeader("Access-Control-Allow-Headers", "*");
+        }
+        response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
+        response.setContentType("application/json");
+        response.setCharacterEncoding("UTF-8");
+        String safeCode = errorCode != null ? errorCode.replace("\"", "\\\"") : "UNAUTHORIZED";
+        String safeMsg = message != null ? message.replace("\"", "\\\"") : "Unauthorized";
+        response.getWriter().write(
+                "{\"success\":false,\"error\":\"" + safeCode.toLowerCase() + "\",\"errorCode\":\"" + safeCode + "\",\"message\":\"" + safeMsg + "\"}");
+        response.getWriter().flush();
+    }
     
     @Override
     protected void doFilterInternal(
@@ -132,9 +154,7 @@ public class JwtFilter extends OncePerRequestFilter {
                             var extSessionOpt = externalAppSessionRepository.findById(extSessionId);
                             if (extSessionOpt.isEmpty() || Boolean.TRUE.equals(extSessionOpt.get().getRevoked())) {
                                 log.warn("[AUTH DIAGNOSTIC] Path: {} | REJECTED: External session {} is revoked or removed", path, extSessionId);
-                                response.setStatus(HttpServletResponse.SC_UNAUTHORIZED);
-                                response.setContentType("application/json");
-                                response.getWriter().write("{\"error\": \"session_revoked\", \"message\": \"Your session has been revoked. Please log in again.\"}");
+                                writeUnauthorizedJson(request, response, "SESSION_REVOKED", "Your session has been revoked. Please log in again.");
                                 return;
                             }
                         } catch (Exception ex) {
@@ -154,9 +174,7 @@ public class JwtFilter extends OncePerRequestFilter {
 
                         if (!isTempToken && !hasActiveSessions) {
                             log.warn("[AUTH DIAGNOSTIC] Path: {} | REJECTED: User {} has no active sessions (0 active refresh tokens in DB)", path, jwtSubject);
-                            response.setStatus(401);
-                            response.setContentType("application/json");
-                            response.getWriter().write("{\"error\": \"Session invalidated\"}");
+                            writeUnauthorizedJson(request, response, "SESSION_INVALIDATED", "Session invalidated. Please login again.");
                             return;
                         }
 
@@ -178,18 +196,26 @@ public class JwtFilter extends OncePerRequestFilter {
                         log.info("[AUTH DIAGNOSTIC] Path: {} | ✓ Authentication SUCCESS for: {} with roles: {}", path, principal, authorities);
                     } else {
                         log.warn("[AUTH DIAGNOSTIC] Path: {} | REJECTED: Token validation failed in JwtUtil for subject: {}", path, jwtSubject);
+                        writeUnauthorizedJson(request, response, "TOKEN_INVALID", "Invalid access token");
+                        return;
                     }
                 } else {
                     log.error("[AUTH DIAGNOSTIC] Path: {} | REJECTED: User not found in database for identifier (subject): {}", path, jwtSubject);
+                    writeUnauthorizedJson(request, response, "TOKEN_INVALID", "User account not found");
+                    return;
                 }
             }
             
         } catch (io.jsonwebtoken.ExpiredJwtException e) {
-            log.error("[AUTH DIAGNOSTIC] Path: {} | REJECTED: Token EXPIRED at {}: {}", path, e.getClaims() != null ? e.getClaims().getExpiration() : "unknown", e.getMessage());
+            log.warn("[AUTH DIAGNOSTIC] Path: {} | REJECTED: Token EXPIRED at {}", path, e.getClaims() != null ? e.getClaims().getExpiration() : "unknown");
+            writeUnauthorizedJson(request, response, "TOKEN_EXPIRED", "Access token expired");
+            return;
         } catch (JwtException e) {
-            log.error("[AUTH DIAGNOSTIC] Path: {} | REJECTED: JWT error: {}", path, e.getMessage());
+            log.warn("[AUTH DIAGNOSTIC] Path: {} | REJECTED: JWT error: {}", path, e.getMessage());
+            writeUnauthorizedJson(request, response, "TOKEN_INVALID", "Invalid access token");
+            return;
         } catch (Exception e) {
-            log.error("[AUTH DIAGNOSTIC] Path: {} | REJECTED: Unexpected authentication error: {}", path, e.getMessage(), e);
+            log.error("[AUTH DIAGNOSTIC] Path: {} | REJECTED: Unexpected authentication error: {}", path, e.getMessage());
         }
         
         filterChain.doFilter(request, response);
