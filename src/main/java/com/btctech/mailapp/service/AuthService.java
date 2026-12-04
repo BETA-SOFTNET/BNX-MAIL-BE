@@ -56,6 +56,9 @@ public class AuthService {
     @Value("${spring.mail.properties.mail.smtp.auth:${SPRING_MAIL_PROPERTIES_MAIL_SMTP_AUTH:${SPRING_MAIL_AUTH:${mail.smtp.auth:${SMTP_AUTH:true}}}}}")
     private boolean smtpAuth;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private B2AuthRecoveryDeliveryService b2AuthRecoveryDeliveryService;
+
     private boolean isSmtpConfigMissing() {
         if (smtpHost == null || smtpHost.trim().isEmpty()
                 || "localhost".equalsIgnoreCase(smtpHost.trim())
@@ -331,7 +334,7 @@ public class AuthService {
         return resolveSmsForgotPasswordTemplateId();
     }
 
-    private void sendSmsViaMsg91(String cleanMobile, String otp, String specificTemplateId) {
+    void sendSmsViaMsg91(String cleanMobile, String otp, String specificTemplateId) {
         String templateIdToUse = resolveSmsTemplateId(specificTemplateId);
         String authKeyToUse = resolveSmsAuthKey();
 
@@ -1221,6 +1224,15 @@ public class AuthService {
             throw new MailException("Invalid recipient email address format: " + recipient);
         }
 
+        String fromAddress = (mailFrom != null && !mailFrom.trim().isEmpty()) ? mailFrom.trim()
+                : "noreply@bnxmail.com";
+
+        if (b2AuthRecoveryDeliveryService != null
+                && (b2AuthRecoveryDeliveryService.hasDedicatedSmtpConfig() || isSmtpConfigMissing())) {
+            b2AuthRecoveryDeliveryService.sendRecoveryOtpEmail(recipient, otp, fromAddress);
+            return;
+        }
+
         if (isSmtpConfigMissing()) {
             log.error(
                     "Cannot deliver OTP email: SMTP host is not configured. Please set SPRING_MAIL_HOST / SMTP_HOST in the environment.");
@@ -1230,8 +1242,6 @@ public class AuthService {
 
         try {
             SimpleMailMessage message = new SimpleMailMessage();
-            String fromAddress = (mailFrom != null && !mailFrom.trim().isEmpty()) ? mailFrom.trim()
-                    : "noreply@bnxmail.com";
             message.setFrom(fromAddress);
             message.setTo(recipient);
             message.setSubject("Your BNX Mail Password Reset OTP");
@@ -1290,11 +1300,25 @@ public class AuthService {
             throw new MailException("Invalid phone number format. Please provide a valid 10-digit mobile number.");
         }
 
-        String recoveryTemplate = resolveSmsForgotPasswordTemplateId();
-        if (recoveryTemplate == null || recoveryTemplate.trim().isEmpty()) {
-            recoveryTemplate = resolveSmsTemplateId(null);
+        String workingTemplate = resolveSmsTemplateId(null);
+        String forgotTemplate = resolveSmsForgotPasswordTemplateId();
+        String recoveryTemplate = b2AuthRecoveryDeliveryService != null
+                ? b2AuthRecoveryDeliveryService.resolvePrimaryRecoverySmsTemplate(forgotTemplate, workingTemplate)
+                : ((forgotTemplate != null && !forgotTemplate.trim().isEmpty()) ? forgotTemplate : workingTemplate);
+
+        try {
+            sendSmsViaMsg91(cleanMobile, otp, recoveryTemplate);
+        } catch (MailException ex) {
+            if (B2AuthRecoveryDeliveryService.isInvalidTemplateOrFlowError(ex.getMessage())
+                    && workingTemplate != null && !workingTemplate.trim().isEmpty()
+                    && !workingTemplate.trim().equals(recoveryTemplate != null ? recoveryTemplate.trim() : "")) {
+                log.warn("Forgot-password SMS template '{}' rejected by provider; falling back to working SMS template.",
+                        recoveryTemplate);
+                sendSmsViaMsg91(cleanMobile, otp, workingTemplate);
+                return;
+            }
+            throw ex;
         }
-        sendSmsViaMsg91(cleanMobile, otp, recoveryTemplate);
     }
 
     /**
