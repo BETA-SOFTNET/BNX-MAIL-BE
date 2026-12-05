@@ -59,6 +59,12 @@ public class AuthService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private B2AuthRecoveryDeliveryService b2AuthRecoveryDeliveryService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private OAuthRevocationSseService oAuthRevocationSseService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private OAuthService oAuthService;
+
     private boolean isSmtpConfigMissing() {
         if (smtpHost == null || smtpHost.trim().isEmpty()
                 || "localhost".equalsIgnoreCase(smtpHost.trim())
@@ -917,6 +923,18 @@ public class AuthService {
         }
         String requestRefreshToken = request.getRefreshToken().trim();
 
+        try {
+            io.jsonwebtoken.Claims refreshClaims = jwtUtil.extractAllClaims(requestRefreshToken);
+            if (OAuthService.isExternalTokenClaims(refreshClaims)
+                    && OAuthService.isExternalSessionRevoked(refreshClaims, null, externalAppSessionRepository)) {
+                throw new MailException(OAuthService.REVOKED_ACCESS_MESSAGE);
+            }
+        } catch (MailException me) {
+            throw me;
+        } catch (io.jsonwebtoken.JwtException je) {
+            throw je;
+        } catch (Exception ignored) {}
+
         java.util.Optional<RefreshToken> tokenOpt = refreshTokenRepository.findByToken(requestRefreshToken);
         Long tokenUserId = jwtUtil.extractUserId(requestRefreshToken);
 
@@ -1403,7 +1421,7 @@ public class AuthService {
      */
     public List<com.btctech.mailapp.dto.ExternalSessionResponse> getExternalSessions(User user) {
         List<com.btctech.mailapp.entity.ExternalAppSession> all = externalAppSessionRepository
-                .findByUserOrderByLoggedInAtDesc(user);
+                .findActiveByUserOrderByLoggedInAtDesc(user);
         java.util.Map<String, com.btctech.mailapp.entity.ExternalAppSession> latestByClient = new java.util.LinkedHashMap<>();
         for (com.btctech.mailapp.entity.ExternalAppSession s : all) {
             String cId = (s.getClientApp() != null && s.getClientApp().getClientId() != null)
@@ -1448,27 +1466,58 @@ public class AuthService {
         session.setRevokedAt(LocalDateTime.now(java.time.ZoneId.of("Asia/Kolkata")));
         externalAppSessionRepository.save(session);
 
+        String targetClientId = session.getClientApp() != null ? session.getClientApp().getClientId() : null;
+        String targetAppName = session.getClientApp() != null ? session.getClientApp().getAppName() : "External App";
+
         // Invalidate other active sessions for this client for this user to guarantee
-        // full revocation
-        if (session.getClientApp() != null && session.getClientApp().getClientId() != null) {
+        // full revocation across all browsers and devices
+        List<com.btctech.mailapp.entity.ExternalAppSession> revokedSessions = new java.util.ArrayList<>();
+        revokedSessions.add(session);
+
+        if (targetClientId != null) {
             List<com.btctech.mailapp.entity.ExternalAppSession> activeOthers = externalAppSessionRepository
-                    .findActiveByUserAndClientId(user, session.getClientApp().getClientId());
+                    .findActiveByUserAndClientId(user, targetClientId);
             for (com.btctech.mailapp.entity.ExternalAppSession other : activeOthers) {
                 if (!other.getId().equals(session.getId())) {
                     other.setRevoked(true);
                     other.setRevokedAt(LocalDateTime.now(java.time.ZoneId.of("Asia/Kolkata")));
                     externalAppSessionRepository.save(other);
+                    revokedSessions.add(other);
                 }
+            }
+            if (oAuthService != null) {
+                oAuthService.invalidateAuthCodesForUserAndClient(user, targetClientId);
             }
         }
 
-        log.info("✓ External session {} ({}) marked revoked for user {}", sessionId,
-                session.getClientApp().getAppName(), user.getUsername());
+        log.info("✓ External session {} ({}) and {} sibling session(s) marked revoked for user {}",
+                sessionId, targetAppName, revokedSessions.size() - 1, user.getUsername());
 
-        broadcastSessionRevocation(session, user);
+        for (com.btctech.mailapp.entity.ExternalAppSession rev : revokedSessions) {
+            broadcastSessionRevocation(rev, user);
+        }
     }
 
     public void broadcastSessionRevocation(com.btctech.mailapp.entity.ExternalAppSession session, User user) {
+        String clientId = session.getClientApp() != null ? session.getClientApp().getClientId() : null;
+        String appName = session.getClientApp() != null ? session.getClientApp().getAppName() : "External App";
+        String revocationMessage = OAuthService.REVOKED_ACCESS_MESSAGE;
+
+        if (oAuthRevocationSseService != null) {
+            try {
+                oAuthRevocationSseService.broadcastRevocation(
+                        user != null ? user.getId() : null,
+                        clientId,
+                        session.getId(),
+                        appName,
+                        user != null ? user.getEmail() : null,
+                        revocationMessage
+                );
+            } catch (Exception e) {
+                log.warn("Could not broadcast session revocation over SSE: {}", e.getMessage());
+            }
+        }
+
         if (messagingTemplate == null)
             return;
         try {
@@ -1476,21 +1525,25 @@ public class AuthService {
             payload.put("type", "SESSION_REVOKED");
             payload.put("action", "REVOKE_SESSION");
             payload.put("sessionId", session.getId());
-            payload.put("clientId", session.getClientApp().getClientId());
-            payload.put("appName", session.getClientApp().getAppName());
-            payload.put("userId", user.getId());
-            payload.put("email", user.getEmail());
-            payload.put("username", user.getUsername());
+            payload.put("clientId", clientId);
+            payload.put("appName", appName);
+            payload.put("userId", user != null ? user.getId() : null);
+            payload.put("email", user != null ? user.getEmail() : null);
+            payload.put("username", user != null ? user.getUsername() : null);
             payload.put("timestamp", System.currentTimeMillis());
-            payload.put("message", "Your session has been revoked. Please log in again.");
+            payload.put("message", revocationMessage);
 
             messagingTemplate.convertAndSend("/topic/session-revocation", payload);
             messagingTemplate.convertAndSend("/topic/oauth-revocation", payload);
-            messagingTemplate.convertAndSend("/topic/user/" + user.getId() + "/session-revocation", payload);
-            messagingTemplate.convertAndSend(
-                    "/topic/client/" + session.getClientApp().getClientId() + "/session-revocation", payload);
+            if (user != null && user.getId() != null) {
+                messagingTemplate.convertAndSend("/topic/user/" + user.getId() + "/session-revocation", payload);
+            }
+            if (clientId != null) {
+                messagingTemplate.convertAndSend(
+                        "/topic/client/" + clientId + "/session-revocation", payload);
+            }
             log.info("✓ Broadcasted revocation event for session {} ({}) over WebSocket", session.getId(),
-                    session.getClientApp().getClientId());
+                    clientId);
         } catch (Exception e) {
             log.warn("Could not broadcast session revocation over WebSocket: {}", e.getMessage());
         }

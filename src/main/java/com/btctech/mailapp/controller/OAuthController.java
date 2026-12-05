@@ -26,6 +26,9 @@ public class OAuthController {
     private final com.btctech.mailapp.service.AuthService authService;
     private final com.btctech.mailapp.service.UserService userService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.btctech.mailapp.service.OAuthRevocationSseService oAuthRevocationSseService;
+
     /**
      * Authenticated endpoint called by Auth UI after user logs in.
      * Returns an authorization code.
@@ -117,27 +120,85 @@ public class OAuthController {
         try {
             var claims = jwtUtil.extractAllClaims(token);
             String email = jwtUtil.extractEmail(token);
-            Object sessionIdObj = claims.get("session_id");
+            if (!Boolean.TRUE.equals(jwtUtil.validateToken(token, email))) {
+                return ResponseEntity.status(401).body(ApiResponse.error("Session token is invalid or expired"));
+            }
 
-            if (sessionIdObj != null) {
-                Long sessionId = Long.valueOf(sessionIdObj.toString());
-                var sessionOpt = externalAppSessionRepository.findById(sessionId);
-                if (sessionOpt.isEmpty() || Boolean.TRUE.equals(sessionOpt.get().getRevoked())) {
-                    log.warn("OAuth session {} is marked revoked or removed", sessionId);
-                    return ResponseEntity.status(401).body(ApiResponse.error("Your session has been revoked. Please log in again."));
-                }
+            if (oAuthService.isExternalSessionRevoked(claims)) {
+                log.warn("OAuth session {} is marked revoked or removed (client={})",
+                        claims.get("session_id"), claims.get("client_id"));
+                return ResponseEntity.status(401).body(ApiResponse.error(
+                        OAuthService.REVOKED_ACCESS_MESSAGE, "SESSION_REVOKED"));
             }
 
             Map<String, Object> data = new HashMap<>();
             data.put("active", true);
             data.put("email", email);
-            data.put("sessionId", sessionIdObj);
+            data.put("sessionId", claims.get("session_id"));
             data.put("clientId", claims.get("client_id"));
             data.put("appName", claims.get("app_name"));
             return ResponseEntity.ok(ApiResponse.success(data, "Session is active"));
         } catch (Exception e) {
             log.warn("Token check failed: {}", e.getMessage());
             return ResponseEntity.status(401).body(ApiResponse.error("Session token is invalid or expired"));
+        }
+    }
+
+    /**
+     * Real-time Server-Sent Events (SSE) stream for external OAuth session revocation.
+     */
+    @GetMapping(value = "/events", produces = org.springframework.http.MediaType.TEXT_EVENT_STREAM_VALUE)
+    public ResponseEntity<org.springframework.web.servlet.mvc.method.annotation.SseEmitter> streamSessionEvents(
+            @RequestParam(value = "token", required = false) String tokenParam,
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+
+        String token = null;
+        if (authHeader != null && authHeader.startsWith("Bearer ")) {
+            token = authHeader.substring(7).trim();
+        } else if (tokenParam != null && !tokenParam.trim().isEmpty()) {
+            token = tokenParam.trim();
+        }
+
+        if (token == null || token.isEmpty()) {
+            return ResponseEntity.status(401).build();
+        }
+
+        try {
+            var claims = jwtUtil.extractAllClaims(token);
+            String email = jwtUtil.extractEmail(token);
+            if (email == null || !Boolean.TRUE.equals(jwtUtil.validateToken(token, email))) {
+                return ResponseEntity.status(401).build();
+            }
+
+            Object uidObj = claims.get("userId");
+            Long userId = uidObj instanceof Number ? ((Number) uidObj).longValue() : null;
+            if (userId == null) {
+                var u = userService.getUserByEmailOrUsername(email);
+                if (u != null) {
+                    userId = u.getId();
+                }
+            }
+            String clientId = claims.get("client_id") != null ? claims.get("client_id").toString() : null;
+            String appName = claims.get("app_name") != null ? claims.get("app_name").toString() : null;
+            Long sessionId = null;
+            if (claims.get("session_id") != null) {
+                try {
+                    sessionId = Long.valueOf(claims.get("session_id").toString());
+                } catch (NumberFormatException ignored) {}
+            }
+
+            if (oAuthRevocationSseService == null) {
+                return ResponseEntity.status(503).build();
+            }
+
+            if (oAuthService.isExternalSessionRevoked(claims)) {
+                return ResponseEntity.ok(oAuthRevocationSseService.immediateRevokedEmitter(
+                        userId, clientId, sessionId, appName, email, OAuthService.REVOKED_ACCESS_MESSAGE));
+            }
+
+            return ResponseEntity.ok(oAuthRevocationSseService.subscribe(userId, clientId, sessionId, email));
+        } catch (Exception e) {
+            return ResponseEntity.status(401).build();
         }
     }
 
@@ -163,24 +224,24 @@ public class OAuthController {
         try {
             var claims = jwtUtil.extractAllClaims(token);
             String email = jwtUtil.extractEmail(token);
-            Object sessionIdObj = claims.get("session_id");
+            if (!Boolean.TRUE.equals(jwtUtil.validateToken(token, email))) {
+                result.put("active", false);
+                return ResponseEntity.ok(result);
+            }
 
-            if (sessionIdObj != null) {
-                Long sessionId = Long.valueOf(sessionIdObj.toString());
-                var sessionOpt = externalAppSessionRepository.findById(sessionId);
-                if (sessionOpt.isEmpty() || Boolean.TRUE.equals(sessionOpt.get().getRevoked())) {
-                    result.put("active", false);
-                    result.put("error", "session_revoked");
-                    result.put("message", "Your session has been revoked. Please log in again.");
-                    return ResponseEntity.ok(result);
-                }
+            if (oAuthService.isExternalSessionRevoked(claims)) {
+                result.put("active", false);
+                result.put("revoked", true);
+                result.put("error", "session_revoked");
+                result.put("message", OAuthService.REVOKED_ACCESS_MESSAGE);
+                return ResponseEntity.ok(result);
             }
 
             result.put("active", true);
             result.put("sub", email);
             result.put("client_id", claims.get("client_id"));
             result.put("app_name", claims.get("app_name"));
-            result.put("session_id", sessionIdObj);
+            result.put("session_id", claims.get("session_id"));
             result.put("exp", claims.getExpiration() != null ? claims.getExpiration().getTime() / 1000 : null);
             return ResponseEntity.ok(result);
         } catch (Exception e) {
@@ -220,10 +281,7 @@ public class OAuthController {
             var sessionOpt = externalAppSessionRepository.findById(sessionId);
             if (sessionOpt.isPresent()) {
                 var s = sessionOpt.get();
-                s.setRevoked(true);
-                s.setRevokedAt(java.time.LocalDateTime.now(java.time.ZoneId.of("Asia/Kolkata")));
-                externalAppSessionRepository.save(s);
-                authService.broadcastSessionRevocation(s, s.getUser());
+                authService.revokeExternalSession(s.getId(), s.getUser());
                 log.info("✓ Revoked token/session {} via /api/oauth/revoke", sessionId);
             }
         }
@@ -236,34 +294,41 @@ public class OAuthController {
      */
     @GetMapping("/userinfo")
     public ResponseEntity<ApiResponse<Map<String, Object>>> userInfo(
-            @RequestHeader("Authorization") String authHeader) {
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
 
-        String token = authHeader.substring(7);
-        try {
-            var claims = jwtUtil.extractAllClaims(token);
-            Object sessionIdObj = claims.get("session_id");
-            if (sessionIdObj != null) {
-                Long sessionId = Long.valueOf(sessionIdObj.toString());
-                var sessionOpt = externalAppSessionRepository.findById(sessionId);
-                if (sessionOpt.isEmpty() || Boolean.TRUE.equals(sessionOpt.get().getRevoked())) {
-                    log.warn("OAuth session {} is marked revoked or removed on /userinfo", sessionId);
-                    return ResponseEntity.status(401).body(ApiResponse.error("Your session has been revoked. Please log in again."));
-                }
-            }
-        } catch (Exception ignored) {}
-
-        String email = jwtUtil.extractEmail(token);
-        var user = userService.getUserByEmailOrUsername(email);
-        if (user == null) {
-            return ResponseEntity.status(401).body(ApiResponse.error("User not found"));
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            return ResponseEntity.status(401).body(ApiResponse.error("Missing or invalid authorization token"));
         }
 
-        Map<String, Object> data = new HashMap<>();
-        data.put("sub", user.getEmail());
-        data.put("email", user.getEmail());
-        data.put("username", user.getUsername());
-        data.put("firstName", user.getFirstName());
-        data.put("lastName", user.getLastName());
-        return ResponseEntity.ok(ApiResponse.success(data, "User info retrieved"));
+        String token = authHeader.substring(7).trim();
+        try {
+            var claims = jwtUtil.extractAllClaims(token);
+            String email = jwtUtil.extractEmail(token);
+            if (email == null || !Boolean.TRUE.equals(jwtUtil.validateToken(token, email))) {
+                return ResponseEntity.status(401).body(ApiResponse.error("Invalid or expired token"));
+            }
+
+            if (oAuthService.isExternalSessionRevoked(claims)) {
+                log.warn("OAuth session {} is marked revoked or removed on /userinfo", claims.get("session_id"));
+                return ResponseEntity.status(401).body(ApiResponse.error(
+                        OAuthService.REVOKED_ACCESS_MESSAGE, "SESSION_REVOKED"));
+            }
+
+            var user = userService.getUserByEmailOrUsername(email);
+            if (user == null || Boolean.FALSE.equals(user.getActive())) {
+                return ResponseEntity.status(401).body(ApiResponse.error("User not found"));
+            }
+
+            Map<String, Object> data = new HashMap<>();
+            data.put("userId", user.getId());
+            data.put("sub", user.getEmail());
+            data.put("email", user.getEmail());
+            data.put("username", user.getUsername());
+            data.put("firstName", user.getFirstName());
+            data.put("lastName", user.getLastName());
+            return ResponseEntity.ok(ApiResponse.success(data, "User info retrieved"));
+        } catch (Exception e) {
+            return ResponseEntity.status(401).body(ApiResponse.error("Invalid or expired token"));
+        }
     }
 }

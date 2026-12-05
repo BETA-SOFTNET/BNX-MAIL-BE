@@ -22,6 +22,9 @@ public class OAuthService {
     private final com.btctech.mailapp.repository.ExternalAppSessionRepository externalAppSessionRepository;
     private final JwtUtil jwtUtil;
 
+    public static final String REVOKED_ACCESS_MESSAGE =
+            "Your application access has been revoked. Please sign in again to continue.";
+
     // In-memory store for authorization codes (code -> data)
     // In production, use Redis or Database with expiration
     private final Map<String, AuthCodeData> codeStore = new ConcurrentHashMap<>();
@@ -119,8 +122,11 @@ public class OAuthService {
         // 3. Remove code after single use
         codeStore.remove(code);
 
-        // 4. Generate a new long-lived token for the client app with the app name included in the token payload
+        // 4. Generate a token for the client app carrying user, client, session, and JTI metadata
         Map<String, Object> claims = new java.util.HashMap<>();
+        if (user.getId() != null) {
+            claims.put("userId", user.getId());
+        }
         claims.put("app_name", client.getAppName());
         claims.put("client_id", client.getClientId());
         claims.put("session_id", session.getId());
@@ -247,6 +253,120 @@ public class OAuthService {
         int h = uri.indexOf('#');
         if (h != -1) uri = uri.substring(0, h);
         return uri.trim();
+    }
+
+    public void invalidateAuthCodesForUserAndClient(com.btctech.mailapp.entity.User user, String clientId) {
+        if (user == null || clientId == null || clientId.trim().isEmpty()) {
+            return;
+        }
+        String normEmail = user.getEmail() != null ? user.getEmail().trim().toLowerCase() : "";
+        String normUsername = user.getUsername() != null ? user.getUsername().trim().toLowerCase() : "";
+        codeStore.entrySet().removeIf(entry -> {
+            AuthCodeData data = entry.getValue();
+            if (data == null || !clientId.equals(data.clientId())) {
+                return false;
+            }
+            String codeIdentity = data.email() != null ? data.email().trim().toLowerCase() : "";
+            return (!normEmail.isEmpty() && normEmail.equals(codeIdentity))
+                    || (!normUsername.isEmpty() && normUsername.equals(codeIdentity));
+        });
+    }
+
+    public boolean isExternalSessionRevoked(io.jsonwebtoken.Claims claims) {
+        if (claims == null || !isExternalTokenClaims(claims)) {
+            return false;
+        }
+        com.btctech.mailapp.entity.User resolvedUser = resolveUserFromClaims(claims);
+        return isExternalSessionRevoked(claims, resolvedUser, externalAppSessionRepository);
+    }
+
+    private com.btctech.mailapp.entity.User resolveUserFromClaims(io.jsonwebtoken.Claims claims) {
+        Object uidObj = claims.get("userId");
+        if (uidObj instanceof Number) {
+            var byId = userRepository.findById(((Number) uidObj).longValue());
+            if (byId.isPresent()) {
+                return byId.get();
+            }
+        }
+        String subject = claims.getSubject();
+        if (subject != null && !subject.trim().isEmpty()) {
+            String clean = subject.trim();
+            return userRepository.findByEmail(clean)
+                    .or(() -> userRepository.findByUsername(clean))
+                    .orElse(null);
+        }
+        return null;
+    }
+
+    public static boolean isExternalTokenClaims(io.jsonwebtoken.Claims claims) {
+        if (claims == null) {
+            return false;
+        }
+        return claims.get("session_id") != null
+                || claims.get("client_id") != null
+                || "oauth_access_token".equals(claims.get("token_type"));
+    }
+
+    public static boolean isExternalSessionRevoked(
+            io.jsonwebtoken.Claims claims,
+            com.btctech.mailapp.entity.User resolvedUser,
+            com.btctech.mailapp.repository.ExternalAppSessionRepository sessionRepo) {
+        if (claims == null || !isExternalTokenClaims(claims)) {
+            return false;
+        }
+        if (sessionRepo == null) {
+            return true;
+        }
+
+        Object uidObj = claims.get("userId");
+        Long tokenUserId = uidObj instanceof Number ? ((Number) uidObj).longValue() : null;
+        Object clientObj = claims.get("client_id");
+        String tokenClientId = clientObj != null ? clientObj.toString().trim() : null;
+        Object sessionIdObj = claims.get("session_id");
+
+        if (sessionIdObj != null) {
+            try {
+                Long extSessionId = Long.valueOf(sessionIdObj.toString());
+                var extSessionOpt = sessionRepo.findById(extSessionId);
+                if (extSessionOpt.isEmpty() || Boolean.TRUE.equals(extSessionOpt.get().getRevoked())) {
+                    return true;
+                }
+                var extSession = extSessionOpt.get();
+                if (tokenUserId != null && extSession.getUser() != null
+                        && !tokenUserId.equals(extSession.getUser().getId())) {
+                    return true;
+                }
+                if (resolvedUser != null && resolvedUser.getId() != null && extSession.getUser() != null
+                        && !resolvedUser.getId().equals(extSession.getUser().getId())) {
+                    return true;
+                }
+                if (tokenClientId != null && !tokenClientId.isEmpty() && extSession.getClientApp() != null
+                        && extSession.getClientApp().getClientId() != null
+                        && !tokenClientId.equals(extSession.getClientApp().getClientId())) {
+                    return true;
+                }
+            } catch (Exception ex) {
+                return true;
+            }
+        }
+
+        Object jtiObj = claims.get("jti");
+        if (jtiObj != null) {
+            var byJti = sessionRepo.findByTokenJti(jtiObj.toString());
+            if (byJti.isPresent() && Boolean.TRUE.equals(byJti.get().getRevoked())) {
+                return true;
+            }
+        }
+
+        if (sessionIdObj == null && tokenClientId != null && !tokenClientId.isEmpty()) {
+            if (resolvedUser == null) {
+                return true;
+            }
+            var activeForClient = sessionRepo.findActiveByUserAndClientId(resolvedUser, tokenClientId);
+            return activeForClient == null || activeForClient.isEmpty();
+        }
+
+        return false;
     }
 
     private static record AuthCodeData(String clientId, String email, long expiry) {}

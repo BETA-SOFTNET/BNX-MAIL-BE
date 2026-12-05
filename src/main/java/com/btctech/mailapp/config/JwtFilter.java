@@ -145,21 +145,15 @@ public class JwtFilter extends OncePerRequestFilter {
                         }
                     }
 
-                    Object sessionIdObj = claims.get("session_id");
-                    boolean isExternalToken = sessionIdObj != null || "oauth_access_token".equals(claims.get("token_type"));
+                    boolean isExternalToken = com.btctech.mailapp.service.OAuthService.isExternalTokenClaims(claims);
 
-                    if (sessionIdObj != null) {
-                        try {
-                            Long extSessionId = Long.valueOf(sessionIdObj.toString());
-                            var extSessionOpt = externalAppSessionRepository.findById(extSessionId);
-                            if (extSessionOpt.isEmpty() || Boolean.TRUE.equals(extSessionOpt.get().getRevoked())) {
-                                log.warn("[AUTH DIAGNOSTIC] Path: {} | REJECTED: External session {} is revoked or removed", path, extSessionId);
-                                writeUnauthorizedJson(request, response, "SESSION_REVOKED", "Your session has been revoked. Please log in again.");
-                                return;
-                            }
-                        } catch (Exception ex) {
-                            log.warn("[AUTH DIAGNOSTIC] Path: {} | Error verifying external app session ID: {}", path, ex.getMessage());
-                        }
+                    if (isExternalToken && com.btctech.mailapp.service.OAuthService.isExternalSessionRevoked(
+                            claims, user, externalAppSessionRepository)) {
+                        log.warn("[AUTH DIAGNOSTIC] Path: {} | REJECTED: External session is revoked or unauthorized (user={}, client={})",
+                                path, user.getId(), claims.get("client_id"));
+                        writeUnauthorizedJson(request, response, "SESSION_REVOKED",
+                                com.btctech.mailapp.service.OAuthService.REVOKED_ACCESS_MESSAGE);
+                        return;
                     }
 
                     if (Boolean.TRUE.equals(jwtUtil.validateToken(jwt, jwtSubject))) {

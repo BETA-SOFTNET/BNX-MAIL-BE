@@ -29,6 +29,9 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
 
     private final JwtUtil jwtUtil;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.btctech.mailapp.repository.ExternalAppSessionRepository externalAppSessionRepository;
+
     private static final String[] ALLOWED_ORIGIN_PATTERNS = {
         "https://www.bnxmail.com",
         "https://bnxmail.com",
@@ -125,7 +128,16 @@ public class WebSocketConfig implements WebSocketMessageBrokerConfigurer {
                         if (authHeader != null && !authHeader.isEmpty()) {
                             try {
                                 String email = jwtUtil.extractEmail(authHeader);
+                                io.jsonwebtoken.Claims claims = jwtUtil.extractAllClaims(authHeader);
                                 if (email != null && Boolean.TRUE.equals(jwtUtil.validateToken(authHeader, email))) {
+                                    if (com.btctech.mailapp.service.OAuthService.isExternalTokenClaims(claims)
+                                            && externalAppSessionRepository != null
+                                            && com.btctech.mailapp.service.OAuthService.isExternalSessionRevoked(
+                                                    claims, null, externalAppSessionRepository)) {
+                                        log.warn("✗ WebSocket STOMP rejected: Revoked external OAuth session for {}", email);
+                                        throw new org.springframework.messaging.simp.stomp.StompConversionException(
+                                                "Unauthorized: " + com.btctech.mailapp.service.OAuthService.REVOKED_ACCESS_MESSAGE);
+                                    }
                                     UsernamePasswordAuthenticationToken auth =
                                             new UsernamePasswordAuthenticationToken(
                                                     email,
