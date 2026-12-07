@@ -314,7 +314,16 @@ public class OAuthController {
                         OAuthService.REVOKED_ACCESS_MESSAGE, "SESSION_REVOKED"));
             }
 
-            var user = userService.getUserByEmailOrUsername(email);
+            Long tokenUserId = jwtUtil.extractUserId(token);
+            com.btctech.mailapp.entity.User user;
+            try {
+                user = userService.resolveUserFromClaims(tokenUserId, email);
+            } catch (Exception ignored) {
+                user = userService.getUserByEmailOrUsername(email);
+            }
+            if (user == null) {
+                user = userService.getUserByEmailOrUsername(email);
+            }
             if (user == null || Boolean.FALSE.equals(user.getActive())) {
                 return ResponseEntity.status(401).body(ApiResponse.error("User not found"));
             }

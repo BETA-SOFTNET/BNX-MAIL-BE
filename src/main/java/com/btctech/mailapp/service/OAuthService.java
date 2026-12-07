@@ -21,6 +21,12 @@ public class OAuthService {
     private final com.btctech.mailapp.repository.UserRepository userRepository;
     private final com.btctech.mailapp.repository.ExternalAppSessionRepository externalAppSessionRepository;
     private final JwtUtil jwtUtil;
+    private com.btctech.mailapp.repository.MailAccountRepository mailAccountRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    public void setMailAccountRepository(com.btctech.mailapp.repository.MailAccountRepository mailAccountRepository) {
+        this.mailAccountRepository = mailAccountRepository;
+    }
 
     public static final String REVOKED_ACCESS_MESSAGE =
             "Your application access has been revoked. Please sign in again to continue.";
@@ -70,10 +76,9 @@ public class OAuthService {
             throw new RuntimeException("Code was not issued to this client");
         }
 
-        // 1. Get User
-        com.btctech.mailapp.entity.User user = userRepository.findByEmail(data.email)
-                .orElseGet(() -> userRepository.findByUsername(data.email)
-                        .orElseThrow(() -> new RuntimeException("User not found")));
+        // 1. Get User (supports primary email, username, and secondary mailbox aliases)
+        String cleanIdentifier = data.email != null ? data.email.trim() : "";
+        com.btctech.mailapp.entity.User user = resolveUserByIdentifier(cleanIdentifier);
 
         // 2. Record SSO Session
         String location = null;
@@ -280,6 +285,25 @@ public class OAuthService {
         return isExternalSessionRevoked(claims, resolvedUser, externalAppSessionRepository);
     }
 
+    private com.btctech.mailapp.entity.User resolveUserByIdentifier(String identifier) {
+        if (identifier == null || identifier.trim().isEmpty()) {
+            throw new RuntimeException("User not found");
+        }
+        String clean = identifier.trim();
+        return userRepository.findByEmail(clean)
+                .or(() -> userRepository.findByUsername(clean))
+                .or(() -> {
+                    if (mailAccountRepository == null) {
+                        return java.util.Optional.empty();
+                    }
+                    return mailAccountRepository.findByEmail(clean)
+                            .flatMap(ma -> ma.getUserId() != null
+                                    ? userRepository.findById(ma.getUserId())
+                                    : java.util.Optional.empty());
+                })
+                .orElseThrow(() -> new RuntimeException("User not found"));
+    }
+
     private com.btctech.mailapp.entity.User resolveUserFromClaims(io.jsonwebtoken.Claims claims) {
         Object uidObj = claims.get("userId");
         if (uidObj instanceof Number) {
@@ -293,6 +317,12 @@ public class OAuthService {
             String clean = subject.trim();
             return userRepository.findByEmail(clean)
                     .or(() -> userRepository.findByUsername(clean))
+                    .or(() -> mailAccountRepository != null
+                            ? mailAccountRepository.findByEmail(clean)
+                                    .flatMap(ma -> ma.getUserId() != null
+                                            ? userRepository.findById(ma.getUserId())
+                                            : java.util.Optional.empty())
+                            : java.util.Optional.empty())
                     .orElse(null);
         }
         return null;
@@ -346,6 +376,7 @@ public class OAuthService {
                     return true;
                 }
             } catch (Exception ex) {
+                log.warn("Failed to verify external session {}: {}", sessionIdObj, ex.getMessage());
                 return true;
             }
         }

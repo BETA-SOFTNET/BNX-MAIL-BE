@@ -50,6 +50,7 @@ class ExternalSessionRevocationTest {
     private User testUser;
     private ClientApp bitToolClient;
     private ClientApp betaWebsiteClient;
+    private MailAccountRepository mailAccountRepository;
 
     @BeforeEach
     void setUp() {
@@ -68,6 +69,8 @@ class ExternalSessionRevocationTest {
         sseService = spy(new OAuthRevocationSseService());
 
         oAuthService = new OAuthService(clientAppRepository, userRepository, externalAppSessionRepository, jwtUtil);
+        mailAccountRepository = mock(MailAccountRepository.class);
+        oAuthService.setMailAccountRepository(mailAccountRepository);
 
         authService = new AuthService(
                 refreshTokenRepository,
@@ -274,5 +277,69 @@ class ExternalSessionRevocationTest {
         TokenRefreshRequest validRefreshReq = new TokenRefreshRequest();
         validRefreshReq.setRefreshToken(primaryRefresh);
         assertNotNull(authService.refreshToken(validRefreshReq).getAccessToken());
+    }
+
+    @Test
+    @DisplayName("Fresh beta_website OAuth exchange succeeds on /api/users/me even after prior revocation and supports mailbox alias")
+    void testFreshBetaWebsiteSsoSucceedsAfterPriorRevocationAndAlias() throws Exception {
+        // Prior revoked Beta Website session in DB
+        ExternalAppSession priorRevoked = ExternalAppSession.builder()
+                .id(31L).user(testUser).clientApp(betaWebsiteClient).revoked(true).tokenJti("jti-beta-old").build();
+        when(externalAppSessionRepository.findById(31L)).thenReturn(Optional.of(priorRevoked));
+        when(externalAppSessionRepository.findByTokenJti("jti-beta-old")).thenReturn(Optional.of(priorRevoked));
+
+        // Alias email maps to testUser via MailAccountRepository + UserService
+        String aliasEmail = "alice.alias@bnxmail.com";
+        com.btctech.mailapp.entity.MailAccount aliasMailbox = new com.btctech.mailapp.entity.MailAccount();
+        aliasMailbox.setId(77L);
+        aliasMailbox.setEmail(aliasEmail);
+        aliasMailbox.setUserId(testUser.getId());
+        aliasMailbox.setIsPrimary(false);
+        when(userRepository.findByEmail(aliasEmail)).thenReturn(Optional.empty());
+        when(userRepository.findByUsername(aliasEmail)).thenReturn(Optional.empty());
+        when(mailAccountRepository.findByEmail(aliasEmail)).thenReturn(Optional.of(aliasMailbox));
+        when(userRepository.findById(testUser.getId())).thenReturn(Optional.of(testUser));
+        when(userService.resolveUserFromClaims(eq(501L), eq(aliasEmail))).thenReturn(testUser);
+
+        // New fresh OAuth session saved on token exchange
+        when(externalAppSessionRepository.save(any(ExternalAppSession.class))).thenAnswer(inv -> {
+            ExternalAppSession s = inv.getArgument(0);
+            s.setId(32L);
+            return s;
+        });
+
+        when(clientAppRepository.findByClientId("beta_website")).thenReturn(Optional.of(betaWebsiteClient));
+
+        String code = oAuthService.generateAuthorizationCode("beta_website", "https://beta-softnet.com/auth", aliasEmail);
+        String freshToken = oAuthService.exchangeCodeForToken(
+                code, "beta_website", "beta-secret", "127.0.0.1", "Chrome");
+
+        var freshClaims = jwtUtil.extractAllClaims(freshToken);
+        String freshJti = String.valueOf(freshClaims.get("jti"));
+        ExternalAppSession freshSession = ExternalAppSession.builder()
+                .id(32L).user(testUser).clientApp(betaWebsiteClient).revoked(false).tokenJti(freshJti).build();
+        when(externalAppSessionRepository.findById(32L)).thenReturn(Optional.of(freshSession));
+        when(externalAppSessionRepository.findByTokenJti(freshJti)).thenReturn(Optional.of(freshSession));
+
+        // Prior revoked Beta Website token still fails with SESSION_REVOKED
+        String staleRevokedToken = issueOAuthToken(priorRevoked);
+        MockHttpServletRequest staleReq = new MockHttpServletRequest("GET", "/api/users/me");
+        staleReq.addHeader("Authorization", "Bearer " + staleRevokedToken);
+        MockHttpServletResponse staleRes = new MockHttpServletResponse();
+        FilterChain staleChain = mock(FilterChain.class);
+        jwtFilter.doFilter(staleReq, staleRes, staleChain);
+        assertEquals(401, staleRes.getStatus());
+        assertTrue(staleRes.getContentAsString().contains("SESSION_REVOKED"));
+        verifyNoInteractions(staleChain);
+
+        // Fresh token passes JwtFilter on GET /api/users/me
+        SecurityContextHolder.clearContext();
+        MockHttpServletRequest freshReq = new MockHttpServletRequest("GET", "/api/users/me");
+        freshReq.addHeader("Authorization", "Bearer " + freshToken);
+        MockHttpServletResponse freshRes = new MockHttpServletResponse();
+        FilterChain freshChain = mock(FilterChain.class);
+        jwtFilter.doFilter(freshReq, freshRes, freshChain);
+        assertEquals(200, freshRes.getStatus());
+        verify(freshChain, times(1)).doFilter(freshReq, freshRes);
     }
 }
