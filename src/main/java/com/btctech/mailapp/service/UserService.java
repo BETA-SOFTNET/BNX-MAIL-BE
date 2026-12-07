@@ -38,6 +38,9 @@ public class UserService {
     private final Map<String, RegistrationStrategy> registrationStrategies;
     private final SessionService sessionService;
 
+    @Autowired(required = false)
+    private MobileAccountLimitService mobileAccountLimitService;
+
     @Autowired
     public UserService(UserRepository userRepository,
             PasswordEncoder passwordEncoder,
@@ -282,6 +285,12 @@ public class UserService {
         RegistrationStrategy strategy = registrationStrategies.get(request.getMode().toUpperCase());
         if (strategy == null) {
             throw new MailException("Unsupported registration mode: " + request.getMode());
+        }
+
+        if (mobileAccountLimitService != null) {
+            boolean isPrimaryRequest = "BUSINESS".equalsIgnoreCase(request.getMode())
+                    && "primary".equalsIgnoreCase(request.getBusinessFlow());
+            mobileAccountLimitService.validateRegistrationAllowed(request.getPhoneNumber(), isPrimaryRequest);
         }
 
         return strategy.register(request);

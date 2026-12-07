@@ -72,6 +72,7 @@ public class BusinessRegistrationStrategy implements RegistrationStrategy {
         user.setLastName(request.getOwnerLastName());
         user.setPhoneNumber(request.getPhoneNumber());
         user.setAccountType(AccountType.BUSINESS);
+        user.setIsPrimary("primary".equalsIgnoreCase(request.getBusinessFlow()));
         user.setOrganization(org);
         user.setRole("ORG_ADMIN");
         user.setApproved(true);

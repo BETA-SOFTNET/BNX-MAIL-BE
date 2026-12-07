@@ -8,6 +8,7 @@ import com.btctech.mailapp.entity.User;
 import com.btctech.mailapp.repository.UserRepository;
 import com.btctech.mailapp.config.JwtUtil;
 import com.btctech.mailapp.service.MailboxService;
+import com.btctech.mailapp.service.MobileAccountLimitService;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -28,6 +29,7 @@ public class SubIdController {
     private final PasswordEncoder passwordEncoder;
     private final JwtUtil jwtUtil;
     private final MailboxService mailboxService;
+    private final MobileAccountLimitService mobileAccountLimitService;
 
     @PostMapping("/create")
     public ResponseEntity<ApiResponse<Map<String, Object>>> createSubId(
@@ -55,11 +57,14 @@ public class SubIdController {
                 return ResponseEntity.badRequest().body(ApiResponse.error("Sub-ID already exists"));
             }
 
+            mobileAccountLimitService.validateSubIdCreationAllowed(parent);
+
             User subId = new User();
             subId.setUsername(subUsername);
             subId.setPassword(passwordEncoder.encode(request.getPassword()));
             subId.setFirstName(request.getFirstName());
             subId.setLastName(request.getLastName());
+            subId.setPhoneNumber(parent.getPhoneNumber());
             subId.setParent(parent);
             subId.setIsSubId(true);
             

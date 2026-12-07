@@ -65,6 +65,9 @@ public class AuthService {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private OAuthService oAuthService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private MobileAccountLimitService mobileAccountLimitService;
+
     private boolean isSmtpConfigMissing() {
         if (smtpHost == null || smtpHost.trim().isEmpty()
                 || "localhost".equalsIgnoreCase(smtpHost.trim())
@@ -439,6 +442,10 @@ public class AuthService {
         String cleanMobile = normalizeMobileNumber(mobileNumber);
         if (cleanMobile.length() < 10) {
             throw new MailException("Invalid phone number format. Please provide a valid 10-digit mobile number.");
+        }
+
+        if (mobileAccountLimitService != null) {
+            mobileAccountLimitService.validateOtpSendAllowed(cleanMobile);
         }
 
         // Enforce 60-second cooldown per mobile number
@@ -1316,6 +1323,10 @@ public class AuthService {
         String cleanMobile = normalizeMobileNumber(mobileNumber);
         if (cleanMobile.length() < 10) {
             throw new MailException("Invalid phone number format. Please provide a valid 10-digit mobile number.");
+        }
+
+        if (mobileAccountLimitService != null) {
+            mobileAccountLimitService.validateOtpSendAllowed(cleanMobile);
         }
 
         String workingTemplate = resolveSmsTemplateId(null);
