@@ -177,7 +177,9 @@ public class SecurityConfig {
             "http://localhost:3000",
             "http://localhost:5173",
             "http://localhost:[*]",
-            "http://127.0.0.1:[*]"
+            "https://localhost:[*]",
+            "http://127.0.0.1:[*]",
+            "https://127.0.0.1:[*]"
         ));
 
         configuration.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"));
