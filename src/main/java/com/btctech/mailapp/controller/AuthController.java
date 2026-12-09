@@ -333,6 +333,9 @@ public class AuthController {
             try {
                 claims.put("ep", sessionService.encrypt(request.getPassword()));
                 claims.put("purpose", "2fa_challenge");
+                if (user.getId() != null) {
+                    claims.put("userId", user.getId());
+                }
             } catch (Exception e) {
                 log.error("Failed to encrypt password for 2FA token: {}", e.getMessage());
                 return ResponseEntity.internalServerError()
@@ -437,20 +440,31 @@ public class AuthController {
         }
 
         String subject = null;
+        io.jsonwebtoken.Claims challengeClaims = null;
         try {
-            subject = jwtUtil.extractEmail(tempToken);
+            challengeClaims = jwtUtil.extractAllClaims(tempToken);
+            subject = challengeClaims.getSubject();
+            if (subject == null || !Boolean.TRUE.equals(jwtUtil.validateToken(tempToken, subject))) {
+                return ResponseEntity.status(401).body(ApiResponse.error("Invalid or expired 2FA session"));
+            }
         } catch (Exception e) {
             return ResponseEntity.status(401).body(ApiResponse.error("Invalid or expired 2FA session"));
         }
 
-        if (subject == null || !subject.startsWith("2fa_")) {
+        Object purpose = challengeClaims != null ? challengeClaims.get("purpose") : null;
+        if (subject == null || !subject.startsWith("2fa_")
+                || (purpose != null && !"2fa_challenge".equals(purpose.toString()))) {
             return ResponseEntity.status(401).body(ApiResponse.error("Invalid 2FA challenge token"));
         }
 
-        String email = subject.replace("2fa_", "");
-        User user = userService.getUserByEmailOrUsername(email);
+        String email = subject.substring(4);
+        Long challengeUserId = jwtUtil.extractUserId(tempToken);
+        User user = userService.resolveUserFromClaims(challengeUserId, email);
         if (user == null) {
             return ResponseEntity.status(404).body(ApiResponse.error("User not found"));
+        }
+        if (Boolean.FALSE.equals(user.getActive())) {
+            return ResponseEntity.status(403).body(ApiResponse.error("Account suspended"));
         }
 
         // Verify either 6-digit TOTP code or single-use recovery code
@@ -847,17 +861,27 @@ public class AuthController {
         }
 
         try {
-            String subject = jwtUtil.extractEmail(tempToken);
-            String email = subject.startsWith("2fa_") ? subject.substring(4) : subject;
+            io.jsonwebtoken.Claims claims = jwtUtil.extractAllClaims(tempToken);
+            String subject = claims.getSubject();
+            if (subject == null || !subject.startsWith("2fa_")
+                    || !Boolean.TRUE.equals(jwtUtil.validateToken(tempToken, subject))) {
+                return ResponseEntity.status(401).body(ApiResponse.error("Invalid or expired 2FA session"));
+            }
+            String email = subject.substring(4);
+            Long challengeUserId = jwtUtil.extractUserId(tempToken);
+            User user = userService.resolveUserFromClaims(challengeUserId, email);
+            String authoritativeIdentifier = (user != null && user.getEmail() != null && !user.getEmail().isBlank())
+                    ? user.getEmail()
+                    : email;
 
             // Re-use SendOtpRequest DTO logic
             com.btctech.mailapp.dto.SendOtpRequest otpRequest = new com.btctech.mailapp.dto.SendOtpRequest();
-            otpRequest.setIdentifier(email);
+            otpRequest.setIdentifier(authoritativeIdentifier);
             otpRequest.setMethod("EMAIL");
 
             authService.sendRecoveryOtp(otpRequest);
 
-            log.info("✓ 2FA recovery OTP sent to {}", email);
+            log.info("✓ 2FA recovery OTP sent to {}", authoritativeIdentifier);
             return ResponseEntity.ok(ApiResponse.success(null, "Recovery code sent to your email"));
 
         } catch (Exception e) {
@@ -883,15 +907,27 @@ public class AuthController {
         }
 
         try {
-            String subject = jwtUtil.extractEmail(tempToken);
-            String email = subject.startsWith("2fa_") ? subject.substring(4) : subject;
+            io.jsonwebtoken.Claims claims = jwtUtil.extractAllClaims(tempToken);
+            String subject = claims.getSubject();
+            if (subject == null || !subject.startsWith("2fa_")
+                    || !Boolean.TRUE.equals(jwtUtil.validateToken(tempToken, subject))) {
+                return ResponseEntity.status(401).body(ApiResponse.error("Invalid or expired 2FA session"));
+            }
+            String email = subject.substring(4);
+            Long challengeUserId = jwtUtil.extractUserId(tempToken);
+            User user = userService.resolveUserFromClaims(challengeUserId, email);
+            String authoritativeIdentifier = (user != null && user.getEmail() != null && !user.getEmail().isBlank())
+                    ? user.getEmail()
+                    : email;
 
             // 1. Verify OTP
-            authService.verifyOtp(email, otp);
-            authService.consumeOtp(email, otp);
+            authService.verifyOtp(authoritativeIdentifier, otp);
+            authService.consumeOtp(authoritativeIdentifier, otp);
 
-            // 2. OTP is valid! Proceed with login (Bypass 2FA)
-            User user = userService.getUserByEmailOrUsername(email);
+            // 2. OTP is valid! Proceed with login for exact challenged user (Bypass 2FA)
+            if (user == null || Boolean.FALSE.equals(user.getActive())) {
+                return ResponseEntity.status(403).body(ApiResponse.error("Account suspended or unavailable"));
+            }
 
             // Safely resolve primary mailbox account
             List<MailAccount> userMailboxes = mailboxService.getUserEmails(user.getId());
