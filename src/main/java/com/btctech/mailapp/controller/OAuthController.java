@@ -29,17 +29,73 @@ public class OAuthController {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.btctech.mailapp.service.OAuthRevocationSseService oAuthRevocationSseService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.btctech.mailapp.repository.RefreshTokenRepository refreshTokenRepository;
+
     /**
      * Authenticated endpoint called by Auth UI after user logs in.
-     * Returns an authorization code.
+     * Validates the user's active session/token and issues a single-use authorization code.
      */
     @PostMapping("/authorize")
     public ResponseEntity<ApiResponse<Map<String, String>>> authorize(
-            @RequestHeader("Authorization") String authHeader,
+            @RequestHeader(value = "Authorization", required = false) String authHeader,
             @Valid @RequestBody OAuthAuthorizeRequest request) {
 
-        String token = authHeader.substring(7);
-        String email = jwtUtil.extractEmail(token);
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            return ResponseEntity.status(401).body(ApiResponse.error("Missing or invalid authorization token"));
+        }
+
+        String token = authHeader.substring(7).trim();
+        if (token.isEmpty()) {
+            return ResponseEntity.status(401).body(ApiResponse.error("Missing or invalid authorization token"));
+        }
+
+        String email;
+        io.jsonwebtoken.Claims claims;
+        try {
+            claims = jwtUtil.extractAllClaims(token);
+            email = jwtUtil.extractEmail(token);
+            if (email == null || email.isBlank() || email.trim().toLowerCase().startsWith("temp_")
+                    || !Boolean.TRUE.equals(jwtUtil.validateToken(token, email))) {
+                return ResponseEntity.status(401).body(ApiResponse.error("Session token is invalid or expired"));
+            }
+        } catch (io.jsonwebtoken.ExpiredJwtException ex) {
+            return ResponseEntity.status(401).body(ApiResponse.error("Session token is invalid or expired"));
+        } catch (Exception ex) {
+            return ResponseEntity.status(401).body(ApiResponse.error("Session token is invalid or expired"));
+        }
+
+        if (oAuthService.isExternalSessionRevoked(claims)) {
+            log.warn("Rejected /api/oauth/authorize for revoked external session {} (client={})",
+                    claims.get("session_id"), claims.get("client_id"));
+            return ResponseEntity.status(401).body(ApiResponse.error(
+                    OAuthService.REVOKED_ACCESS_MESSAGE, "SESSION_REVOKED"));
+        }
+
+        Long tokenUserId = jwtUtil.extractUserId(token);
+        com.btctech.mailapp.entity.User user;
+        try {
+            user = userService.resolveUserFromClaims(tokenUserId, email.trim());
+        } catch (Exception ignored) {
+            user = userService.getUserByEmailOrUsername(email.trim());
+        }
+        if (user == null) {
+            user = userService.getUserByEmailOrUsername(email.trim());
+        }
+        if (user == null) {
+            return ResponseEntity.status(401).body(ApiResponse.error("User account not found"));
+        }
+        if (Boolean.FALSE.equals(user.getActive())) {
+            return ResponseEntity.status(403).body(ApiResponse.error("Account suspended"));
+        }
+
+        if (refreshTokenRepository != null && !OAuthService.isExternalTokenClaims(claims)) {
+            var activeSessions = refreshTokenRepository.findAllByUserAndRevokedFalse(user);
+            if (activeSessions == null || activeSessions.isEmpty()) {
+                return ResponseEntity.status(401).body(ApiResponse.error(
+                        "Session invalidated. Please login again.", "SESSION_INVALIDATED"));
+            }
+        }
 
         log.info("Generating auth code for client: {} and user: {}, redirectUri: {}",
                 request.getClientId(), email, request.getRedirectUri());
@@ -48,7 +104,8 @@ public class OAuthController {
             String code = oAuthService.generateAuthorizationCode(
                     request.getClientId(),
                     request.getRedirectUri(),
-                    email
+                    email.trim(),
+                    request.getState()
             );
 
             Map<String, String> data = new HashMap<>();

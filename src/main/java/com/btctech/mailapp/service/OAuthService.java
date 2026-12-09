@@ -36,8 +36,16 @@ public class OAuthService {
     private final Map<String, AuthCodeData> codeStore = new ConcurrentHashMap<>();
 
     public String generateAuthorizationCode(String clientId, String redirectUri, String email) {
+        return generateAuthorizationCode(clientId, redirectUri, email, null);
+    }
+
+    public String generateAuthorizationCode(String clientId, String redirectUri, String email, String state) {
         ClientApp client = clientAppRepository.findByClientId(clientId)
                 .orElseThrow(() -> new RuntimeException("Invalid client_id"));
+
+        if (state != null && containsControlChars(state)) {
+            throw new IllegalArgumentException("Invalid OAuth state parameter");
+        }
 
         String configuredUri = client.getRedirectUri();
         boolean match = isRedirectUriMatch(configuredUri, redirectUri);
@@ -48,20 +56,33 @@ public class OAuthService {
             throw new RuntimeException("Invalid redirect_uri: " + redirectUri);
         }
 
+        com.btctech.mailapp.entity.User user = resolveUserByIdentifier(email);
+        if (Boolean.FALSE.equals(user.getActive())) {
+            throw new IllegalStateException("Account suspended");
+        }
+
         String code = UUID.randomUUID().toString();
-        codeStore.put(code, new AuthCodeData(clientId, email, System.currentTimeMillis() + 300000)); // 5 mins expiry
+        codeStore.put(code, new AuthCodeData(
+                clientId,
+                email != null ? email.trim() : "",
+                redirectUri != null ? redirectUri.trim() : "",
+                state,
+                System.currentTimeMillis() + 300000)); // 5 mins expiry
         return code;
     }
 
     @org.springframework.transaction.annotation.Transactional
     public String exchangeCodeForToken(String code, String clientId, String clientSecret, String ipAddress, String userAgent) {
-        AuthCodeData data = codeStore.get(code);
+        if (code == null || code.trim().isEmpty()) {
+            throw new RuntimeException("Invalid or expired authorization code");
+        }
+
+        AuthCodeData data = codeStore.remove(code);
         if (data == null) {
             throw new RuntimeException("Invalid or expired authorization code");
         }
 
         if (System.currentTimeMillis() > data.expiry) {
-            codeStore.remove(code);
             throw new RuntimeException("Authorization code expired");
         }
 
@@ -79,6 +100,9 @@ public class OAuthService {
         // 1. Get User (supports primary email, username, and secondary mailbox aliases)
         String cleanIdentifier = data.email != null ? data.email.trim() : "";
         com.btctech.mailapp.entity.User user = resolveUserByIdentifier(cleanIdentifier);
+        if (Boolean.FALSE.equals(user.getActive())) {
+            throw new IllegalStateException("Account suspended");
+        }
 
         // 2. Record SSO Session
         String location = null;
@@ -124,7 +148,7 @@ public class OAuthService {
                 .build();
         session = externalAppSessionRepository.save(session);
 
-        // 3. Remove code after single use
+        // 3. Remove code after single use (already removed atomically above; ensure absent)
         codeStore.remove(code);
 
         // 4. Generate a token for the client app carrying user, client, session, and JTI metadata
@@ -168,14 +192,10 @@ public class OAuthService {
             return false;
         }
 
-        // 1. URL-decode if incoming contains percent-encoded characters
-        String cleanIncoming = incomingUri.trim();
-        try {
-            if (cleanIncoming.contains("%3A") || cleanIncoming.contains("%3a") ||
-                cleanIncoming.contains("%2F") || cleanIncoming.contains("%2f")) {
-                cleanIncoming = java.net.URLDecoder.decode(cleanIncoming, java.nio.charset.StandardCharsets.UTF_8);
-            }
-        } catch (Exception ignored) {}
+        java.net.URI incomingParsed = parseAndValidateIncomingUri(incomingUri);
+        if (incomingParsed == null) {
+            return false;
+        }
 
         List<String> configuredList = java.util.Arrays.stream(configuredUri.split(","))
                 .map(String::trim)
@@ -183,81 +203,143 @@ public class OAuthService {
                 .collect(java.util.stream.Collectors.toList());
 
         for (String conf : configuredList) {
-            if (matchSingleUri(conf, cleanIncoming) || matchSingleUri(conf, incomingUri.trim())) {
+            if (matchSingleUri(conf, incomingParsed)) {
                 return true;
             }
         }
         return false;
     }
 
-    private boolean matchSingleUri(String conf, String incoming) {
-        if (conf == null || incoming == null) return false;
+    private java.net.URI parseAndValidateIncomingUri(String incomingUri) {
+        String candidate = incomingUri != null ? incomingUri.trim() : "";
+        if (candidate.isEmpty() || hasUnsafeRedirectCharacters(candidate)) {
+            return null;
+        }
 
-        // Exact match
-        if (conf.equalsIgnoreCase(incoming)) return true;
+        if (!candidate.matches("(?i)^https?://.*") && candidate.contains("%")) {
+            try {
+                String decoded = java.net.URLDecoder.decode(candidate, java.nio.charset.StandardCharsets.UTF_8);
+                if (decoded.trim().matches("(?i)^https?://.*")) {
+                    candidate = decoded.trim();
+                }
+            } catch (Exception ex) {
+                return null;
+            }
+        }
 
-        // Trailing slash stripped match
-        String confNoSlash = stripSlash(conf);
-        String incNoSlash = stripSlash(incoming);
-        if (confNoSlash.equalsIgnoreCase(incNoSlash)) return true;
+        if (hasUnsafeRedirectCharacters(candidate) || !candidate.matches("(?i)^https?://.*")) {
+            return null;
+        }
 
-        // Query params and hash fragment stripped match
-        String confNoQuery = stripQueryAndFragment(confNoSlash);
-        String incNoQuery = stripQueryAndFragment(incNoSlash);
-        if (confNoQuery.equalsIgnoreCase(incNoQuery)) return true;
-
-        // Protocol-agnostic match (http vs https)
-        String confNoProto = confNoQuery.replaceFirst("(?i)^https?://", "");
-        String incNoProto = incNoQuery.replaceFirst("(?i)^https?://", "");
-        if (confNoProto.equalsIgnoreCase(incNoProto)) return true;
-
-        // www-agnostic match
-        String confNoWww = confNoProto.replaceFirst("(?i)^www\\.", "");
-        String incNoWww = incNoProto.replaceFirst("(?i)^www\\.", "");
-        if (confNoWww.equalsIgnoreCase(incNoWww)) return true;
-
-        // Origin / Host match with flexible path
         try {
-            java.net.URI confUri = java.net.URI.create(conf.matches("(?i)^https?://.*") ? conf : "http://" + conf);
-            java.net.URI incUri = java.net.URI.create(incoming.matches("(?i)^https?://.*") ? incoming : "http://" + incoming);
+            java.net.URI uri = java.net.URI.create(candidate);
+            String scheme = uri.getScheme();
+            String host = uri.getHost();
+            if (scheme == null || (!"http".equalsIgnoreCase(scheme) && !"https".equalsIgnoreCase(scheme))) {
+                return null;
+            }
+            if (host == null || host.isBlank() || host.contains("*")) {
+                return null;
+            }
+            if (uri.getRawUserInfo() != null || uri.getRawFragment() != null) {
+                return null;
+            }
+            String path = uri.getPath();
+            if (path != null) {
+                for (String segment : path.split("/")) {
+                    if ("..".equals(segment) || ".".equals(segment)) {
+                        return null;
+                    }
+                }
+            }
+            return uri;
+        } catch (Exception ex) {
+            return null;
+        }
+    }
+
+    private boolean hasUnsafeRedirectCharacters(String uri) {
+        if (uri.contains("*") || uri.contains("\\") || uri.contains("#")) {
+            return true;
+        }
+        for (int i = 0; i < uri.length(); i++) {
+            char ch = uri.charAt(i);
+            if (Character.isWhitespace(ch) || Character.isISOControl(ch)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean containsControlChars(String value) {
+        for (int i = 0; i < value.length(); i++) {
+            if (Character.isISOControl(value.charAt(i))) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private boolean matchSingleUri(String conf, java.net.URI incUri) {
+        if (conf == null || conf.isBlank() || incUri == null || conf.contains("*")) {
+            return false;
+        }
+
+        try {
+            String confCandidate = conf.trim();
+            java.net.URI confUri = java.net.URI.create(
+                    confCandidate.matches("(?i)^https?://.*") ? confCandidate : "https://" + confCandidate);
+
+            String confScheme = confUri.getScheme();
+            String incScheme = incUri.getScheme();
+            if (confScheme == null || incScheme == null || !confScheme.equalsIgnoreCase(incScheme)) {
+                return false;
+            }
+
+            if (effectivePort(confUri) != effectivePort(incUri)) {
+                return false;
+            }
 
             String confHost = confUri.getHost();
             String incHost = incUri.getHost();
-            if (confHost != null && incHost != null) {
-                String cHostNorm = confHost.replaceFirst("(?i)^www\\.", "");
-                String iHostNorm = incHost.replaceFirst("(?i)^www\\.", "");
-                if (cHostNorm.equalsIgnoreCase(iHostNorm)) {
-                    String cPath = confUri.getPath() != null ? stripSlash(confUri.getPath()) : "";
-                    String iPath = incUri.getPath() != null ? stripSlash(incUri.getPath()) : "";
+            if (confHost == null || incHost == null) {
+                return false;
+            }
 
-                    if (cPath.isEmpty() || cPath.equalsIgnoreCase(iPath)) {
-                        return true;
-                    }
-                    if (cPath.equalsIgnoreCase("/auth") && (iPath.isEmpty() || iPath.equalsIgnoreCase("/auth") || iPath.startsWith("/auth/"))) {
-                        return true;
-                    }
-                    if (iPath.equalsIgnoreCase("/auth") && (cPath.isEmpty() || cPath.equalsIgnoreCase("/auth") || cPath.startsWith("/auth/"))) {
-                        return true;
-                    }
-                }
+            String cHostNorm = confHost.replaceFirst("(?i)^www\\.", "");
+            String iHostNorm = incHost.replaceFirst("(?i)^www\\.", "");
+            if (!cHostNorm.equalsIgnoreCase(iHostNorm)) {
+                return false;
+            }
+
+            String cPath = confUri.getPath() != null ? stripSlash(confUri.getPath()) : "";
+            String iPath = incUri.getPath() != null ? stripSlash(incUri.getPath()) : "";
+
+            if (cPath.isEmpty() || cPath.equalsIgnoreCase(iPath)) {
+                return true;
+            }
+            if (cPath.equalsIgnoreCase("/auth") && (iPath.isEmpty() || iPath.equalsIgnoreCase("/auth") || iPath.startsWith("/auth/"))) {
+                return true;
+            }
+            if (iPath.equalsIgnoreCase("/auth") && (cPath.isEmpty() || cPath.equalsIgnoreCase("/auth") || cPath.startsWith("/auth/"))) {
+                return true;
             }
         } catch (Exception ignored) {}
 
         return false;
     }
 
+    private int effectivePort(java.net.URI uri) {
+        int port = uri.getPort();
+        if (port != -1) {
+            return port;
+        }
+        return "https".equalsIgnoreCase(uri.getScheme()) ? 443 : 80;
+    }
+
     private String stripSlash(String uri) {
         if (uri == null) return "";
         return uri.trim().replaceAll("/+$", "");
-    }
-
-    private String stripQueryAndFragment(String uri) {
-        if (uri == null) return "";
-        int q = uri.indexOf('?');
-        if (q != -1) uri = uri.substring(0, q);
-        int h = uri.indexOf('#');
-        if (h != -1) uri = uri.substring(0, h);
-        return uri.trim();
     }
 
     public void invalidateAuthCodesForUserAndClient(com.btctech.mailapp.entity.User user, String clientId) {
@@ -400,5 +482,5 @@ public class OAuthService {
         return false;
     }
 
-    private static record AuthCodeData(String clientId, String email, long expiry) {}
+    private static record AuthCodeData(String clientId, String email, String redirectUri, String state, long expiry) {}
 }
