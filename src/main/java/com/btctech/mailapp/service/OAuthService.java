@@ -90,8 +90,11 @@ public class OAuthService {
         }
         validateAccountEligibility(client, user);
 
+        String resolvedSubject = resolveTokenSubject(user);
         String canonicalEmail = resolveCanonicalEmail(user);
-        String storedIdentifier = !canonicalEmail.isEmpty() ? canonicalEmail : (email != null ? email.trim() : "");
+        String storedIdentifier = !resolvedSubject.isEmpty()
+                ? resolvedSubject
+                : (!canonicalEmail.isEmpty() ? canonicalEmail : (email != null ? email.trim() : ""));
 
         String code = UUID.randomUUID().toString();
         codeStore.put(code, new AuthCodeData(
@@ -197,7 +200,7 @@ public class OAuthService {
 
         // 4. Generate a token for the client app carrying verified user, profile, client, and session metadata
         Map<String, Object> profile = buildUserProfileData(user);
-        String canonicalEmail = String.valueOf(profile.get("email"));
+        String canonicalEmail = profile.get("email") != null ? String.valueOf(profile.get("email")) : "";
         Map<String, Object> claims = new java.util.HashMap<>();
         if (user.getId() != null) {
             claims.put("userId", user.getId());
@@ -248,7 +251,10 @@ public class OAuthService {
             }
         }
         
-        String tokenSubject = !canonicalEmail.isEmpty() ? canonicalEmail : cleanIdentifier;
+        String resolvedSubject = resolveTokenSubject(user);
+        String tokenSubject = !resolvedSubject.isEmpty()
+                ? resolvedSubject
+                : (!canonicalEmail.isEmpty() ? canonicalEmail : cleanIdentifier);
         String accessToken = jwtUtil.generateTokenWithClaims(claims, tokenSubject);
         long expiresIn = 3600L;
         try {
@@ -341,7 +347,7 @@ public class OAuthService {
         return data;
     }
 
-    private String resolveCanonicalEmail(com.btctech.mailapp.entity.User user) {
+    private String resolveTokenSubject(com.btctech.mailapp.entity.User user) {
         if (user == null) {
             return "";
         }
@@ -363,10 +369,17 @@ public class OAuthService {
             return user.getEmail().trim().toLowerCase(java.util.Locale.ROOT);
         }
         if (user.getUsername() != null && !user.getUsername().isBlank()) {
-            String uname = user.getUsername().trim().toLowerCase(java.util.Locale.ROOT);
-            return uname.contains("@") ? uname : uname + "@bnxmail.com";
+            return user.getUsername().trim().toLowerCase(java.util.Locale.ROOT);
         }
         return "";
+    }
+
+    private String resolveCanonicalEmail(com.btctech.mailapp.entity.User user) {
+        String ownedIdentifier = resolveTokenSubject(user);
+        if (ownedIdentifier.isEmpty()) {
+            return "";
+        }
+        return ownedIdentifier.contains("@") ? ownedIdentifier : ownedIdentifier + "@bnxmail.com";
     }
 
     private com.btctech.mailapp.entity.User resolveUserByIdOrIdentifier(Long userId, String identifier) {
