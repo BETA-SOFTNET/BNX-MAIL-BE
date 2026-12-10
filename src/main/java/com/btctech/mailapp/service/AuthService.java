@@ -923,14 +923,32 @@ public class AuthService {
         log.info("✓ Session {} revoked for user {}", sessionId, user.getUsername());
     }
 
-    private record RefreshTxResult(
-            LoginResponseData response,
-            Long userId,
-            Long primaryMailAccountId,
-            String password,
-            String accessToken,
-            String username,
-            String primaryEmail) {}
+    private static final class RefreshTxResult {
+        private final LoginResponseData response;
+        private final Long userId;
+        private final Long primaryMailAccountId;
+        private final String password;
+        private final String accessToken;
+        private final String username;
+        private final String primaryEmail;
+
+        private RefreshTxResult(
+                LoginResponseData response,
+                Long userId,
+                Long primaryMailAccountId,
+                String password,
+                String accessToken,
+                String username,
+                String primaryEmail) {
+            this.response = response;
+            this.userId = userId;
+            this.primaryMailAccountId = primaryMailAccountId;
+            this.password = password;
+            this.accessToken = accessToken;
+            this.username = username;
+            this.primaryEmail = primaryEmail;
+        }
+    }
 
     /**
      * Rotate or refresh access token using refresh token.
@@ -957,21 +975,21 @@ public class AuthService {
         RefreshTxResult txResult = executeInRefreshTransaction(
                 () -> executeRefreshCore(requestRefreshToken, tokenUserId, claimSubject));
 
-        if (txResult.password() != null && txResult.primaryMailAccountId() != null && txResult.userId() != null) {
+        if (txResult.password != null && txResult.primaryMailAccountId != null && txResult.userId != null) {
             try {
                 sessionService.createSession(
-                        txResult.userId(),
-                        txResult.primaryMailAccountId(),
-                        txResult.password(),
-                        txResult.accessToken());
+                        txResult.userId,
+                        txResult.primaryMailAccountId,
+                        txResult.password,
+                        txResult.accessToken);
                 log.info("✓ Migrated session to new access token for user: {} (account: {})",
-                        txResult.username(), txResult.primaryEmail());
+                        txResult.username, txResult.primaryEmail);
             } catch (Exception e) {
                 log.warn("⚠ Could not migrate password session during token refresh: {}", e.getMessage());
             }
         }
 
-        return txResult.response();
+        return txResult.response;
     }
 
     private <T> T executeInRefreshTransaction(java.util.function.Supplier<T> work) {
