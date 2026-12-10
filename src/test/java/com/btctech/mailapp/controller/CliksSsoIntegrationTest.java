@@ -634,4 +634,168 @@ class CliksSsoIntegrationTest {
         long tokenElapsedMs = (System.nanoTime() - tokenStartNs) / 1_000_000L;
         assertTrue(tokenElapsedMs < 1500, "POST /api/oauth/token must not block on GeoIP lookup (took " + tokenElapsedMs + " ms)");
     }
+
+    @Test
+    @DisplayName("External Gmail accounts resolve independently A -> B -> A and reject identity mismatches")
+    void testExternalGmailAccountSwitchingAndIdentityMismatchRejection() throws Exception {
+        User gmailA = new User();
+        gmailA.setId(301L);
+        gmailA.setUsername("gmail_a");
+        gmailA.setEmail("extaccount.a@gmail.com");
+        gmailA.setFirstName("Ext");
+        gmailA.setLastName("One");
+        gmailA.setAccountType(AccountType.PUBLIC);
+        gmailA.setActive(true);
+        gmailA.setRole("USER");
+        usersById.put(301L, gmailA);
+        refreshTokensById.put(301L, RefreshToken.builder().id(301L).user(gmailA).revoked(false)
+                .expiryDate(Instant.now().plusSeconds(3600)).build());
+
+        User gmailB = new User();
+        gmailB.setId(302L);
+        gmailB.setUsername("gmail_b");
+        gmailB.setEmail("extaccount.b@gmail.com");
+        gmailB.setFirstName("Ext");
+        gmailB.setLastName("Two");
+        gmailB.setAccountType(AccountType.PUBLIC);
+        gmailB.setActive(true);
+        gmailB.setRole("USER");
+        usersById.put(302L, gmailB);
+        refreshTokensById.put(302L, RefreshToken.builder().id(302L).user(gmailB).revoked(false)
+                .expiryDate(Instant.now().plusSeconds(3600)).build());
+
+        String loginJwtA = jwtUtil.generateTokenForUser(gmailA, gmailA.getEmail());
+        String loginJwtB = jwtUtil.generateTokenForUser(gmailB, gmailB.getEmail());
+
+        // Mismatched expectedEmail is rejected with 409 ACCOUNT_MISMATCH
+        mockMvc.perform(post("/api/oauth/authorize")
+                        .header("Authorization", "Bearer " + loginJwtA)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "clientId", "cliks-app",
+                                "redirectUri", "https://cliks.beta-softnet.com/auth",
+                                "state", "mismatch-email",
+                                "expectedUserId", 301L,
+                                "expectedEmail", "extaccount.b@gmail.com"
+                        ))))
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.errorCode").value("ACCOUNT_MISMATCH"));
+
+        // Mismatched JWT (userId 301 claiming subject of 302) is rejected cleanly (never silently resolved to 302)
+        Map<String, Object> forgedClaims = new HashMap<>();
+        forgedClaims.put("userId", 301L);
+        String forgedToken = jwtUtil.generateTokenWithClaims(forgedClaims, "extaccount.b@gmail.com");
+        mockMvc.perform(get("/api/oauth/userinfo").header("Authorization", "Bearer " + forgedToken))
+                .andExpect(status().isUnauthorized());
+
+        // 1. Account A login -> /oauth/token + /oauth/userinfo + /users/me return only Account A
+        String codeA1 = objectMapper.readTree(mockMvc.perform(post("/api/oauth/authorize")
+                        .header("Authorization", "Bearer " + loginJwtA)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "clientId", "cliks-app",
+                                "redirectUri", "https://cliks.beta-softnet.com/auth",
+                                "state", "tx-gmail-a1",
+                                "expectedUserId", 301L,
+                                "expectedEmail", "extaccount.a@gmail.com"
+                        ))))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).path("data").path("code").asText();
+
+        String oauthTokenA1 = objectMapper.readTree(mockMvc.perform(post("/api/oauth/token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "grantType", "authorization_code",
+                                "code", codeA1,
+                                "clientId", "cliks-app",
+                                "clientSecret", "secure-cliks-secret-2026"
+                        ))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.user.userId").value(301))
+                .andExpect(jsonPath("$.data.user.email").value("extaccount.a@gmail.com"))
+                .andExpect(jsonPath("$.data.user.username").value("gmail_a"))
+                .andReturn().getResponse().getContentAsString()).path("data").path("access_token").asText();
+
+        mockMvc.perform(get("/api/oauth/userinfo").header("Authorization", "Bearer " + oauthTokenA1))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.userId").value(301))
+                .andExpect(jsonPath("$.data.email").value("extaccount.a@gmail.com"));
+
+        // 2. Account B switch -> /oauth/token + /oauth/userinfo + /users/me return only Account B
+        String codeB = objectMapper.readTree(mockMvc.perform(post("/api/oauth/authorize")
+                        .header("Authorization", "Bearer " + loginJwtB)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "clientId", "cliks-app",
+                                "redirectUri", "https://cliks.beta-softnet.com/auth",
+                                "state", "tx-gmail-b",
+                                "expectedUserId", 302L,
+                                "expectedEmail", "extaccount.b@gmail.com"
+                        ))))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).path("data").path("code").asText();
+
+        String oauthTokenB = objectMapper.readTree(mockMvc.perform(post("/api/oauth/token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "grantType", "authorization_code",
+                                "code", codeB,
+                                "clientId", "cliks-app",
+                                "clientSecret", "secure-cliks-secret-2026"
+                        ))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.user.userId").value(302))
+                .andExpect(jsonPath("$.data.user.email").value("extaccount.b@gmail.com"))
+                .andExpect(jsonPath("$.data.user.username").value("gmail_b"))
+                .andReturn().getResponse().getContentAsString()).path("data").path("access_token").asText();
+
+        mockMvc.perform(get("/api/oauth/userinfo").header("Authorization", "Bearer " + oauthTokenB))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.userId").value(302))
+                .andExpect(jsonPath("$.data.email").value("extaccount.b@gmail.com"));
+
+        mockMvc.perform(get("/api/users/me").header("Authorization", "Bearer " + oauthTokenB))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.userId").value(302))
+                .andExpect(jsonPath("$.data.email").value("extaccount.b@gmail.com"));
+
+        // 3. Switch back to Account A -> returns only Account A
+        String codeA2 = objectMapper.readTree(mockMvc.perform(post("/api/oauth/authorize")
+                        .header("Authorization", "Bearer " + loginJwtA)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "clientId", "cliks-app",
+                                "redirectUri", "https://cliks.beta-softnet.com/auth",
+                                "state", "tx-gmail-a2",
+                                "expectedUserId", 301L,
+                                "expectedEmail", "extaccount.a@gmail.com"
+                        ))))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).path("data").path("code").asText();
+
+        String oauthTokenA2 = objectMapper.readTree(mockMvc.perform(post("/api/oauth/token")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "grantType", "authorization_code",
+                                "code", codeA2,
+                                "clientId", "cliks-app",
+                                "clientSecret", "secure-cliks-secret-2026"
+                        ))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.user.userId").value(301))
+                .andExpect(jsonPath("$.data.user.email").value("extaccount.a@gmail.com"))
+                .andReturn().getResponse().getContentAsString()).path("data").path("access_token").asText();
+
+        mockMvc.perform(get("/api/oauth/userinfo").header("Authorization", "Bearer " + oauthTokenA2))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.userId").value(301))
+                .andExpect(jsonPath("$.data.email").value("extaccount.a@gmail.com"));
+
+        assertTrue(extSessionsById.values().stream()
+                .anyMatch(s -> s.getUser() != null && Long.valueOf(301L).equals(s.getUser().getId())
+                        && "cliks-app".equals(s.getClientApp().getClientId())));
+        assertTrue(extSessionsById.values().stream()
+                .anyMatch(s -> s.getUser() != null && Long.valueOf(302L).equals(s.getUser().getId())
+                        && "cliks-app".equals(s.getClientApp().getClientId())));
+    }
 }

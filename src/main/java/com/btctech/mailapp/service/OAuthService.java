@@ -536,9 +536,38 @@ public class OAuthService {
                 return false;
             }
             String codeIdentity = data.email() != null ? data.email().trim().toLowerCase() : "";
-            return (!normEmail.isEmpty() && normEmail.equals(codeIdentity))
+            boolean sameUserId = data.userId() != null && user.getId() != null && user.getId().equals(data.userId());
+            return sameUserId
+                    || (!normEmail.isEmpty() && normEmail.equals(codeIdentity))
                     || (!normUsername.isEmpty() && normUsername.equals(codeIdentity));
         });
+    }
+
+    public boolean doesUserOwnIdentifier(com.btctech.mailapp.entity.User user, String identifier) {
+        if (user == null || identifier == null || identifier.trim().isEmpty()) {
+            return false;
+        }
+        String clean = identifier.trim().toLowerCase(java.util.Locale.ROOT);
+        if (user.getEmail() != null && user.getEmail().trim().equalsIgnoreCase(clean)) {
+            return true;
+        }
+        if (user.getUsername() != null && user.getUsername().trim().equalsIgnoreCase(clean)) {
+            return true;
+        }
+        if (user.getRecoveryEmail() != null && user.getRecoveryEmail().trim().equalsIgnoreCase(clean)) {
+            return true;
+        }
+        if (mailAccountRepository != null && user.getId() != null) {
+            List<com.btctech.mailapp.entity.MailAccount> boxes = mailAccountRepository.findByUserId(user.getId());
+            if (boxes != null) {
+                for (var box : boxes) {
+                    if (box != null && box.getEmail() != null && box.getEmail().trim().equalsIgnoreCase(clean)) {
+                        return true;
+                    }
+                }
+            }
+        }
+        return false;
     }
 
     public boolean isExternalSessionRevoked(io.jsonwebtoken.Claims claims) {
@@ -554,7 +583,9 @@ public class OAuthService {
             throw new RuntimeException("User not found");
         }
         String clean = identifier.trim();
-        return userRepository.findByEmail(clean)
+        return userRepository.findFirstByEmailIgnoreCase(clean)
+                .or(() -> userRepository.findByUsernameIgnoreCase(clean))
+                .or(() -> userRepository.findByEmail(clean))
                 .or(() -> userRepository.findByUsername(clean))
                 .or(() -> {
                     if (mailAccountRepository == null) {
@@ -579,7 +610,9 @@ public class OAuthService {
         String subject = claims.getSubject();
         if (subject != null && !subject.trim().isEmpty()) {
             String clean = subject.trim();
-            return userRepository.findByEmail(clean)
+            return userRepository.findFirstByEmailIgnoreCase(clean)
+                    .or(() -> userRepository.findByUsernameIgnoreCase(clean))
+                    .or(() -> userRepository.findByEmail(clean))
                     .or(() -> userRepository.findByUsername(clean))
                     .or(() -> mailAccountRepository != null
                             ? mailAccountRepository.findByEmail(clean)

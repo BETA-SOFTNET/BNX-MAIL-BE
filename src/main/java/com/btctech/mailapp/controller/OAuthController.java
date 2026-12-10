@@ -84,12 +84,10 @@ public class OAuthController {
         Long tokenUserId = jwtUtil.extractUserId(token);
         com.btctech.mailapp.entity.User user;
         try {
-            user = userService.resolveUserFromClaims(tokenUserId, email.trim());
-        } catch (Exception ignored) {
-            user = userService.getUserByEmailOrUsername(email.trim());
-        }
-        if (user == null) {
-            user = userService.getUserByEmailOrUsername(email.trim());
+            user = resolveVerifiedUser(tokenUserId, email);
+        } catch (Exception ex) {
+            log.warn("Rejected /api/oauth/authorize: token identity verification failed ({})", ex.getMessage());
+            return ResponseEntity.status(401).body(ApiResponse.error("Session token identity mismatch"));
         }
         if (user == null) {
             return ResponseEntity.status(401).body(ApiResponse.error("User account not found"));
@@ -102,6 +100,15 @@ public class OAuthController {
                 && !request.getExpectedUserId().equals(user.getId())) {
             log.warn("Rejected /api/oauth/authorize: token userId {} does not match expectedUserId {}",
                     user.getId(), request.getExpectedUserId());
+            return ResponseEntity.status(409).body(ApiResponse.error(
+                    "Selected account does not match the active session. Please select the account again.",
+                    "ACCOUNT_MISMATCH"));
+        }
+
+        if (request.getExpectedEmail() != null && !request.getExpectedEmail().trim().isEmpty()
+                && !oAuthService.doesUserOwnIdentifier(user, request.getExpectedEmail())) {
+            log.warn("Rejected /api/oauth/authorize: token userId {} does not own expectedEmail {}",
+                    user.getId(), request.getExpectedEmail().trim());
             return ResponseEntity.status(409).body(ApiResponse.error(
                     "Selected account does not match the active session. Please select the account again.",
                     "ACCOUNT_MISMATCH"));
@@ -404,15 +411,7 @@ public class OAuthController {
             }
 
             Long tokenUserId = jwtUtil.extractUserId(token);
-            com.btctech.mailapp.entity.User user;
-            try {
-                user = userService.resolveUserFromClaims(tokenUserId, email);
-            } catch (Exception ignored) {
-                user = userService.getUserByEmailOrUsername(email);
-            }
-            if (user == null) {
-                user = userService.getUserByEmailOrUsername(email);
-            }
+            com.btctech.mailapp.entity.User user = resolveVerifiedUser(tokenUserId, email);
             if (user == null || Boolean.FALSE.equals(user.getActive())) {
                 return ResponseEntity.status(401).body(ApiResponse.error("User not found"));
             }
@@ -422,5 +421,16 @@ public class OAuthController {
         } catch (Exception e) {
             return ResponseEntity.status(401).body(ApiResponse.error("Invalid or expired token"));
         }
+    }
+
+    private com.btctech.mailapp.entity.User resolveVerifiedUser(Long tokenUserId, String subject) {
+        String cleanSubject = subject != null ? subject.trim() : "";
+        if (tokenUserId != null) {
+            return userService.resolveUserFromClaims(tokenUserId, cleanSubject);
+        }
+        if (cleanSubject.isEmpty()) {
+            return null;
+        }
+        return userService.getUserByEmailOrUsername(cleanSubject);
     }
 }
