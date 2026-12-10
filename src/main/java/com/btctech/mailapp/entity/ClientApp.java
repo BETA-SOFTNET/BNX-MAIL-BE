@@ -29,6 +29,9 @@ public class ClientApp {
     @Column(nullable = false, columnDefinition = "TEXT")
     private String redirectUri;
 
+    @Column(name = "required_account_type", length = 32)
+    private String requiredAccountType;
+
     @Column(name = "created_at")
     private LocalDateTime createdAt;
 

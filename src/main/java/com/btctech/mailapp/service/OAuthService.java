@@ -31,17 +31,45 @@ public class OAuthService {
     public static final String REVOKED_ACCESS_MESSAGE =
             "Your application access has been revoked. Please sign in again to continue.";
 
+    public static class AccountTypeRestrictionException extends RuntimeException {
+        private final String requiredAccountType;
+
+        public AccountTypeRestrictionException(String requiredAccountType, String message) {
+            super(message);
+            this.requiredAccountType = requiredAccountType;
+        }
+
+        public String getRequiredAccountType() {
+            return requiredAccountType;
+        }
+    }
+
+    public record OAuthTokenExchangeResult(
+            String accessToken,
+            long expiresInSeconds,
+            Map<String, Object> userProfile
+    ) {}
+
     // In-memory store for authorization codes (code -> data)
     // In production, use Redis or Database with expiration
     private final Map<String, AuthCodeData> codeStore = new ConcurrentHashMap<>();
 
     public String generateAuthorizationCode(String clientId, String redirectUri, String email) {
-        return generateAuthorizationCode(clientId, redirectUri, email, null);
+        return generateAuthorizationCode(clientId, redirectUri, null, email, null);
     }
 
     public String generateAuthorizationCode(String clientId, String redirectUri, String email, String state) {
+        return generateAuthorizationCode(clientId, redirectUri, null, email, state);
+    }
+
+    public String generateAuthorizationCode(
+            String clientId,
+            String redirectUri,
+            Long expectedUserId,
+            String email,
+            String state) {
         ClientApp client = clientAppRepository.findByClientId(clientId)
-                .orElseThrow(() -> new RuntimeException("Invalid client_id"));
+                .orElseThrow(() -> new IllegalArgumentException("Invalid client_id"));
 
         if (state != null && containsControlChars(state)) {
             throw new IllegalArgumentException("Invalid OAuth state parameter");
@@ -53,18 +81,23 @@ public class OAuthService {
         if (!match) {
             log.error("OAuth redirect URI validation failed for client '{}'. Incoming: '{}', Configured: '{}'",
                     clientId, redirectUri, configuredUri);
-            throw new RuntimeException("Invalid redirect_uri: " + redirectUri);
+            throw new IllegalArgumentException("Invalid redirect_uri: " + redirectUri);
         }
 
-        com.btctech.mailapp.entity.User user = resolveUserByIdentifier(email);
+        com.btctech.mailapp.entity.User user = resolveUserByIdOrIdentifier(expectedUserId, email);
         if (Boolean.FALSE.equals(user.getActive())) {
             throw new IllegalStateException("Account suspended");
         }
+        validateAccountEligibility(client, user);
+
+        String canonicalEmail = resolveCanonicalEmail(user);
+        String storedIdentifier = !canonicalEmail.isEmpty() ? canonicalEmail : (email != null ? email.trim() : "");
 
         String code = UUID.randomUUID().toString();
         codeStore.put(code, new AuthCodeData(
                 clientId,
-                email != null ? email.trim() : "",
+                user.getId(),
+                storedIdentifier,
                 redirectUri != null ? redirectUri.trim() : "",
                 state,
                 System.currentTimeMillis() + 300000)); // 5 mins expiry
@@ -73,36 +106,47 @@ public class OAuthService {
 
     @org.springframework.transaction.annotation.Transactional
     public String exchangeCodeForToken(String code, String clientId, String clientSecret, String ipAddress, String userAgent) {
+        return exchangeCodeForTokenWithProfile(code, clientId, clientSecret, ipAddress, userAgent).accessToken();
+    }
+
+    @org.springframework.transaction.annotation.Transactional
+    public OAuthTokenExchangeResult exchangeCodeForTokenWithProfile(
+            String code,
+            String clientId,
+            String clientSecret,
+            String ipAddress,
+            String userAgent) {
         if (code == null || code.trim().isEmpty()) {
-            throw new RuntimeException("Invalid or expired authorization code");
+            throw new IllegalArgumentException("Invalid or expired authorization code");
         }
 
         AuthCodeData data = codeStore.remove(code);
         if (data == null) {
-            throw new RuntimeException("Invalid or expired authorization code");
+            throw new IllegalArgumentException("Invalid or expired authorization code");
         }
 
-        if (System.currentTimeMillis() > data.expiry) {
-            throw new RuntimeException("Authorization code expired");
+        if (System.currentTimeMillis() > data.expiry()) {
+            throw new IllegalArgumentException("Authorization code expired");
         }
 
         ClientApp client = clientAppRepository.findByClientId(clientId)
-                .orElseThrow(() -> new RuntimeException("Invalid client_id"));
+                .orElseThrow(() -> new IllegalArgumentException("Invalid client_id"));
 
         if (!client.getClientSecret().equals(clientSecret)) {
-            throw new RuntimeException("Invalid client_secret");
+            throw new IllegalArgumentException("Invalid client_secret");
         }
 
-        if (!data.clientId.equals(clientId)) {
-            throw new RuntimeException("Code was not issued to this client");
+        if (!data.clientId().equals(clientId)) {
+            throw new IllegalArgumentException("Code was not issued to this client");
         }
 
-        // 1. Get User (supports primary email, username, and secondary mailbox aliases)
-        String cleanIdentifier = data.email != null ? data.email.trim() : "";
-        com.btctech.mailapp.entity.User user = resolveUserByIdentifier(cleanIdentifier);
+        // 1. Resolve authoritative user via userId + identifier (prevents cross-account mixing)
+        String cleanIdentifier = data.email() != null ? data.email().trim() : "";
+        com.btctech.mailapp.entity.User user = resolveUserByIdOrIdentifier(data.userId(), cleanIdentifier);
         if (Boolean.FALSE.equals(user.getActive())) {
             throw new IllegalStateException("Account suspended");
         }
+        validateAccountEligibility(client, user);
 
         // 2. Record SSO Session
         String location = null;
@@ -151,10 +195,30 @@ public class OAuthService {
         // 3. Remove code after single use (already removed atomically above; ensure absent)
         codeStore.remove(code);
 
-        // 4. Generate a token for the client app carrying user, client, session, and JTI metadata
+        // 4. Generate a token for the client app carrying verified user, profile, client, and session metadata
+        Map<String, Object> profile = buildUserProfileData(user);
+        String canonicalEmail = String.valueOf(profile.get("email"));
         Map<String, Object> claims = new java.util.HashMap<>();
         if (user.getId() != null) {
             claims.put("userId", user.getId());
+        }
+        claims.put("email", canonicalEmail);
+        if (profile.get("username") != null) {
+            claims.put("username", profile.get("username"));
+        }
+        if (profile.get("firstName") != null) {
+            claims.put("firstName", profile.get("firstName"));
+        }
+        if (profile.get("lastName") != null) {
+            claims.put("lastName", profile.get("lastName"));
+        }
+        claims.put("name", profile.get("name"));
+        claims.put("fullName", profile.get("fullName"));
+        if (profile.get("accountType") != null) {
+            claims.put("accountType", profile.get("accountType"));
+        }
+        if (profile.get("role") != null) {
+            claims.put("role", profile.get("role"));
         }
         claims.put("app_name", client.getAppName());
         claims.put("client_id", client.getClientId());
@@ -184,7 +248,135 @@ public class OAuthService {
             }
         }
         
-        return jwtUtil.generateTokenWithClaims(claims, data.email);
+        String tokenSubject = !canonicalEmail.isEmpty() ? canonicalEmail : cleanIdentifier;
+        String accessToken = jwtUtil.generateTokenWithClaims(claims, tokenSubject);
+        long expiresIn = 3600L;
+        try {
+            Long calc = jwtUtil.getExpirationSeconds(accessToken);
+            if (calc != null) {
+                expiresIn = calc;
+            }
+        } catch (Exception ignored) {}
+
+        return new OAuthTokenExchangeResult(accessToken, expiresIn, profile);
+    }
+
+    public Map<String, Object> getClientPublicConfig(String clientId) {
+        if (clientId == null || clientId.trim().isEmpty()) {
+            return null;
+        }
+        return clientAppRepository.findByClientId(clientId.trim())
+                .map(client -> {
+                    String requiredType = client.getRequiredAccountType() != null
+                            ? client.getRequiredAccountType().trim().toUpperCase(java.util.Locale.ROOT)
+                            : null;
+                    if (requiredType != null && requiredType.isEmpty()) {
+                        requiredType = null;
+                    }
+                    Map<String, Object> config = new java.util.HashMap<>();
+                    config.put("clientId", client.getClientId());
+                    config.put("appName", client.getAppName());
+                    config.put("requiredAccountType", requiredType);
+                    config.put("requiresBusinessAccount", "BUSINESS".equals(requiredType));
+                    return config;
+                })
+                .orElse(null);
+    }
+
+    public void validateAccountEligibility(ClientApp client, com.btctech.mailapp.entity.User user) {
+        if (client == null || user == null) {
+            return;
+        }
+        String requiredType = client.getRequiredAccountType() != null
+                ? client.getRequiredAccountType().trim().toUpperCase(java.util.Locale.ROOT)
+                : "";
+        if (requiredType.isEmpty()) {
+            return;
+        }
+        String actualType = user.getAccountType() != null
+                ? user.getAccountType().name().toUpperCase(java.util.Locale.ROOT)
+                : "PUBLIC";
+        if ("BUSINESS".equals(requiredType) && !"BUSINESS".equals(actualType)) {
+            throw new AccountTypeRestrictionException("BUSINESS", "This application requires a Business account.");
+        }
+        if ("CHILD".equals(requiredType) && !"CHILD".equals(actualType)) {
+            throw new AccountTypeRestrictionException("CHILD", "This application is restricted to Child accounts.");
+        }
+    }
+
+    public Map<String, Object> buildUserProfileData(com.btctech.mailapp.entity.User user) {
+        String canonicalEmail = resolveCanonicalEmail(user);
+        String firstName = user.getFirstName() != null ? user.getFirstName().trim() : null;
+        String lastName = user.getLastName() != null ? user.getLastName().trim() : null;
+        String fullName = ((firstName != null ? firstName : "") + " " + (lastName != null ? lastName : "")).trim();
+        if (fullName.isEmpty()) {
+            if (user.getDisplayName() != null && !user.getDisplayName().trim().isEmpty()) {
+                fullName = user.getDisplayName().trim();
+            } else if (user.getUsername() != null && !user.getUsername().trim().isEmpty()) {
+                fullName = user.getUsername().trim();
+            } else {
+                fullName = canonicalEmail;
+            }
+        }
+        String accountType = user.getAccountType() != null ? user.getAccountType().name() : "PUBLIC";
+
+        Map<String, Object> data = new java.util.HashMap<>();
+        data.put("id", user.getId());
+        data.put("userId", user.getId());
+        data.put("sub", canonicalEmail);
+        data.put("email", canonicalEmail);
+        data.put("username", user.getUsername());
+        data.put("firstName", user.getFirstName());
+        data.put("lastName", user.getLastName());
+        data.put("name", fullName);
+        data.put("fullName", fullName);
+        data.put("displayName", user.getDisplayName() != null && !user.getDisplayName().trim().isEmpty()
+                ? user.getDisplayName().trim()
+                : fullName);
+        data.put("accountType", accountType);
+        data.put("role", user.getRole());
+        data.put("profilePictureUrl", user.getProfilePicture() != null && user.getUsername() != null
+                ? "/api/users/profile-picture/" + user.getUsername()
+                : null);
+        return data;
+    }
+
+    private String resolveCanonicalEmail(com.btctech.mailapp.entity.User user) {
+        if (user == null) {
+            return "";
+        }
+        if (mailAccountRepository != null && user.getId() != null) {
+            try {
+                List<com.btctech.mailapp.entity.MailAccount> boxes = mailAccountRepository.findByUserId(user.getId());
+                if (boxes != null && !boxes.isEmpty()) {
+                    var primary = boxes.stream()
+                            .filter(b -> Boolean.TRUE.equals(b.getIsPrimary()) && b.getEmail() != null && !b.getEmail().isBlank())
+                            .findFirst()
+                            .or(() -> boxes.stream().filter(b -> b.getEmail() != null && !b.getEmail().isBlank()).findFirst());
+                    if (primary.isPresent()) {
+                        return primary.get().getEmail().trim().toLowerCase(java.util.Locale.ROOT);
+                    }
+                }
+            } catch (Exception ignored) {}
+        }
+        if (user.getEmail() != null && !user.getEmail().isBlank()) {
+            return user.getEmail().trim().toLowerCase(java.util.Locale.ROOT);
+        }
+        if (user.getUsername() != null && !user.getUsername().isBlank()) {
+            String uname = user.getUsername().trim().toLowerCase(java.util.Locale.ROOT);
+            return uname.contains("@") ? uname : uname + "@bnxmail.com";
+        }
+        return "";
+    }
+
+    private com.btctech.mailapp.entity.User resolveUserByIdOrIdentifier(Long userId, String identifier) {
+        if (userId != null) {
+            var byId = userRepository.findById(userId);
+            if (byId.isPresent()) {
+                return byId.get();
+            }
+        }
+        return resolveUserByIdentifier(identifier);
     }
 
     private boolean isRedirectUriMatch(String configuredUri, String incomingUri) {
@@ -482,5 +674,5 @@ public class OAuthService {
         return false;
     }
 
-    private static record AuthCodeData(String clientId, String email, String redirectUri, String state, long expiry) {}
+    private static record AuthCodeData(String clientId, Long userId, String email, String redirectUri, String state, long expiry) {}
 }

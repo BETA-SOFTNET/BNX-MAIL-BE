@@ -54,10 +54,16 @@ public class UserController {
             bnxEmail = primaryAccount.get().getEmail();
         }
 
-        String fullName = (user.getFirstName() != null ? user.getFirstName() : "") + 
-                         (user.getLastName() != null ? " " + user.getLastName() : "");
+        String fullName = (user.getFirstName() != null ? user.getFirstName().trim() : "") + 
+                         (user.getLastName() != null ? " " + user.getLastName().trim() : "");
         fullName = fullName.trim();
-        if (fullName.isEmpty()) fullName = user.getUsername();
+        if (fullName.isEmpty()) {
+            fullName = user.getDisplayName() != null && !user.getDisplayName().trim().isEmpty()
+                    ? user.getDisplayName().trim()
+                    : (user.getUsername() != null && !user.getUsername().trim().isEmpty()
+                            ? user.getUsername().trim()
+                            : bnxEmail);
+        }
 
         List<Map<String, Object>> mailboxSummaries = new ArrayList<>();
         for (MailAccount box : allAccounts) {
@@ -74,6 +80,7 @@ public class UserController {
         data.put("username", user.getUsername());
         data.put("firstName", user.getFirstName());
         data.put("lastName", user.getLastName());
+        data.put("name", fullName);
         data.put("fullName", fullName);
         data.put("email", bnxEmail != null ? bnxEmail : user.getUsername() + "@bnxmail.com");
         data.put("mailboxes", mailboxSummaries);

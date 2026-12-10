@@ -32,6 +32,15 @@ public class OAuthController {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.btctech.mailapp.repository.RefreshTokenRepository refreshTokenRepository;
 
+    @GetMapping("/client/{clientId}")
+    public ResponseEntity<ApiResponse<Map<String, Object>>> getClientConfig(@PathVariable String clientId) {
+        Map<String, Object> config = oAuthService.getClientPublicConfig(clientId);
+        if (config == null) {
+            return ResponseEntity.status(404).body(ApiResponse.error("Unknown OAuth client"));
+        }
+        return ResponseEntity.ok(ApiResponse.success(config, "OAuth client configuration retrieved"));
+    }
+
     /**
      * Authenticated endpoint called by Auth UI after user logs in.
      * Validates the user's active session/token and issues a single-use authorization code.
@@ -89,6 +98,15 @@ public class OAuthController {
             return ResponseEntity.status(403).body(ApiResponse.error("Account suspended"));
         }
 
+        if (request.getExpectedUserId() != null && user.getId() != null
+                && !request.getExpectedUserId().equals(user.getId())) {
+            log.warn("Rejected /api/oauth/authorize: token userId {} does not match expectedUserId {}",
+                    user.getId(), request.getExpectedUserId());
+            return ResponseEntity.status(409).body(ApiResponse.error(
+                    "Selected account does not match the active session. Please select the account again.",
+                    "ACCOUNT_MISMATCH"));
+        }
+
         if (refreshTokenRepository != null && !OAuthService.isExternalTokenClaims(claims)) {
             var activeSessions = refreshTokenRepository.findAllByUserAndRevokedFalse(user);
             if (activeSessions == null || activeSessions.isEmpty()) {
@@ -104,6 +122,7 @@ public class OAuthController {
             String code = oAuthService.generateAuthorizationCode(
                     request.getClientId(),
                     request.getRedirectUri(),
+                    user.getId(),
                     email.trim(),
                     request.getState()
             );
@@ -113,6 +132,9 @@ public class OAuthController {
             data.put("state", request.getState());
 
             return ResponseEntity.ok(ApiResponse.success(data, "Authorization code generated"));
+        } catch (OAuthService.AccountTypeRestrictionException ex) {
+            log.warn("OAuth authorization restricted for client {}: {}", request.getClientId(), ex.getMessage());
+            return ResponseEntity.status(403).body(ApiResponse.error(ex.getMessage(), "ACCOUNT_TYPE_REQUIRED"));
         } catch (IllegalArgumentException | IllegalStateException ex) {
             log.warn("OAuth authorization failed for client {}: {}", request.getClientId(), ex.getMessage());
             return ResponseEntity.badRequest().body(ApiResponse.error(ex.getMessage()));
@@ -126,7 +148,7 @@ public class OAuthController {
      * Public endpoint called by Client App backend to exchange code for token.
      */
     @PostMapping("/token")
-    public ResponseEntity<ApiResponse<Map<String, String>>> token(
+    public ResponseEntity<ApiResponse<Map<String, Object>>> token(
             @Valid @RequestBody OAuthTokenRequest request,
             jakarta.servlet.http.HttpServletRequest httpRequest) {
 
@@ -146,19 +168,29 @@ public class OAuthController {
 
         String userAgent = httpRequest.getHeader("User-Agent");
 
-        String accessToken = oAuthService.exchangeCodeForToken(
-                request.getCode(),
-                request.getClientId(),
-                request.getClientSecret(),
-                ipAddress,
-                userAgent
-        );
+        try {
+            OAuthService.OAuthTokenExchangeResult result = oAuthService.exchangeCodeForTokenWithProfile(
+                    request.getCode(),
+                    request.getClientId(),
+                    request.getClientSecret(),
+                    ipAddress,
+                    userAgent
+            );
 
-        Map<String, String> data = new HashMap<>();
-        data.put("access_token", accessToken);
-        data.put("token_type", "Bearer");
+            Map<String, Object> data = new HashMap<>();
+            data.put("access_token", result.accessToken());
+            data.put("token_type", "Bearer");
+            data.put("expires_in", result.expiresInSeconds());
+            data.put("user", result.userProfile());
 
-        return ResponseEntity.ok(ApiResponse.success(data, "Token generated successfully"));
+            return ResponseEntity.ok(ApiResponse.success(data, "Token generated successfully"));
+        } catch (OAuthService.AccountTypeRestrictionException ex) {
+            log.warn("Token exchange rejected for client {}: {}", request.getClientId(), ex.getMessage());
+            return ResponseEntity.status(403).body(ApiResponse.error(ex.getMessage(), "ACCOUNT_TYPE_REQUIRED"));
+        } catch (IllegalArgumentException | IllegalStateException ex) {
+            log.warn("Token exchange failed for client {}: {}", request.getClientId(), ex.getMessage());
+            return ResponseEntity.badRequest().body(ApiResponse.error(ex.getMessage()));
+        }
     }
 
     /**
@@ -385,13 +417,7 @@ public class OAuthController {
                 return ResponseEntity.status(401).body(ApiResponse.error("User not found"));
             }
 
-            Map<String, Object> data = new HashMap<>();
-            data.put("userId", user.getId());
-            data.put("sub", user.getEmail());
-            data.put("email", user.getEmail());
-            data.put("username", user.getUsername());
-            data.put("firstName", user.getFirstName());
-            data.put("lastName", user.getLastName());
+            Map<String, Object> data = oAuthService.buildUserProfileData(user);
             return ResponseEntity.ok(ApiResponse.success(data, "User info retrieved"));
         } catch (Exception e) {
             return ResponseEntity.status(401).body(ApiResponse.error("Invalid or expired token"));

@@ -5,6 +5,8 @@ import com.btctech.mailapp.config.JwtUtil;
 import com.btctech.mailapp.controller.OAuthController;
 import com.btctech.mailapp.dto.ApiResponse;
 import com.btctech.mailapp.dto.OAuthAuthorizeRequest;
+import com.btctech.mailapp.dto.OAuthTokenRequest;
+import com.btctech.mailapp.entity.AccountType;
 import com.btctech.mailapp.entity.ClientApp;
 import com.btctech.mailapp.entity.ExternalAppSession;
 import com.btctech.mailapp.entity.RefreshToken;
@@ -87,6 +89,9 @@ class CliksBusinessSsoAuthorizationTest {
         primaryUser.setId(101L);
         primaryUser.setUsername("bizowner1");
         primaryUser.setEmail("bizowner1@bnxmail.com");
+        primaryUser.setFirstName("Biz");
+        primaryUser.setLastName("OwnerOne");
+        primaryUser.setAccountType(AccountType.BUSINESS);
         primaryUser.setActive(true);
         primaryUser.setRole("ROLE_USER");
 
@@ -94,6 +99,9 @@ class CliksBusinessSsoAuthorizationTest {
         anotherUser.setId(102L);
         anotherUser.setUsername("bizowner2");
         anotherUser.setEmail("bizowner2@bnxmail.com");
+        anotherUser.setFirstName("Biz");
+        anotherUser.setLastName("OwnerTwo");
+        anotherUser.setAccountType(AccountType.BUSINESS);
         anotherUser.setActive(true);
         anotherUser.setRole("ROLE_USER");
 
@@ -103,6 +111,7 @@ class CliksBusinessSsoAuthorizationTest {
                 .clientSecret("secure-cliks-biz-secret-2026")
                 .appName("Cliks Business")
                 .redirectUri(ClientSeedConfig.CLIKS_BUSINESS_REDIRECT_URIS)
+                .requiredAccountType("BUSINESS")
                 .build();
 
         when(clientAppRepository.findByClientId("cliks-business")).thenReturn(Optional.of(cliksBusinessClient));
@@ -124,12 +133,19 @@ class CliksBusinessSsoAuthorizationTest {
         when(refreshTokenRepository.findAllByUserAndRevokedFalse(primaryUser)).thenReturn(List.of(rt1));
         when(refreshTokenRepository.findAllByUserAndRevokedFalse(anotherUser)).thenReturn(List.of(rt2));
 
+        Map<Long, ExternalAppSession> extSessionStore = new HashMap<>();
         when(externalAppSessionRepository.save(any(ExternalAppSession.class))).thenAnswer(inv -> {
             ExternalAppSession s = inv.getArgument(0);
             if (s.getId() == null) {
                 s.setId(500L);
             }
+            s.setClientApp(s.getClientApp());
+            extSessionStore.put(s.getId(), s);
             return s;
+        });
+        when(externalAppSessionRepository.findById(anyLong())).thenAnswer(inv -> {
+            Long id = inv.getArgument(0);
+            return Optional.ofNullable(extSessionStore.get(id));
         });
     }
 
@@ -336,5 +352,131 @@ class CliksBusinessSsoAuthorizationTest {
             assertEquals(200, res.getStatusCode().value(), "Failed for app: " + cid);
             assertNotNull(res.getBody().getData().get("code"));
         });
+    }
+
+    @Test
+    @DisplayName("Normal Cliks (cliks-app) allows Personal accounts and switches A -> B -> A with exact profile details")
+    void testCliksAppAllowsPersonalAccountsAndReturnsSelectedUserProfile() {
+        User personalA = new User();
+        personalA.setId(201L);
+        personalA.setUsername("personal_alice");
+        personalA.setEmail("alice@bnxmail.com");
+        personalA.setFirstName("Alice");
+        personalA.setLastName("Verma");
+        personalA.setAccountType(AccountType.PUBLIC);
+        personalA.setActive(true);
+        personalA.setRole("USER");
+
+        User personalB = new User();
+        personalB.setId(202L);
+        personalB.setUsername("personal_bob");
+        personalB.setEmail("bob@bnxmail.com");
+        personalB.setFirstName("Bob");
+        personalB.setLastName("Kapoor");
+        personalB.setAccountType(AccountType.PUBLIC);
+        personalB.setActive(true);
+        personalB.setRole("USER");
+
+        ClientApp cliksApp = ClientApp.builder()
+                .id(4L)
+                .clientId("cliks-app")
+                .clientSecret("secure-cliks-secret-2026")
+                .appName("Cliks")
+                .redirectUri("https://cliks.beta-softnet.com/auth,https://cliks.beta-softnet.com/")
+                .requiredAccountType(null)
+                .build();
+        when(clientAppRepository.findByClientId("cliks-app")).thenReturn(Optional.of(cliksApp));
+
+        when(userRepository.findById(201L)).thenReturn(Optional.of(personalA));
+        when(userService.resolveUserFromClaims(201L, "alice@bnxmail.com")).thenReturn(personalA);
+        when(userRepository.findById(202L)).thenReturn(Optional.of(personalB));
+        when(userService.resolveUserFromClaims(202L, "bob@bnxmail.com")).thenReturn(personalB);
+
+        RefreshToken rtA = RefreshToken.builder().id(11L).user(personalA).revoked(false)
+                .expiryDate(Instant.now().plusSeconds(3600)).build();
+        RefreshToken rtB = RefreshToken.builder().id(12L).user(personalB).revoked(false)
+                .expiryDate(Instant.now().plusSeconds(3600)).build();
+        when(refreshTokenRepository.findAllByUserAndRevokedFalse(personalA)).thenReturn(List.of(rtA));
+        when(refreshTokenRepository.findAllByUserAndRevokedFalse(personalB)).thenReturn(List.of(rtB));
+
+        // 1. Trusted client config distinguishes cliks-app vs cliks-business
+        ResponseEntity<ApiResponse<Map<String, Object>>> cliksCfg = oAuthController.getClientConfig("cliks-app");
+        assertEquals(200, cliksCfg.getStatusCode().value());
+        assertEquals(Boolean.FALSE, cliksCfg.getBody().getData().get("requiresBusinessAccount"));
+        assertNull(cliksCfg.getBody().getData().get("requiredAccountType"));
+
+        ResponseEntity<ApiResponse<Map<String, Object>>> bizCfg = oAuthController.getClientConfig("cliks-business");
+        assertEquals(200, bizCfg.getStatusCode().value());
+        assertEquals(Boolean.TRUE, bizCfg.getBody().getData().get("requiresBusinessAccount"));
+        assertEquals("BUSINESS", bizCfg.getBody().getData().get("requiredAccountType"));
+
+        // 2. Cliks Business blocks Personal accounts with 403, while Cliks allows both Personal A and Personal B
+        String tokenA = jwtUtil.generateTokenForUser(personalA, personalA.getEmail());
+        OAuthAuthorizeRequest bizRejectReq = new OAuthAuthorizeRequest();
+        bizRejectReq.setClientId("cliks-business");
+        bizRejectReq.setRedirectUri("https://cliksbusiness.com/");
+        bizRejectReq.setState("st-biz-reject");
+        ResponseEntity<ApiResponse<Map<String, String>>> bizRejectRes =
+                oAuthController.authorize("Bearer " + tokenA, bizRejectReq);
+        assertEquals(403, bizRejectRes.getStatusCode().value());
+        assertEquals("ACCOUNT_TYPE_REQUIRED", bizRejectRes.getBody().getErrorCode());
+
+        // 3. Mismatched expectedUserId is rejected cleanly with 409
+        OAuthAuthorizeRequest mismatchReq = new OAuthAuthorizeRequest();
+        mismatchReq.setClientId("cliks-app");
+        mismatchReq.setRedirectUri("https://cliks.beta-softnet.com/auth");
+        mismatchReq.setExpectedUserId(202L);
+        ResponseEntity<ApiResponse<Map<String, String>>> mismatchRes =
+                oAuthController.authorize("Bearer " + tokenA, mismatchReq);
+        assertEquals(409, mismatchRes.getStatusCode().value());
+
+        // 4. Add Another Account -> select Personal Account B -> /oauth/token & /oauth/userinfo return Bob Kapoor
+        String tokenB = jwtUtil.generateTokenForUser(personalB, personalB.getEmail());
+        OAuthAuthorizeRequest authReqB = new OAuthAuthorizeRequest();
+        authReqB.setClientId("cliks-app");
+        authReqB.setRedirectUri("https://cliks.beta-softnet.com/auth");
+        authReqB.setState("st-bob");
+        authReqB.setExpectedUserId(202L);
+
+        ResponseEntity<ApiResponse<Map<String, String>>> authResB =
+                oAuthController.authorize("Bearer " + tokenB, authReqB);
+        assertEquals(200, authResB.getStatusCode().value());
+        String codeB = authResB.getBody().getData().get("code");
+
+        OAuthTokenRequest tokenReqB = new OAuthTokenRequest();
+        tokenReqB.setGrantType("authorization_code");
+        tokenReqB.setCode(codeB);
+        tokenReqB.setClientId("cliks-app");
+        tokenReqB.setClientSecret("secure-cliks-secret-2026");
+        ResponseEntity<ApiResponse<Map<String, Object>>> tokenResB =
+                oAuthController.token(tokenReqB, new org.springframework.mock.web.MockHttpServletRequest());
+        assertEquals(200, tokenResB.getStatusCode().value());
+        String oauthTokenB = String.valueOf(tokenResB.getBody().getData().get("access_token"));
+
+        @SuppressWarnings("unchecked")
+        Map<String, Object> tokenUserB = (Map<String, Object>) tokenResB.getBody().getData().get("user");
+        assertNotNull(tokenUserB);
+        assertEquals("Bob Kapoor", tokenUserB.get("name"));
+        assertEquals("Bob Kapoor", tokenUserB.get("fullName"));
+        assertEquals("bob@bnxmail.com", tokenUserB.get("email"));
+        assertEquals(202L, ((Number) tokenUserB.get("userId")).longValue());
+        assertEquals("PUBLIC", tokenUserB.get("accountType"));
+
+        ResponseEntity<ApiResponse<Map<String, Object>>> userinfoResB =
+                oAuthController.userInfo("Bearer " + oauthTokenB);
+        assertEquals(200, userinfoResB.getStatusCode().value());
+        assertEquals("Bob Kapoor", userinfoResB.getBody().getData().get("name"));
+        assertEquals("bob@bnxmail.com", userinfoResB.getBody().getData().get("email"));
+        assertEquals("PUBLIC", userinfoResB.getBody().getData().get("accountType"));
+
+        // 5. Logout & select Personal Account A again for cliks-app -> succeeds without Business restriction
+        OAuthAuthorizeRequest authReqA = new OAuthAuthorizeRequest();
+        authReqA.setClientId("cliks-app");
+        authReqA.setRedirectUri("https://cliks.beta-softnet.com/");
+        authReqA.setState("st-alice-again");
+        authReqA.setExpectedUserId(201L);
+        ResponseEntity<ApiResponse<Map<String, String>>> authResA =
+                oAuthController.authorize("Bearer " + tokenA, authReqA);
+        assertEquals(200, authResA.getStatusCode().value());
     }
 }

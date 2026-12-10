@@ -12,4 +12,8 @@ public class OAuthAuthorizeRequest {
     private String redirectUri;
 
     private String state;
+
+    private Long expectedUserId;
+
+    private String expectedEmail;
 }

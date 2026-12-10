@@ -35,6 +35,7 @@ public class ClientSeedConfig {
                 client -> {
                     log.info("Updating test OAuth client redirect URI...");
                     client.setRedirectUri("https://www.kinsword.com,https://kinsword.com,https://www.kinsword.com/,https://kinsword.com/,https://www.kinsword.com/auth,https://kinsword.com/auth,http://www.kinsword.com,http://kinsword.com,http://localhost:3000,http://localhost:5173");
+                    client.setRequiredAccountType(null);
                     clientAppRepository.save(client);
                 },
                 () -> {
@@ -54,6 +55,7 @@ public class ClientSeedConfig {
                 client -> {
                     log.info("Updating cliks-app OAuth client redirect URI...");
                     client.setRedirectUri("https://cliks.beta-softnet.com/auth,https://cliks.beta-softnet.com,https://cliks.beta-softnet.com/,https://www.cliks.beta-softnet.com/auth,https://www.cliks.beta-softnet.com,https://www.cliks.beta-softnet.com/,http://cliks.beta-softnet.com/auth,http://cliks.beta-softnet.com,http://cliks.beta-softnet.com/,http://www.cliks.beta-softnet.com/auth,http://www.cliks.beta-softnet.com,http://www.cliks.beta-softnet.com/,https://test-cliks.beta-softnet.com/auth,https://test-cliks.beta-softnet.com/auth/,https://test-cliks.beta-softnet.com,https://test-cliks.beta-softnet.com/,http://test-cliks.beta-softnet.com/auth,http://test-cliks.beta-softnet.com/auth/,http://test-cliks.beta-softnet.com,http://test-cliks.beta-softnet.com/,https://1qjzhcsfbpwndetugbkwufvf.151.185.41.212.sslip.io,https://1qjzhcsfbpwndetugbkwufvf.151.185.41.212.sslip.io/,https://1qjzhcsfbpwndetugbkwufvf.151.185.41.212.sslip.io/auth,https://1qjzhcsfbpwndetugbkwufvf.151.185.41.212.sslip.io/auth/,http://1qjzhcsfbpwndetugbkwufvf.151.185.41.212.sslip.io,http://1qjzhcsfbpwndetugbkwufvf.151.185.41.212.sslip.io/,http://1qjzhcsfbpwndetugbkwufvf.151.185.41.212.sslip.io/auth,http://1qjzhcsfbpwndetugbkwufvf.151.185.41.212.sslip.io/auth/,https://znqi2vpr3hftok6dskqe1xn6.151.185.41.212.sslip.io,https://znqi2vpr3hftok6dskqe1xn6.151.185.41.212.sslip.io/,https://znqi2vpr3hftok6dskqe1xn6.151.185.41.212.sslip.io/auth,https://znqi2vpr3hftok6dskqe1xn6.151.185.41.212.sslip.io/auth/,http://znqi2vpr3hftok6dskqe1xn6.151.185.41.212.sslip.io,http://znqi2vpr3hftok6dskqe1xn6.151.185.41.212.sslip.io/,http://znqi2vpr3hftok6dskqe1xn6.151.185.41.212.sslip.io/auth,http://znqi2vpr3hftok6dskqe1xn6.151.185.41.212.sslip.io/auth/,http://localhost:5173/auth,http://localhost:5173,http://localhost:3000/auth,http://localhost:3000");
+                    client.setRequiredAccountType(null);
                     clientAppRepository.save(client);
                 },
                 () -> {
@@ -73,6 +75,7 @@ public class ClientSeedConfig {
                 client -> {
                     log.info("Updating cliks-business OAuth client redirect URI...");
                     client.setRedirectUri(CLIKS_BUSINESS_REDIRECT_URIS);
+                    client.setRequiredAccountType("BUSINESS");
                     clientAppRepository.save(client);
                 },
                 () -> {
@@ -82,6 +85,7 @@ public class ClientSeedConfig {
                             .clientSecret("secure-cliks-biz-secret-2026")
                             .appName("Cliks Business")
                             .redirectUri(CLIKS_BUSINESS_REDIRECT_URIS)
+                            .requiredAccountType("BUSINESS")
                             .build();
                     clientAppRepository.save(client);
                     log.info("Test OAuth client seeded: cliks-business");
@@ -92,6 +96,7 @@ public class ClientSeedConfig {
                 client -> {
                     log.info("Updating beta_website OAuth client redirect URI...");
                     client.setRedirectUri("https://www.beta-softnet.com/,https://beta-softnet.com/,https://www.beta-softnet.com,https://beta-softnet.com,https://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io,https://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/,https://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/auth,https://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/auth/,https://z8m99lkvh7u6ncfsumfwcrdl.151.185.32.189.sslip.io,https://z8m99lkvh7u6ncfsumfwcrdl.151.185.32.189.sslip.io/,https://z8m99lkvh7u6ncfsumfwcrdl.151.185.32.189.sslip.io/auth,https://z8m99lkvh7u6ncfsumfwcrdl.151.185.32.189.sslip.io/auth/,http://z8m99lkvh7u6ncfsumfwcrdl.151.185.32.189.sslip.io,http://z8m99lkvh7u6ncfsumfwcrdl.151.185.32.189.sslip.io/,http://z8m99lkvh7u6ncfsumfwcrdl.151.185.32.189.sslip.io/auth,http://z8m99lkvh7u6ncfsumfwcrdl.151.185.32.189.sslip.io/auth/,http://localhost:5173,http://localhost:5173/,http://localhost:3000,http://localhost:3000/");
+                    client.setRequiredAccountType(null);
                     clientAppRepository.save(client);
                 },
                 () -> {
@@ -111,6 +116,7 @@ public class ClientSeedConfig {
                 client -> {
                     log.info("Updating bit-tool OAuth client redirect URI...");
                     client.setRedirectUri("https://www.bit-tool.com/auth,https://bit-tool.com/auth,https://www.bit-tool.com,https://bit-tool.com,https://app2.bit-tool.com,https://app2.bit-tool.com/,https://app2.bit-tool.com/auth,https://app2.bit-tool.com/auth/,http://app2.bit-tool.com,http://app2.bit-tool.com/,http://app2.bit-tool.com/auth,http://app2.bit-tool.com/auth/,https://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io,https://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/,https://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/auth,https://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/auth/,http://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io,http://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/,http://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/auth,http://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/auth/,https://z7m99lkvh7u6ncfsumfwcrdl.151.185.41.212.sslip.io,https://z7m99lkvh7u6ncfsumfwcrdl.151.185.41.212.sslip.io/,https://z7m99lkvh7u6ncfsumfwcrdl.151.185.41.212.sslip.io/auth,https://z7m99lkvh7u6ncfsumfwcrdl.151.185.41.212.sslip.io/auth/,http://z7m99lkvh7u6ncfsumfwcrdl.151.185.41.212.sslip.io,http://z7m99lkvh7u6ncfsumfwcrdl.151.185.41.212.sslip.io/,http://z7m99lkvh7u6ncfsumfwcrdl.151.185.41.212.sslip.io/auth,http://z7m99lkvh7u6ncfsumfwcrdl.151.185.41.212.sslip.io/auth/,https://z8m99lkvh7u6ncfsumfwcrdl.151.185.41.212.sslip.io,https://z8m99lkvh7u6ncfsumfwcrdl.151.185.41.212.sslip.io/,https://z8m99lkvh7u6ncfsumfwcrdl.151.185.41.212.sslip.io/auth,https://z8m99lkvh7u6ncfsumfwcrdl.151.185.41.212.sslip.io/auth/,http://localhost:5173/auth,http://localhost:5173/auth/,http://localhost:5173,http://localhost:5173/,http://localhost:3000,http://localhost:3000/");
+                    client.setRequiredAccountType(null);
                     clientAppRepository.save(client);
                 },
                 () -> {
@@ -130,6 +136,7 @@ public class ClientSeedConfig {
                 client -> {
                     log.info("Updating account-ui OAuth client redirect URI...");
                     client.setRedirectUri("https://account.beta-softnet.com,https://www.account.beta-softnet.com,https://accounts.beta-softnet.com,https://www.accounts.beta-softnet.com,https://fmvoaakg7zuldeooykytuirq.151.185.41.212.sslip.io,https://fmvoaakg7zuldeooykytuirq.151.185.41.212.sslip.io/,https://fmvoaakg7zuldeooykytuirq.151.185.41.212.sslip.io/auth,https://fmvoaakg7zuldeooykytuirq.151.185.41.212.sslip.io/auth/,http://fmvoaakg7zuldeooykytuirq.151.185.41.212.sslip.io,http://fmvoaakg7zuldeooykytuirq.151.185.41.212.sslip.io/,http://fmvoaakg7zuldeooykytuirq.151.185.41.212.sslip.io/auth,http://fmvoaakg7zuldeooykytuirq.151.185.41.212.sslip.io/auth/,https://y1qey7udat8pp09olovg98bu.151.185.41.212.sslip.io,https://y1qey7udat8pp09olovg98bu.151.185.41.212.sslip.io/,https://y1qey7udat8pp09olovg98bu.151.185.41.212.sslip.io/auth,https://y1qey7udat8pp09olovg98bu.151.185.41.212.sslip.io/auth/,http://y1qey7udat8pp09olovg98bu.151.185.41.212.sslip.io,http://y1qey7udat8pp09olovg98bu.151.185.41.212.sslip.io/,http://y1qey7udat8pp09olovg98bu.151.185.41.212.sslip.io/auth,http://y1qey7udat8pp09olovg98bu.151.185.41.212.sslip.io/auth/,http://localhost:5173,http://localhost:5173/,http://localhost:3000,http://localhost:3000/,http://localhost:3001,http://localhost:3001/");
+                    client.setRequiredAccountType(null);
                     clientAppRepository.save(client);
                 },
                 () -> {
@@ -149,6 +156,7 @@ public class ClientSeedConfig {
                 client -> {
                     log.info("Updating beta-storage OAuth client redirect URI...");
                     client.setRedirectUri("https://storage.beta-softnet.com,https://www.storage.beta-softnet.com,https://storage.beta-softnet.com/,https://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io,https://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/,https://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/auth,https://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/auth/,http://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io,http://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/,http://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/auth,http://z7ibjggnrtzynrguut8nerqr.151.185.41.212.sslip.io/auth/,https://a11atsvnjorf7fwsxsfxvkwf.151.185.41.212.sslip.io,https://a11atsvnjorf7fwsxsfxvkwf.151.185.41.212.sslip.io/,https://a11atsvnjorf7fwsxsfxvkwf.151.185.41.212.sslip.io/auth,http://a11atsvnjorf7fwsxsfxvkwf.151.185.41.212.sslip.io,http://a11atsvnjorf7fwsxsfxvkwf.151.185.41.212.sslip.io/,http://a11atsvnjorf7fwsxsfxvkwf.151.185.41.212.sslip.io/auth,https://t2da8odkjkrmgtktzvcjidwy.151.185.41.212.sslip.io,https://t2da8odkjkrmgtktzvcjidwy.151.185.41.212.sslip.io/,https://t2da8odkjkrmgtktzvcjidwy.151.185.41.212.sslip.io/auth,https://t2da8odkjkrmgtktzvcjidwy.151.185.41.212.sslip.io/auth/,http://t2da8odkjkrmgtktzvcjidwy.151.185.41.212.sslip.io,http://t2da8odkjkrmgtktzvcjidwy.151.185.41.212.sslip.io/,http://t2da8odkjkrmgtktzvcjidwy.151.185.41.212.sslip.io/auth,http://t2da8odkjkrmgtktzvcjidwy.151.185.41.212.sslip.io/auth/,http://localhost:5173,http://localhost:5173/,http://localhost:3000,http://localhost:3000/");
+                    client.setRequiredAccountType(null);
                     clientAppRepository.save(client);
                 },
                 () -> {

@@ -71,6 +71,7 @@ public class JwtFilter extends OncePerRequestFilter {
             path.startsWith("/api/auth/reset-password") ||
             path.startsWith("/api/auth/system-status") ||
             path.startsWith("/api/auth/verify-business") ||
+            path.startsWith("/api/oauth/client/") ||
             path.startsWith("/ws") ||
             path.startsWith("/swagger-ui") ||
             path.startsWith("/v3/api-docs") ||
