@@ -8,7 +8,6 @@ import com.btctech.mailapp.entity.RefreshToken;
 import com.btctech.mailapp.entity.User;
 import com.btctech.mailapp.exception.MailException;
 import com.btctech.mailapp.repository.RefreshTokenRepository;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import org.springframework.beans.factory.annotation.Value;
@@ -38,7 +37,6 @@ import java.util.stream.Collectors;
 
 @Slf4j
 @Service
-@RequiredArgsConstructor
 public class AuthService {
 
     @Value("${spring.mail.from:${SPRING_MAIL_FROM:${mail.from:${MAIL_FROM:${spring.mail.username:${SPRING_MAIL_USERNAME:noreply@bnxmail.com}}}}}}")
@@ -662,6 +660,35 @@ public class AuthService {
 
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private org.springframework.transaction.PlatformTransactionManager transactionManager;
+
+    public AuthService(
+            RefreshTokenRepository refreshTokenRepository,
+            com.btctech.mailapp.repository.AppealRepository appealRepository,
+            JwtUtil jwtUtil,
+            MailboxService mailboxService,
+            SessionService sessionService,
+            UserService userService,
+            UserRepository userRepository,
+            MailAccountRepository mailAccountRepository,
+            PasswordResetTokenRepository passwordResetTokenRepository,
+            JavaMailSender javaMailSender,
+            com.btctech.mailapp.repository.BusinessProfileRepository businessProfileRepository,
+            com.btctech.mailapp.repository.ExternalAppSessionRepository externalAppSessionRepository,
+            SimpMessagingTemplate messagingTemplate) {
+        this.refreshTokenRepository = refreshTokenRepository;
+        this.appealRepository = appealRepository;
+        this.jwtUtil = jwtUtil;
+        this.mailboxService = mailboxService;
+        this.sessionService = sessionService;
+        this.userService = userService;
+        this.userRepository = userRepository;
+        this.mailAccountRepository = mailAccountRepository;
+        this.passwordResetTokenRepository = passwordResetTokenRepository;
+        this.javaMailSender = javaMailSender;
+        this.businessProfileRepository = businessProfileRepository;
+        this.externalAppSessionRepository = externalAppSessionRepository;
+        this.messagingTemplate = messagingTemplate;
+    }
 
     @Transactional
     public void submitAppeal(String email, String message) {
