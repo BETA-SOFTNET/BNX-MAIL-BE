@@ -151,49 +151,26 @@ public class OAuthService {
         }
         validateAccountEligibility(client, user);
 
-        // 2. Record SSO Session
-        String location = null;
-        String lat = null;
-        String lon = null;
-        try {
-            if (ipAddress != null && !ipAddress.equals("127.0.0.1") && !ipAddress.equals("0:0:0:0:0:0:0:1") && !ipAddress.startsWith("192.168.")) {
-                java.net.URL url = new java.net.URL("http://ip-api.com/line/" + ipAddress);
-                java.net.HttpURLConnection con = (java.net.HttpURLConnection) url.openConnection();
-                con.setRequestMethod("GET");
-                con.setConnectTimeout(2000);
-                con.setReadTimeout(2000);
-
-                java.io.BufferedReader in = new java.io.BufferedReader(new java.io.InputStreamReader(con.getInputStream()));
-                java.util.List<String> lines = new java.util.ArrayList<>();
-                String line;
-                while ((line = in.readLine()) != null) {
-                    lines.add(line);
-                }
-                in.close();
-
-                if (lines.size() >= 14 && "success".equals(lines.get(0))) {
-                    location = lines.get(5) + ", " + lines.get(4) + ", " + lines.get(2);
-                    lat = lines.get(7);
-                    lon = lines.get(8);
-                }
-            }
-        } catch (Exception e) {
-            System.err.println("Failed to fetch location for IP: " + ipAddress);
-        }
-
+        // 2. Record SSO Session immediately without blocking on external GeoIP calls
         String tokenJti = UUID.randomUUID().toString();
         com.btctech.mailapp.entity.ExternalAppSession session = com.btctech.mailapp.entity.ExternalAppSession.builder()
                 .user(user)
                 .clientApp(client)
                 .ipAddress(ipAddress)
                 .userAgent(userAgent)
-                .location(location)
-                .latitude(lat)
-                .longitude(lon)
+                .location(null)
+                .latitude(null)
+                .longitude(null)
                 .revoked(false)
                 .tokenJti(tokenJti)
                 .build();
         session = externalAppSessionRepository.save(session);
+        final Long createdSessionId = session.getId();
+
+        if (createdSessionId != null && isPublicGeoIp(ipAddress)) {
+            final String finalIp = ipAddress.trim();
+            java.util.concurrent.CompletableFuture.runAsync(() -> resolveExternalSessionGeoIpAsync(createdSessionId, finalIp));
+        }
 
         // 3. Remove code after single use (already removed atomically above; ensure absent)
         codeStore.remove(code);
@@ -685,6 +662,52 @@ public class OAuthService {
         }
 
         return false;
+    }
+
+    private boolean isPublicGeoIp(String ipAddress) {
+        if (ipAddress == null) {
+            return false;
+        }
+        String ip = ipAddress.trim();
+        return !ip.isEmpty()
+                && !ip.equals("127.0.0.1")
+                && !ip.equals("0:0:0:0:0:0:0:1")
+                && !ip.equals("::1")
+                && !ip.startsWith("192.168.")
+                && !ip.startsWith("10.");
+    }
+
+    private void resolveExternalSessionGeoIpAsync(Long sessionId, String ipAddress) {
+        try {
+            java.net.URL url = new java.net.URL("http://ip-api.com/line/" + ipAddress);
+            java.net.HttpURLConnection con = (java.net.HttpURLConnection) url.openConnection();
+            con.setRequestMethod("GET");
+            con.setConnectTimeout(2000);
+            con.setReadTimeout(2000);
+
+            java.util.List<String> lines = new java.util.ArrayList<>();
+            try (java.io.BufferedReader in = new java.io.BufferedReader(
+                    new java.io.InputStreamReader(con.getInputStream()))) {
+                String line;
+                while ((line = in.readLine()) != null) {
+                    lines.add(line);
+                }
+            }
+
+            if (lines.size() >= 14 && "success".equals(lines.get(0))) {
+                String loc = lines.get(5) + ", " + lines.get(4) + ", " + lines.get(2);
+                String resolvedLat = lines.get(7);
+                String resolvedLon = lines.get(8);
+                externalAppSessionRepository.findById(sessionId).ifPresent(existing -> {
+                    existing.setLocation(loc);
+                    existing.setLatitude(resolvedLat);
+                    existing.setLongitude(resolvedLon);
+                    externalAppSessionRepository.save(existing);
+                });
+            }
+        } catch (Exception e) {
+            log.debug("Failed to fetch location asynchronously for IP {}: {}", ipAddress, e.getMessage());
+        }
     }
 
     private static record AuthCodeData(String clientId, Long userId, String email, String redirectUri, String state, long expiry) {}

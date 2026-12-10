@@ -660,6 +660,9 @@ public class AuthService {
     private final JavaMailSender javaMailSender;
     private final com.btctech.mailapp.repository.BusinessProfileRepository businessProfileRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.transaction.PlatformTransactionManager transactionManager;
+
     @Transactional
     public void submitAppeal(String email, String message) {
         User user = userService.getUserByEmailOrUsername(email);
@@ -920,10 +923,20 @@ public class AuthService {
         log.info("✓ Session {} revoked for user {}", sessionId, user.getUsername());
     }
 
+    private record RefreshTxResult(
+            LoginResponseData response,
+            Long userId,
+            Long primaryMailAccountId,
+            String password,
+            String accessToken,
+            String username,
+            String primaryEmail) {}
+
     /**
-     * Rotate or refresh access token using refresh token
+     * Rotate or refresh access token using refresh token.
+     * Separates the core DB refresh transaction from session migration so one request
+     * never holds two Hikari connections simultaneously (REQUIRES_NEW pool exhaustion).
      */
-    @Transactional(noRollbackFor = { MailException.class, com.btctech.mailapp.exception.MailSecurityException.class })
     public LoginResponseData refreshToken(TokenRefreshRequest request) {
         if (request == null || request.getRefreshToken() == null || request.getRefreshToken().trim().isEmpty()) {
             throw new MailException("Refresh token is required");
@@ -941,6 +954,36 @@ public class AuthService {
         Long tokenUserId = jwtUtil.extractUserId(requestRefreshToken);
         String claimSubject = refreshClaims.getSubject() != null ? refreshClaims.getSubject().trim() : null;
 
+        RefreshTxResult txResult = executeInRefreshTransaction(
+                () -> executeRefreshCore(requestRefreshToken, tokenUserId, claimSubject));
+
+        if (txResult.password() != null && txResult.primaryMailAccountId() != null && txResult.userId() != null) {
+            try {
+                sessionService.createSession(
+                        txResult.userId(),
+                        txResult.primaryMailAccountId(),
+                        txResult.password(),
+                        txResult.accessToken());
+                log.info("✓ Migrated session to new access token for user: {} (account: {})",
+                        txResult.username(), txResult.primaryEmail());
+            } catch (Exception e) {
+                log.warn("⚠ Could not migrate password session during token refresh: {}", e.getMessage());
+            }
+        }
+
+        return txResult.response();
+    }
+
+    private <T> T executeInRefreshTransaction(java.util.function.Supplier<T> work) {
+        if (transactionManager == null) {
+            return work.get();
+        }
+        org.springframework.transaction.support.TransactionTemplate template =
+                new org.springframework.transaction.support.TransactionTemplate(transactionManager);
+        return template.execute(status -> work.get());
+    }
+
+    private RefreshTxResult executeRefreshCore(String requestRefreshToken, Long tokenUserId, String claimSubject) {
         java.util.Optional<RefreshToken> tokenOpt;
         try {
             tokenOpt = refreshTokenRepository.findByToken(requestRefreshToken);
@@ -1022,9 +1065,9 @@ public class AuthService {
 
         String accessToken = jwtUtil.generateTokenForUser(user, identifier);
 
-        // Migrate password session to new access token (runs via SessionService REQUIRES_NEW so failures never roll back refresh)
+        String password = null;
         try {
-            String password = user.getId() != null ? sessionService.getPasswordByUserId(user.getId()) : null;
+            password = user.getId() != null ? sessionService.getPasswordByUserId(user.getId()) : null;
 
             if (password == null && primaryAccount != null && primaryAccount.getEncryptedPassword() != null) {
                 try {
@@ -1050,18 +1093,22 @@ public class AuthService {
                 }
             }
 
-            if (password != null && primaryAccount != null && primaryAccount.getId() != null && user.getId() != null) {
-                sessionService.createSession(user.getId(), primaryAccount.getId(), password, accessToken);
-                log.info("✓ Migrated session to new access token for user: {} (account: {})",
-                        user.getUsername(), primaryAccount.getEmail());
-            } else {
+            if (password == null || primaryAccount == null || primaryAccount.getId() == null || user.getId() == null) {
                 log.warn("⚠ Session password unavailable during token refresh for user: {}", user.getUsername());
             }
         } catch (Exception e) {
-            log.warn("⚠ Could not migrate password session during token refresh: {}", e.getMessage());
+            log.warn("⚠ Could not resolve password session during token refresh: {}", e.getMessage());
         }
 
-        return buildLoginResponse(user, false, accessToken, canonicalRefreshToken);
+        LoginResponseData response = buildLoginResponse(user, false, accessToken, canonicalRefreshToken);
+        return new RefreshTxResult(
+                response,
+                user.getId(),
+                primaryAccount != null ? primaryAccount.getId() : null,
+                password,
+                accessToken,
+                user.getUsername(),
+                primaryAccount != null ? primaryAccount.getEmail() : null);
     }
 
     private User extractUserSafely(RefreshToken token) {

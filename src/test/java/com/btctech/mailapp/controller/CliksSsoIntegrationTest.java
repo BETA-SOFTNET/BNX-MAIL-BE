@@ -616,8 +616,10 @@ class CliksSsoIntegrationTest {
                 .andExpect(status().isOk())
                 .andReturn().getResponse().getContentAsString()).path("data").path("code").asText();
 
+        long tokenStartNs = System.nanoTime();
         mockMvc.perform(post("/api/oauth/token")
                         .header("Authorization", "Bearer " + oauthTokenBackA)
+                        .header("X-Forwarded-For", "203.0.113.10")
                         .contentType(MediaType.APPLICATION_JSON)
                         .content(objectMapper.writeValueAsString(Map.of(
                                 "grantType", "authorization_code",
@@ -629,5 +631,7 @@ class CliksSsoIntegrationTest {
                 .andExpect(jsonPath("$.data.access_token").isNotEmpty())
                 .andExpect(jsonPath("$.data.user.userId").value(202))
                 .andExpect(jsonPath("$.data.user.email").value("bob@bnxmail.com"));
+        long tokenElapsedMs = (System.nanoTime() - tokenStartNs) / 1_000_000L;
+        assertTrue(tokenElapsedMs < 1500, "POST /api/oauth/token must not block on GeoIP lookup (took " + tokenElapsedMs + " ms)");
     }
 }
