@@ -196,4 +196,87 @@ class AuthRefreshAndMailboxErrorIsolationTest {
         assertEquals("MAILBOX_AUTH_FAILED", imapFailSent.getBody().getErrorCode());
         assertFalse(imapFailSent.getBody().getMessage().toLowerCase().contains("session expired"));
     }
+
+    @Test
+    @DisplayName("AuthService.refreshToken handles null expiryDate, missing User entity, duplicate BusinessProfile, and non-refresh token without 500")
+    void testRefreshTokenEdgeCasesDoNotCause500() {
+        RefreshTokenRepository refreshRepo = mock(RefreshTokenRepository.class);
+        UserService userService = mock(UserService.class);
+        UserRepository userRepository = mock(UserRepository.class);
+        MailboxService mailboxService = mock(MailboxService.class);
+        SessionService sessionService = mock(SessionService.class);
+        BusinessProfileRepository businessProfileRepository = mock(BusinessProfileRepository.class);
+        ExternalAppSessionRepository externalAppSessionRepository = mock(ExternalAppSessionRepository.class);
+
+        AuthService realAuthService = new AuthService(
+                refreshRepo,
+                mock(com.btctech.mailapp.repository.AppealRepository.class),
+                jwtUtil,
+                mailboxService,
+                sessionService,
+                userService,
+                userRepository,
+                mock(com.btctech.mailapp.repository.MailAccountRepository.class),
+                mock(com.btctech.mailapp.repository.PasswordResetTokenRepository.class),
+                mock(org.springframework.mail.javamail.JavaMailSender.class),
+                businessProfileRepository,
+                externalAppSessionRepository,
+                mock(org.springframework.messaging.simp.SimpMessagingTemplate.class)
+        );
+
+        User businessUser = new User();
+        businessUser.setId(88L);
+        businessUser.setUsername("biz88");
+        businessUser.setEmail("biz88@company.com");
+        businessUser.setActive(true);
+        businessUser.setAccountType(com.btctech.mailapp.entity.AccountType.BUSINESS);
+
+        String refreshJwt = jwtUtil.generateRefreshTokenForUser(businessUser, businessUser.getEmail());
+
+        // 1. Null expiryDate on DB entity -> treated as expired (MailException -> 401), never NullPointerException (500)
+        com.btctech.mailapp.entity.RefreshToken nullExpiryRt = com.btctech.mailapp.entity.RefreshToken.builder()
+                .id(1L).user(businessUser).token(refreshJwt).revoked(false).expiryDate(null).build();
+        when(refreshRepo.findByToken(refreshJwt)).thenReturn(java.util.Optional.of(nullExpiryRt));
+        TokenRefreshRequest req = new TokenRefreshRequest();
+        req.setRefreshToken(refreshJwt);
+        assertThrows(MailException.class, () -> realAuthService.refreshToken(req));
+        verify(refreshRepo, never()).delete(any());
+
+        // 2. Active recent refresh token + duplicate BusinessProfile rows + missing MailAccount save -> succeeds cleanly without 500
+        com.btctech.mailapp.entity.RefreshToken validRt = com.btctech.mailapp.entity.RefreshToken.builder()
+                .id(2L).user(businessUser).token(refreshJwt).revoked(false)
+                .expiryDate(java.time.Instant.now().plusMillis(2592000000L)).build();
+        when(refreshRepo.findByToken(refreshJwt)).thenReturn(java.util.Optional.of(validRt));
+        when(mailboxService.getUserEmails(88L)).thenReturn(Collections.emptyList());
+        when(businessProfileRepository.findByUserId(88L))
+                .thenThrow(new org.springframework.dao.IncorrectResultSizeDataAccessException(1, 2));
+
+        LoginResponseData refreshed = realAuthService.refreshToken(req);
+        assertNotNull(refreshed.getAccessToken());
+        assertEquals(refreshJwt, refreshed.getRefreshToken());
+        // Fresh 30-day token should NOT trigger needless UPDATE lock on refresh_tokens
+        verify(refreshRepo, never()).save(any());
+
+        // 3. OAuth access token cannot be used as a refresh token -> MailException (401), not 500
+        java.util.Map<String, Object> oauthClaims = new java.util.HashMap<>();
+        oauthClaims.put("userId", 88L);
+        oauthClaims.put("client_id", "cliks-business");
+        oauthClaims.put("session_id", 9L);
+        oauthClaims.put("token_type", "oauth_access_token");
+        String oauthJwt = jwtUtil.generateTokenWithClaims(oauthClaims, "biz88@company.com");
+        TokenRefreshRequest oauthReq = new TokenRefreshRequest();
+        oauthReq.setRefreshToken(oauthJwt);
+        assertThrows(MailException.class, () -> realAuthService.refreshToken(oauthReq));
+
+        // 4. EntityNotFoundException on AuthController.refresh maps to 401 REFRESH_TOKEN_INVALID, not 500
+        AuthService throwingService = mock(AuthService.class);
+        when(throwingService.refreshToken(any())).thenThrow(new jakarta.persistence.EntityNotFoundException("User gone"));
+        AuthController controller = new AuthController(
+                userService, mailboxService, jwtUtil, sessionService, throwingService,
+                mock(TwoFactorService.class), mock(SystemSettingRepository.class), businessProfileRepository, userRepository
+        );
+        var entityMissingRes = controller.refresh(req);
+        assertEquals(401, entityMissingRes.getStatusCode().value());
+        assertEquals("REFRESH_TOKEN_INVALID", entityMissingRes.getBody().getErrorCode());
+    }
 }

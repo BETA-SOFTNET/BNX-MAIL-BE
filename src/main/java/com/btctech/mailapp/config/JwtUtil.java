@@ -76,16 +76,22 @@ public class JwtUtil {
         if (user != null && user.getId() != null) {
             claims.put("userId", user.getId());
         }
-        if (user != null && Boolean.TRUE.equals(user.getIsSubId()) && user.getParent() != null) {
-            claims.put("is_sub_id", true);
-            claims.put("parent_account", user.getParent().getUsername());
-            if (user.getBranchId() != null) {
-                claims.put("branch_id", user.getBranchId());
-                claims.put("branchId", user.getBranchId());
-            }
-            if (user.getBranchName() != null) {
-                claims.put("branch_name", user.getBranchName());
-                claims.put("branchName", user.getBranchName());
+        if (user != null && Boolean.TRUE.equals(user.getIsSubId())) {
+            try {
+                if (user.getParent() != null) {
+                    claims.put("is_sub_id", true);
+                    claims.put("parent_account", user.getParent().getUsername());
+                    if (user.getBranchId() != null) {
+                        claims.put("branch_id", user.getBranchId());
+                        claims.put("branchId", user.getBranchId());
+                    }
+                    if (user.getBranchName() != null) {
+                        claims.put("branch_name", user.getBranchName());
+                        claims.put("branchName", user.getBranchName());
+                    }
+                }
+            } catch (Exception ignored) {
+                // Ignore lazy parent resolution failures so token refresh/generation never returns 500
             }
         }
         claims.put("app_name", "BNX Mail");

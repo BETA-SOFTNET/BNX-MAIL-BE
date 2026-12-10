@@ -923,154 +923,171 @@ public class AuthService {
     /**
      * Rotate or refresh access token using refresh token
      */
-    @Transactional
+    @Transactional(noRollbackFor = { MailException.class, com.btctech.mailapp.exception.MailSecurityException.class })
     public LoginResponseData refreshToken(TokenRefreshRequest request) {
         if (request == null || request.getRefreshToken() == null || request.getRefreshToken().trim().isEmpty()) {
             throw new MailException("Refresh token is required");
         }
         String requestRefreshToken = request.getRefreshToken().trim();
 
-        try {
-            io.jsonwebtoken.Claims refreshClaims = jwtUtil.extractAllClaims(requestRefreshToken);
-            if (OAuthService.isExternalTokenClaims(refreshClaims)
-                    && OAuthService.isExternalSessionRevoked(refreshClaims, null, externalAppSessionRepository)) {
+        io.jsonwebtoken.Claims refreshClaims = jwtUtil.extractAllClaims(requestRefreshToken);
+        if (OAuthService.isExternalTokenClaims(refreshClaims)) {
+            if (OAuthService.isExternalSessionRevoked(refreshClaims, null, externalAppSessionRepository)) {
                 throw new MailException(OAuthService.REVOKED_ACCESS_MESSAGE);
             }
-        } catch (MailException me) {
-            throw me;
-        } catch (io.jsonwebtoken.JwtException je) {
-            throw je;
-        } catch (Exception ignored) {}
+            throw new MailException("Refresh token is invalid or not a refresh session token");
+        }
 
-        java.util.Optional<RefreshToken> tokenOpt = refreshTokenRepository.findByToken(requestRefreshToken);
         Long tokenUserId = jwtUtil.extractUserId(requestRefreshToken);
+        String claimSubject = refreshClaims.getSubject() != null ? refreshClaims.getSubject().trim() : null;
+
+        java.util.Optional<RefreshToken> tokenOpt;
+        try {
+            tokenOpt = refreshTokenRepository.findByToken(requestRefreshToken);
+        } catch (org.springframework.dao.IncorrectResultSizeDataAccessException dupEx) {
+            log.warn("[AUTH] Duplicate refresh token lookup encountered; reconciling by user session");
+            tokenOpt = java.util.Optional.empty();
+        }
 
         // Multi-tab session resilience:
         // If the exact refresh token string was rotated or desynchronized across tabs,
-        // extract the userId/subject from the signed token and match against active DB
-        // sessions.
-        if (tokenOpt.isEmpty()) {
-            try {
-                String subject = jwtUtil.extractUsername(requestRefreshToken);
-                if (tokenUserId != null || (subject != null && !subject.trim().isEmpty())) {
-                    User user = userService.resolveUserFromClaims(tokenUserId, subject != null ? subject.trim() : null);
-                    if (user != null && Boolean.TRUE.equals(user.getActive())) {
-                        List<RefreshToken> activeTokens = refreshTokenRepository.findAllByUserAndRevokedFalse(user);
-                        if (activeTokens != null && !activeTokens.isEmpty()) {
-                            tokenOpt = activeTokens.stream()
-                                    .filter(t -> !t.isExpired() && !t.isRevoked())
-                                    .max(java.util.Comparator.comparing(RefreshToken::getExpiryDate));
-                            if (tokenOpt.isPresent()) {
-                                log.info("[AUTH] Multi-tab session reconciled for user: {} (ID: {})",
-                                        user.getUsername(), user.getId());
+        // extract the userId/subject from the signed token and match against active DB sessions.
+        if (tokenOpt.isEmpty() && (tokenUserId != null || (claimSubject != null && !claimSubject.isEmpty()))) {
+            User candidateUser = null;
+            if (tokenUserId != null) {
+                candidateUser = userRepository.findById(tokenUserId).orElse(null);
+            }
+            if (candidateUser == null && claimSubject != null && !claimSubject.isEmpty()) {
+                try {
+                    candidateUser = userService.resolveUserFromClaims(tokenUserId, claimSubject);
+                } catch (Exception ex) {
+                    log.debug("Multi-tab token fallback lookup note: {}", ex.getMessage());
+                }
+            }
+            if (candidateUser != null && Boolean.TRUE.equals(candidateUser.getActive())) {
+                List<RefreshToken> activeTokens = refreshTokenRepository.findAllByUserAndRevokedFalse(candidateUser);
+                if (activeTokens != null && !activeTokens.isEmpty()) {
+                    tokenOpt = activeTokens.stream()
+                            .filter(t -> t != null && !t.isExpired() && !t.isRevoked())
+                            .max(java.util.Comparator.comparing(
+                                    RefreshToken::getExpiryDate,
+                                    java.util.Comparator.nullsFirst(java.util.Comparator.naturalOrder())));
+                    if (tokenOpt.isPresent()) {
+                        log.info("[AUTH] Multi-tab session reconciled for user: {} (ID: {})",
+                                candidateUser.getUsername(), candidateUser.getId());
+                    }
+                }
+            }
+        } else if (tokenOpt.isPresent() && tokenUserId != null) {
+            User owner = extractUserSafely(tokenOpt.get());
+            if (owner != null && !tokenUserId.equals(owner.getId())) {
+                log.error("[AUTH] Refresh token userId mismatch! Claim userId={} vs DB userId={}",
+                        tokenUserId, owner.getId());
+                throw new com.btctech.mailapp.exception.MailSecurityException("Refresh token user mismatch");
+            }
+        }
+
+        RefreshToken activeToken = tokenOpt
+                .map(this::verifyExpiration)
+                .orElseThrow(() -> new MailException("Refresh token is not in database!"));
+
+        // Sliding session: extend expiry ONLY when remaining validity drops below 29 days
+        // so concurrent refreshes do not contend for row locks on the same refresh_tokens row.
+        Instant refreshExtensionThreshold = Instant.now().plusMillis(2592000000L - 86400000L);
+        if (activeToken.getExpiryDate() == null || activeToken.getExpiryDate().isBefore(refreshExtensionThreshold)) {
+            activeToken.setExpiryDate(Instant.now().plusMillis(2592000000L));
+            refreshTokenRepository.save(activeToken);
+        }
+
+        User user = extractUserSafely(activeToken);
+        if (user == null) {
+            throw new MailException("User not associated with refresh token");
+        }
+
+        String canonicalRefreshToken = activeToken.getToken();
+        List<MailAccount> userMailboxes = user.getId() != null ? mailboxService.getUserEmails(user.getId()) : null;
+        MailAccount primaryAccount = userMailboxes != null ? userMailboxes.stream()
+                .filter(java.util.Objects::nonNull)
+                .filter(a -> Boolean.TRUE.equals(a.getIsPrimary()))
+                .findFirst()
+                .orElseGet(() -> userMailboxes.stream().filter(java.util.Objects::nonNull).findFirst().orElse(null))
+                : null;
+
+        String identifier = (primaryAccount != null && primaryAccount.getEmail() != null
+                && !primaryAccount.getEmail().trim().isEmpty())
+                ? primaryAccount.getEmail().trim()
+                : (user.getEmail() != null && !user.getEmail().trim().isEmpty()
+                        ? user.getEmail().trim()
+                        : (user.getUsername() != null ? user.getUsername().trim() : ""));
+
+        String accessToken = jwtUtil.generateTokenForUser(user, identifier);
+
+        // Migrate password session to new access token (runs via SessionService REQUIRES_NEW so failures never roll back refresh)
+        try {
+            String password = user.getId() != null ? sessionService.getPasswordByUserId(user.getId()) : null;
+
+            if (password == null && primaryAccount != null && primaryAccount.getEncryptedPassword() != null) {
+                try {
+                    password = sessionService.decrypt(primaryAccount.getEncryptedPassword());
+                } catch (Exception ex) {
+                    log.warn("Could not decrypt primary account encrypted password: {}", ex.getMessage());
+                }
+            }
+
+            if (password == null && userMailboxes != null) {
+                for (MailAccount acc : userMailboxes) {
+                    if (acc != null && acc.getEncryptedPassword() != null
+                            && !acc.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
+                        try {
+                            String dec = sessionService.decrypt(acc.getEncryptedPassword());
+                            if (dec != null && !dec.isEmpty()) {
+                                password = dec;
+                                break;
                             }
+                        } catch (Exception ignored) {
                         }
                     }
                 }
-            } catch (Exception ex) {
-                log.debug("Multi-tab token fallback check note: {}", ex.getMessage());
             }
-        } else if (tokenUserId != null && tokenOpt.get().getUser() != null
-                && !tokenUserId.equals(tokenOpt.get().getUser().getId())) {
-            log.error("[AUTH] Refresh token userId mismatch! Claim userId={} vs DB userId={}",
-                    tokenUserId, tokenOpt.get().getUser().getId());
-            throw new com.btctech.mailapp.exception.MailSecurityException("Refresh token user mismatch");
+
+            if (password != null && primaryAccount != null && primaryAccount.getId() != null && user.getId() != null) {
+                sessionService.createSession(user.getId(), primaryAccount.getId(), password, accessToken);
+                log.info("✓ Migrated session to new access token for user: {} (account: {})",
+                        user.getUsername(), primaryAccount.getEmail());
+            } else {
+                log.warn("⚠ Session password unavailable during token refresh for user: {}", user.getUsername());
+            }
+        } catch (Exception e) {
+            log.warn("⚠ Could not migrate password session during token refresh: {}", e.getMessage());
         }
 
-        return tokenOpt
-                .map(this::verifyExpiration)
-                .map(token -> {
-                    // Sliding session: extend refresh token validity by 30 days on active use
-                    token.setExpiryDate(Instant.now().plusMillis(2592000000L));
-                    refreshTokenRepository.save(token);
-                    return token;
-                })
-                .map(token -> {
-                    User user = token.getUser();
-                    if (user == null) {
-                        throw new MailException("User not associated with refresh token");
-                    }
-                    String canonicalRefreshToken = token.getToken();
-                    // Identify the primary mailbox account for token subject and IMAP password
-                    // migration
-                    List<MailAccount> userMailboxes = user.getId() != null ? mailboxService.getUserEmails(user.getId())
-                            : null;
-                    MailAccount primaryAccount = userMailboxes != null ? userMailboxes.stream()
-                            .filter(a -> Boolean.TRUE.equals(a.getIsPrimary()))
-                            .findFirst()
-                            .orElseGet(() -> !userMailboxes.isEmpty() ? userMailboxes.get(0) : null) : null;
+        return buildLoginResponse(user, false, accessToken, canonicalRefreshToken);
+    }
 
-                    String identifier = (primaryAccount != null && primaryAccount.getEmail() != null)
-                            ? primaryAccount.getEmail()
-                            : (user.getEmail() != null && !user.getEmail().trim().isEmpty() ? user.getEmail()
-                                    : user.getUsername());
-
-                    String accessToken = jwtUtil.generateTokenForUser(user, identifier);
-
-                    // Migrate password session to new access token
-                    try {
-                        String password = user.getId() != null ? sessionService.getPasswordByUserId(user.getId())
-                                : null;
-
-                        // Fallback 1: check primaryAccount persistent encrypted password
-                        if (password == null && primaryAccount != null
-                                && primaryAccount.getEncryptedPassword() != null) {
-                            try {
-                                password = sessionService.decrypt(primaryAccount.getEncryptedPassword());
-                            } catch (Exception ex) {
-                                log.warn("Could not decrypt primary account encrypted password: {}", ex.getMessage());
-                            }
-                        }
-
-                        // Fallback 2: search all user mailboxes if primaryAccount didn't have AES
-                        // password
-                        if (password == null && userMailboxes != null) {
-                            for (MailAccount acc : userMailboxes) {
-                                if (acc.getEncryptedPassword() != null
-                                        && !acc.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
-                                    try {
-                                        String dec = sessionService.decrypt(acc.getEncryptedPassword());
-                                        if (dec != null && !dec.isEmpty()) {
-                                            password = dec;
-                                            break;
-                                        }
-                                    } catch (Exception ignored) {
-                                    }
-                                }
-                            }
-                        }
-
-                        if (password != null && primaryAccount != null && primaryAccount.getId() != null
-                                && user.getId() != null) {
-                            sessionService.createSession(user.getId(), primaryAccount.getId(), password, accessToken);
-                            if (primaryAccount.getEncryptedPassword() == null
-                                    || primaryAccount.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
-                                try {
-                                    primaryAccount.setEncryptedPassword(sessionService.encrypt(password));
-                                    mailboxService.saveMailAccount(primaryAccount);
-                                } catch (Exception ignored) {}
-                            }
-                            log.info("✓ Migrated session to new access token for user: {} (account: {})",
-                                    user.getUsername(), primaryAccount.getEmail());
-                        } else {
-                            log.warn("⚠ Session password unavailable during token refresh for user: {}",
-                                    user.getUsername());
-                        }
-                    } catch (Exception e) {
-                        log.warn("⚠ Could not migrate password session during token refresh: {}", e.getMessage());
-                    }
-
-                    return buildLoginResponse(user, false, accessToken, canonicalRefreshToken);
-                })
-                .orElseThrow(() -> new MailException("Refresh token is not in database!"));
+    private User extractUserSafely(RefreshToken token) {
+        if (token == null) {
+            return null;
+        }
+        try {
+            User u = token.getUser();
+            if (u != null) {
+                // Touch identifier to ensure proxy is initialized within try/catch
+                u.getId();
+            }
+            return u;
+        } catch (jakarta.persistence.EntityNotFoundException
+                | org.springframework.orm.jpa.JpaObjectRetrievalFailureException ex) {
+            log.warn("[AUTH] Refresh token references missing user entity: {}", ex.getMessage());
+            return null;
+        }
     }
 
     private RefreshToken verifyExpiration(RefreshToken token) {
-        if (token.getUser() == null || Boolean.FALSE.equals(token.getUser().getActive())) {
+        User owner = extractUserSafely(token);
+        if (owner == null || Boolean.FALSE.equals(owner.getActive())) {
             throw new com.btctech.mailapp.exception.MailSecurityException("Account suspended or user not found");
         }
         if (token.isExpired() || token.isRevoked()) {
-            refreshTokenRepository.delete(token);
             throw new MailException("Refresh token was expired or revoked. Please log in again.");
         }
         return token;
@@ -1102,9 +1119,14 @@ public class AuthService {
 
         boolean onboardedVal = true;
         if (user.getAccountType() == com.btctech.mailapp.entity.AccountType.BUSINESS) {
-            onboardedVal = businessProfileRepository.findByUserId(user.getId())
-                    .map(bp -> Boolean.TRUE.equals(bp.getOnboarded()))
-                    .orElse(false);
+            try {
+                onboardedVal = businessProfileRepository.findByUserId(user.getId())
+                        .map(bp -> Boolean.TRUE.equals(bp.getOnboarded()))
+                        .orElse(false);
+            } catch (org.springframework.dao.IncorrectResultSizeDataAccessException ex) {
+                log.warn("Multiple business profiles found for user {}: {}", user.getId(), ex.getMessage());
+                onboardedVal = true;
+            }
         }
 
         Long accessExpiresIn = 900L;

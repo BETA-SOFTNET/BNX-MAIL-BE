@@ -625,6 +625,11 @@ public class AuthController {
             log.warn("[AUTH DIAGNOSTIC] 401 Invalid JWT during token refresh: {}", e.getMessage());
             return ResponseEntity.status(org.springframework.http.HttpStatus.UNAUTHORIZED)
                     .body(ApiResponse.error("Invalid or expired refresh token", "REFRESH_TOKEN_INVALID"));
+        } catch (jakarta.persistence.EntityNotFoundException
+                | org.springframework.orm.jpa.JpaObjectRetrievalFailureException e) {
+            log.warn("[AUTH DIAGNOSTIC] 401 Referenced account missing during token refresh: {}", e.getMessage());
+            return ResponseEntity.status(org.springframework.http.HttpStatus.UNAUTHORIZED)
+                    .body(ApiResponse.error("Session is no longer valid. Please sign in again.", "REFRESH_TOKEN_INVALID"));
         } catch (Exception e) {
             log.error("[AUTH DIAGNOSTIC] Transient/unexpected error during token refresh: {}", e.getMessage(), e);
             return ResponseEntity.status(org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR)

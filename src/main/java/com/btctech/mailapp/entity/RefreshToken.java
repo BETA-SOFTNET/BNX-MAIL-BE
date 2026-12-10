@@ -45,6 +45,6 @@ public class RefreshToken {
     private Instant createdAt = Instant.now();
     
     public boolean isExpired() {
-        return Instant.now().isAfter(expiryDate);
+        return expiryDate == null || Instant.now().isAfter(expiryDate);
     }
 }
