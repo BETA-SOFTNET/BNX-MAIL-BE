@@ -601,5 +601,33 @@ class CliksSsoIntegrationTest {
                                 "state", "revoked-session-1"
                         ))))
                 .andExpect(status().is4xxClientError());
+
+        // Stale/revoked Bearer header accidentally attached to POST /api/oauth/token does not block valid code exchange
+        String loginTokenBob = jwtUtil.generateTokenForUser(personalB, personalB.getEmail());
+        String codeFreshBob = objectMapper.readTree(mockMvc.perform(post("/api/oauth/authorize")
+                        .header("Authorization", "Bearer " + loginTokenBob)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "clientId", "cliks-app",
+                                "redirectUri", "https://cliks.beta-softnet.com/auth",
+                                "state", "tx-bob-stale-header",
+                                "expectedUserId", 202L
+                        ))))
+                .andExpect(status().isOk())
+                .andReturn().getResponse().getContentAsString()).path("data").path("code").asText();
+
+        mockMvc.perform(post("/api/oauth/token")
+                        .header("Authorization", "Bearer " + oauthTokenBackA)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of(
+                                "grantType", "authorization_code",
+                                "code", codeFreshBob,
+                                "clientId", "cliks-app",
+                                "clientSecret", "secure-cliks-secret-2026"
+                        ))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.data.access_token").isNotEmpty())
+                .andExpect(jsonPath("$.data.user.userId").value(202))
+                .andExpect(jsonPath("$.data.user.email").value("bob@bnxmail.com"));
     }
 }
