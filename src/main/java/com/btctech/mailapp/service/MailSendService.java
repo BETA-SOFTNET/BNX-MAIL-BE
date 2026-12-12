@@ -84,16 +84,16 @@ public class MailSendService {
     );
 
     @Value("${mail.smtp.host:localhost}")
-    private String smtpHost;
+    private String smtpHost = "localhost";
 
     @Value("${mail.smtp.port:25}")
-    private int smtpPort;
+    private int smtpPort = 25;
 
     @Value("${mail.imap.host:localhost}")
-    private String imapHost;
+    private String imapHost = "localhost";
 
     @Value("${mail.imap.port:143}")
-    private int imapPort;
+    private int imapPort = 143;
 
 
     public String sendMail(String fromEmail, String password, SendMailRequest request) {
@@ -127,119 +127,13 @@ public class MailSendService {
             log.debug("SMTP Config: host={}, port={}", smtpHost, smtpPort);
             
             Session session = Session.getInstance(props);
-            MimeMessage message = new MimeMessage(session);
-            // message.setHeader(
-            //     "Message-ID",
-            //     "<" + java.util.UUID.randomUUID() + "@mail.bnxmail.com>"
-            // );
-            
-            InternetAddress fromAddress;
-            if (request.getFromName() != null && !request.getFromName().isEmpty()) {
-                fromAddress = new InternetAddress(fromEmail, request.getFromName(), "UTF-8");
-            } else {
-                fromAddress = new InternetAddress(fromEmail);
-            }
-            message.setFrom(fromAddress);
-            message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(request.getTo()));
-            
-            if (request.getCc() != null && !request.getCc().isEmpty()) {
-                message.setRecipients(Message.RecipientType.CC, InternetAddress.parse(request.getCc()));
-            }
-            
-            if (request.getBcc() != null && !request.getBcc().isEmpty()) {
-                message.setRecipients(Message.RecipientType.BCC, InternetAddress.parse(request.getBcc()));
-            }
-            
-            message.setSubject(request.getSubject());
-
-            if (request.getInReplyTo() != null && !request.getInReplyTo().trim().isEmpty()) {
-                message.setHeader("In-Reply-To", request.getInReplyTo().trim());
-            }
-            if (request.getReferences() != null && !request.getReferences().trim().isEmpty()) {
-                message.setHeader("References", request.getReferences().trim());
-            }
-
-            // Read Receipt Request Headers (RFC 2298 / RFC 3798 & custom BNX tracking)
-            if (Boolean.TRUE.equals(request.getRequestReadReceipt())) {
-                message.setHeader("Disposition-Notification-To", fromEmail);
-                message.setHeader("Return-Receipt-To", fromEmail);
-                if (request.getReadReceiptId() != null && !request.getReadReceiptId().trim().isEmpty()) {
-                    message.setHeader("X-BNX-Read-Receipt-Id", request.getReadReceiptId().trim());
-                }
-                log.info("Appended read receipt headers to email (receiptId={})", request.getReadReceiptId());
-            }
-
             List<AttachmentInfo> resolvedAttachments = resolveSendAttachments(fromEmail, request);
-            String bodyContent = request.getBody() != null ? request.getBody() : "";
-            boolean isHtml = Boolean.TRUE.equals(request.getIsHtml());
+            MimeMessage message = buildOutboundMimeMessage(session, fromEmail, request, resolvedAttachments);
 
-            if (!resolvedAttachments.isEmpty()) {
-                Multipart multipart = new MimeMultipart("mixed");
-
-                MimeBodyPart bodyContainer = new MimeBodyPart();
-                if (isHtml) {
-                    MimeMultipart alternative = new MimeMultipart("alternative");
-                    MimeBodyPart textPart = new MimeBodyPart();
-                    textPart.setText(stripHtmlFallback(bodyContent), "utf-8");
-                    MimeBodyPart htmlPart = new MimeBodyPart();
-                    htmlPart.setContent(bodyContent, "text/html; charset=utf-8");
-                    alternative.addBodyPart(textPart);
-                    alternative.addBodyPart(htmlPart);
-                    bodyContainer.setContent(alternative);
-                } else {
-                    bodyContainer.setText(bodyContent, "utf-8");
-                }
-                multipart.addBodyPart(bodyContainer);
-
-                for (AttachmentInfo attachment : resolvedAttachments) {
-                    if (attachment == null) continue;
-                    String safeName = (attachment.getFileName() != null && !attachment.getFileName().trim().isEmpty())
-                            ? attachment.getFileName().trim()
-                            : (attachment.getFilePath() != null ? new File(attachment.getFilePath()).getName() : "attachment");
-                    File f = resolveAttachmentFileOrThrow(attachment, request.getDraftId(), safeName);
-                    String resolvedMime = resolveMimeType(safeName, f);
-
-                    MimeBodyPart attachPart = new MimeBodyPart();
-                    FileDataSource dataSource = new FileDataSource(f) {
-                        @Override
-                        public String getContentType() {
-                            return resolvedMime;
-                        }
-                    };
-                    attachPart.setDataHandler(new DataHandler(dataSource));
-                    attachPart.setFileName(MimeUtility.encodeText(safeName, "UTF-8", null));
-                    attachPart.setDisposition(Part.ATTACHMENT);
-                    multipart.addBodyPart(attachPart);
-                }
-
-                message.setContent(multipart);
-            } else {
-                if (isHtml) {
-                    MimeMultipart alternative = new MimeMultipart("alternative");
-
-                    MimeBodyPart textPart = new MimeBodyPart();
-                    textPart.setText(stripHtmlFallback(bodyContent), "utf-8");
-
-                    MimeBodyPart htmlPart = new MimeBodyPart();
-                    htmlPart.setContent(bodyContent, "text/html; charset=utf-8");
-
-                    alternative.addBodyPart(textPart);
-                    alternative.addBodyPart(htmlPart);
-
-                    message.setContent(alternative);
-                } else {
-                    message.setText(bodyContent, "utf-8");
-                }
-            }
-            
-            message.setSentDate(new java.util.Date());
-            
             log.info("Sending email to SMTP server (attachments={})...", resolvedAttachments.size());
-            message.saveChanges();
-            String messageId = "<" + UUID.randomUUID() + "@mail.bnxmail.com>";
-            message.setHeader("Message-ID", messageId);
+            String messageId = message.getHeader("Message-ID", null);
 
-            log.info("Message-ID generated: {}", message.getHeader("Message-ID", null));
+            log.info("Message-ID generated: {}", messageId);
             // Transport.send(message);
             Transport transport = session.getTransport("smtp");
             transport.connect();
@@ -350,6 +244,117 @@ public class MailSendService {
         } catch (Exception e) {
             log.error("Critical error in bulk send for {}: {}", fromEmail, e.getMessage());
         }
+    }
+
+    MimeMessage buildOutboundMimeMessage(
+            Session session,
+            String fromEmail,
+            SendMailRequest request,
+            List<AttachmentInfo> resolvedAttachments) throws Exception {
+        MimeMessage message = new MimeMessage(session);
+
+        InternetAddress fromAddress;
+        if (request.getFromName() != null && !request.getFromName().isEmpty()) {
+            fromAddress = new InternetAddress(fromEmail, request.getFromName(), "UTF-8");
+        } else {
+            fromAddress = new InternetAddress(fromEmail);
+        }
+        message.setFrom(fromAddress);
+        message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(request.getTo()));
+
+        if (request.getCc() != null && !request.getCc().isEmpty()) {
+            message.setRecipients(Message.RecipientType.CC, InternetAddress.parse(request.getCc()));
+        }
+
+        if (request.getBcc() != null && !request.getBcc().isEmpty()) {
+            message.setRecipients(Message.RecipientType.BCC, InternetAddress.parse(request.getBcc()));
+        }
+
+        message.setSubject(request.getSubject(), "UTF-8");
+
+        if (request.getInReplyTo() != null && !request.getInReplyTo().trim().isEmpty()) {
+            message.setHeader("In-Reply-To", request.getInReplyTo().trim());
+        }
+        if (request.getReferences() != null && !request.getReferences().trim().isEmpty()) {
+            message.setHeader("References", request.getReferences().trim());
+        }
+
+        if (Boolean.TRUE.equals(request.getRequestReadReceipt())) {
+            message.setHeader("Disposition-Notification-To", fromEmail);
+            message.setHeader("Return-Receipt-To", fromEmail);
+            if (request.getReadReceiptId() != null && !request.getReadReceiptId().trim().isEmpty()) {
+                message.setHeader("X-BNX-Read-Receipt-Id", request.getReadReceiptId().trim());
+            }
+            log.info("Appended read receipt headers to email (receiptId={})", request.getReadReceiptId());
+        }
+
+        String bodyContent = request.getBody() != null ? request.getBody() : "";
+        boolean isHtml = Boolean.TRUE.equals(request.getIsHtml());
+
+        if (resolvedAttachments != null && !resolvedAttachments.isEmpty()) {
+            Multipart multipart = new MimeMultipart("mixed");
+
+            MimeBodyPart bodyContainer = new MimeBodyPart();
+            if (isHtml) {
+                MimeMultipart alternative = new MimeMultipart("alternative");
+                MimeBodyPart textPart = new MimeBodyPart();
+                textPart.setText(stripHtmlFallback(bodyContent), "utf-8");
+                MimeBodyPart htmlPart = new MimeBodyPart();
+                htmlPart.setContent(bodyContent, "text/html; charset=utf-8");
+                alternative.addBodyPart(textPart);
+                alternative.addBodyPart(htmlPart);
+                bodyContainer.setContent(alternative);
+            } else {
+                bodyContainer.setText(bodyContent, "utf-8");
+            }
+            multipart.addBodyPart(bodyContainer);
+
+            for (AttachmentInfo attachment : resolvedAttachments) {
+                if (attachment == null) continue;
+                String safeName = (attachment.getFileName() != null && !attachment.getFileName().trim().isEmpty())
+                        ? attachment.getFileName().trim()
+                        : (attachment.getFilePath() != null ? new File(attachment.getFilePath()).getName() : "attachment");
+                File f = resolveAttachmentFileOrThrow(attachment, request.getDraftId(), safeName);
+                String resolvedMime = resolveMimeType(safeName, f);
+
+                MimeBodyPart attachPart = new MimeBodyPart();
+                FileDataSource dataSource = new FileDataSource(f) {
+                    @Override
+                    public String getContentType() {
+                        return resolvedMime;
+                    }
+                };
+                attachPart.setDataHandler(new DataHandler(dataSource));
+                attachPart.setFileName(MimeUtility.encodeText(safeName, "UTF-8", null));
+                attachPart.setDisposition(Part.ATTACHMENT);
+                multipart.addBodyPart(attachPart);
+            }
+
+            message.setContent(multipart);
+        } else {
+            if (isHtml) {
+                MimeMultipart alternative = new MimeMultipart("alternative");
+
+                MimeBodyPart textPart = new MimeBodyPart();
+                textPart.setText(stripHtmlFallback(bodyContent), "utf-8");
+
+                MimeBodyPart htmlPart = new MimeBodyPart();
+                htmlPart.setContent(bodyContent, "text/html; charset=utf-8");
+
+                alternative.addBodyPart(textPart);
+                alternative.addBodyPart(htmlPart);
+
+                message.setContent(alternative);
+            } else {
+                message.setText(bodyContent, "utf-8");
+            }
+        }
+
+        message.setSentDate(new java.util.Date());
+        message.saveChanges();
+        String messageId = "<" + UUID.randomUUID() + "@mail.bnxmail.com>";
+        message.setHeader("Message-ID", messageId);
+        return message;
     }
 
     private List<AttachmentInfo> resolveSendAttachments(String fromEmail, SendMailRequest request) {
