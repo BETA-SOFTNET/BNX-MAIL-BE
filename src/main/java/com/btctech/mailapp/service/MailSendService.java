@@ -3,15 +3,25 @@ package com.btctech.mailapp.service;
 import com.btctech.mailapp.dto.BulkMailRequest;
 import com.btctech.mailapp.dto.SendMailRequest;
 import com.btctech.mailapp.dto.AttachmentInfo;
+import com.btctech.mailapp.entity.MailAccount;
+import com.btctech.mailapp.entity.MailDraft;
 import com.btctech.mailapp.exception.MailException;
 import com.btctech.mailapp.entity.StarredEmail;
+import com.btctech.mailapp.repository.MailAccountRepository;
+import com.btctech.mailapp.repository.MailDraftRepository;
 import com.btctech.mailapp.repository.StarredEmailRepository;
+import com.fasterxml.jackson.core.type.TypeReference;
+import com.fasterxml.jackson.databind.ObjectMapper;
+import jakarta.activation.DataHandler;
+import jakarta.activation.FileDataSource;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Async;
 import jakarta.mail.*;
 import jakarta.mail.internet.InternetAddress;
 import jakarta.mail.internet.MimeMessage;
 import jakarta.mail.internet.MimeBodyPart;
 import jakarta.mail.internet.MimeMultipart;
+import jakarta.mail.internet.MimeUtility;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.annotation.Value;
@@ -19,9 +29,13 @@ import org.springframework.stereotype.Service;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.util.ArrayList;
 import java.util.List;
+import java.util.Locale;
+import java.util.Map;
+import java.util.Objects;
 import java.util.Properties;
-
 import java.util.UUID;
 
 @Slf4j
@@ -33,6 +47,41 @@ public class MailSendService {
     private final StarredEmailRepository starredEmailRepository;
     private final SmartImportanceService smartImportanceService;
     private final ReadReceiptService readReceiptService;
+
+    @Autowired(required = false)
+    private FileStorageService fileStorageService;
+
+    @Autowired(required = false)
+    private MailDraftRepository mailDraftRepository;
+
+    @Autowired(required = false)
+    private MailAccountRepository mailAccountRepository;
+
+    @Autowired(required = false)
+    private ObjectMapper objectMapper;
+
+    private static final Map<String, String> EXTENSION_MIME_MAP = Map.ofEntries(
+            Map.entry("png", "image/png"),
+            Map.entry("jpg", "image/jpeg"),
+            Map.entry("jpeg", "image/jpeg"),
+            Map.entry("gif", "image/gif"),
+            Map.entry("webp", "image/webp"),
+            Map.entry("svg", "image/svg+xml"),
+            Map.entry("bmp", "image/bmp"),
+            Map.entry("pdf", "application/pdf"),
+            Map.entry("doc", "application/msword"),
+            Map.entry("docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+            Map.entry("xls", "application/vnd.ms-excel"),
+            Map.entry("xlsx", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+            Map.entry("ppt", "application/vnd.ms-powerpoint"),
+            Map.entry("pptx", "application/vnd.openxmlformats-officedocument.presentationml.presentation"),
+            Map.entry("zip", "application/zip"),
+            Map.entry("rar", "application/vnd.rar"),
+            Map.entry("7z", "application/x-7z-compressed"),
+            Map.entry("txt", "text/plain"),
+            Map.entry("csv", "text/csv"),
+            Map.entry("json", "application/json")
+    );
 
     @Value("${mail.smtp.host:localhost}")
     private String smtpHost;
@@ -103,6 +152,13 @@ public class MailSendService {
             
             message.setSubject(request.getSubject());
 
+            if (request.getInReplyTo() != null && !request.getInReplyTo().trim().isEmpty()) {
+                message.setHeader("In-Reply-To", request.getInReplyTo().trim());
+            }
+            if (request.getReferences() != null && !request.getReferences().trim().isEmpty()) {
+                message.setHeader("References", request.getReferences().trim());
+            }
+
             // Read Receipt Request Headers (RFC 2298 / RFC 3798 & custom BNX tracking)
             if (Boolean.TRUE.equals(request.getRequestReadReceipt())) {
                 message.setHeader("Disposition-Notification-To", fromEmail);
@@ -112,63 +168,73 @@ public class MailSendService {
                 }
                 log.info("Appended read receipt headers to email (receiptId={})", request.getReadReceiptId());
             }
-            
-            if (request.getAttachments() != null && !request.getAttachments().isEmpty()) {
-                Multipart multipart = new MimeMultipart();
-                MimeBodyPart messageBodyPart = new MimeBodyPart();
-                if (request.getIsHtml() != null && request.getIsHtml()) {
-                    messageBodyPart.setContent(request.getBody(), "text/html; charset=utf-8");
-                } else {
-                    messageBodyPart.setText(request.getBody(), "utf-8");
-                }
-                multipart.addBodyPart(messageBodyPart);
 
-  
-                for (AttachmentInfo attachment : request.getAttachments()) {
+            List<AttachmentInfo> resolvedAttachments = resolveSendAttachments(fromEmail, request);
+            String bodyContent = request.getBody() != null ? request.getBody() : "";
+            boolean isHtml = Boolean.TRUE.equals(request.getIsHtml());
+
+            if (!resolvedAttachments.isEmpty()) {
+                Multipart multipart = new MimeMultipart("mixed");
+
+                MimeBodyPart bodyContainer = new MimeBodyPart();
+                if (isHtml) {
+                    MimeMultipart alternative = new MimeMultipart("alternative");
+                    MimeBodyPart textPart = new MimeBodyPart();
+                    textPart.setText(stripHtmlFallback(bodyContent), "utf-8");
+                    MimeBodyPart htmlPart = new MimeBodyPart();
+                    htmlPart.setContent(bodyContent, "text/html; charset=utf-8");
+                    alternative.addBodyPart(textPart);
+                    alternative.addBodyPart(htmlPart);
+                    bodyContainer.setContent(alternative);
+                } else {
+                    bodyContainer.setText(bodyContent, "utf-8");
+                }
+                multipart.addBodyPart(bodyContainer);
+
+                for (AttachmentInfo attachment : resolvedAttachments) {
+                    if (attachment == null) continue;
+                    String safeName = (attachment.getFileName() != null && !attachment.getFileName().trim().isEmpty())
+                            ? attachment.getFileName().trim()
+                            : (attachment.getFilePath() != null ? new File(attachment.getFilePath()).getName() : "attachment");
+                    File f = resolveAttachmentFileOrThrow(attachment, request.getDraftId(), safeName);
+                    String resolvedMime = resolveMimeType(safeName, f);
+
                     MimeBodyPart attachPart = new MimeBodyPart();
-                    try {
-                        File f = new File(attachment.getFilePath());
-                        if (f.exists()) {
-                            attachPart.attachFile(f);
-                        } else {
-                            log.warn("Attachment file not found on disk at: {}", attachment.getFilePath());
+                    FileDataSource dataSource = new FileDataSource(f) {
+                        @Override
+                        public String getContentType() {
+                            return resolvedMime;
                         }
-                        attachPart.setFileName(attachment.getFileName());
-                        attachPart.setDisposition(Part.ATTACHMENT);
-                        multipart.addBodyPart(attachPart);
-                    } catch (IOException ex) {
-                        log.error("Failed to attach file: {}", attachment.getFileName(), ex);
-                    }
+                    };
+                    attachPart.setDataHandler(new DataHandler(dataSource));
+                    attachPart.setFileName(MimeUtility.encodeText(safeName, "UTF-8", null));
+                    attachPart.setDisposition(Part.ATTACHMENT);
+                    multipart.addBodyPart(attachPart);
                 }
 
                 message.setContent(multipart);
             } else {
-                // if (request.getIsHtml() != null && request.getIsHtml()) {
-                //     message.setContent(request.getBody(), "text/html; charset=utf-8");
-                // } else {
-                //     message.setText(request.getBody(), "utf-8");
-                // }
-                if (request.getIsHtml() != null && request.getIsHtml()) {
+                if (isHtml) {
                     MimeMultipart alternative = new MimeMultipart("alternative");
 
                     MimeBodyPart textPart = new MimeBodyPart();
-                    textPart.setText(request.getBody(), "utf-8");
+                    textPart.setText(stripHtmlFallback(bodyContent), "utf-8");
 
                     MimeBodyPart htmlPart = new MimeBodyPart();
-                    htmlPart.setContent(request.getBody(), "text/html; charset=utf-8");
+                    htmlPart.setContent(bodyContent, "text/html; charset=utf-8");
 
                     alternative.addBodyPart(textPart);
                     alternative.addBodyPart(htmlPart);
 
                     message.setContent(alternative);
                 } else {
-                    message.setText(request.getBody(), "utf-8");
+                    message.setText(bodyContent, "utf-8");
                 }
             }
             
             message.setSentDate(new java.util.Date());
             
-            log.info("Sending email to SMTP server...");
+            log.info("Sending email to SMTP server (attachments={})...", resolvedAttachments.size());
             message.saveChanges();
             String messageId = "<" + UUID.randomUUID() + "@mail.bnxmail.com>";
             message.setHeader("Message-ID", messageId);
@@ -193,7 +259,7 @@ public class MailSendService {
             
             String sentUid = null;
             if (password != null && !password.isEmpty()) {
-                sentUid = saveCopyToSent(fromEmail, password, message, isStarred, draftUid);
+                sentUid = saveCopyToSent(fromEmail, password, message, isStarred, draftUid, messageId);
             } else {
                 log.info("Skipping Sent folder IMAP archival (no password provided / public send)");
             }
@@ -208,6 +274,8 @@ public class MailSendService {
 
             return sentUid;
             
+        } catch (MailException e) {
+            throw e;
         } catch (MessagingException e) {
             log.error("Failed to send email from {} to {}: {}", fromEmail, request.getTo(), e.getMessage());
             throw new MailException("Failed to send email: " + e.getMessage());
@@ -284,7 +352,100 @@ public class MailSendService {
         }
     }
 
-    private String saveCopyToSent(String email, String password, MimeMessage message, boolean isStarred, String draftUid) {
+    private List<AttachmentInfo> resolveSendAttachments(String fromEmail, SendMailRequest request) {
+        List<AttachmentInfo> draftItems = new ArrayList<>();
+        Long draftId = request.getDraftId();
+        if (draftId != null && mailDraftRepository != null) {
+            try {
+                MailDraft draft = mailDraftRepository.findById(draftId).orElse(null);
+                if (draft != null && draft.getAttachmentsJson() != null && !draft.getAttachmentsJson().trim().isEmpty()) {
+                    boolean ownerAllowed = true;
+                    if (mailAccountRepository != null && fromEmail != null && !fromEmail.trim().isEmpty()) {
+                        MailAccount senderAccount = mailAccountRepository.findByEmail(fromEmail.trim().toLowerCase(Locale.ROOT))
+                                .orElseGet(() -> {
+                                    List<MailAccount> list = mailAccountRepository.findAllByEmailIgnoreCase(fromEmail.trim());
+                                    return (list != null && !list.isEmpty()) ? list.get(0) : null;
+                                });
+                        ownerAllowed = senderAccount != null && Objects.equals(draft.getMailAccountId(), senderAccount.getId());
+                    }
+                    if (ownerAllowed) {
+                        ObjectMapper mapper = objectMapper != null ? objectMapper : new ObjectMapper();
+                        List<AttachmentInfo> parsed = mapper.readValue(
+                                draft.getAttachmentsJson(),
+                                new TypeReference<List<AttachmentInfo>>() {}
+                        );
+                        if (parsed != null) {
+                            draftItems.addAll(parsed);
+                        }
+                    }
+                }
+            } catch (Exception ex) {
+                log.warn("Could not inspect draft {} attachments fallback: {}", draftId, ex.getMessage());
+            }
+        }
+
+        List<AttachmentInfo> requested = request.getAttachments();
+        if (requested == null || requested.isEmpty()) {
+            return draftItems;
+        }
+
+        List<AttachmentInfo> resolved = new ArrayList<>(requested.size());
+        for (AttachmentInfo item : requested) {
+            if (item == null) continue;
+            String filePath = item.getFilePath();
+            if ((filePath == null || filePath.trim().isEmpty()) && item.getFileName() != null && !draftItems.isEmpty()) {
+                for (AttachmentInfo d : draftItems) {
+                    if (d != null && item.getFileName().equals(d.getFileName())
+                            && d.getFilePath() != null && !d.getFilePath().trim().isEmpty()) {
+                        filePath = d.getFilePath();
+                        break;
+                    }
+                }
+            }
+            resolved.add(new AttachmentInfo(item.getFileName(), filePath, item.getThumbnailPath(), item.getSize()));
+        }
+        return resolved;
+    }
+
+    private File resolveAttachmentFileOrThrow(AttachmentInfo attachment, Long draftId, String safeName) {
+        String rawPath = attachment.getFilePath();
+        File resolved = fileStorageService != null
+                ? fileStorageService.resolveAttachmentFile(rawPath, draftId, safeName)
+                : (rawPath != null && !rawPath.trim().isEmpty() ? new File(rawPath.trim()) : null);
+        if (resolved == null || !resolved.exists() || !resolved.isFile()) {
+            throw new MailException("Attachment file not found on server for '" + safeName + "'. Please re-attach and try again.");
+        }
+        return resolved;
+    }
+
+    private String resolveMimeType(String fileName, File f) {
+        if (fileName != null) {
+            int dot = fileName.lastIndexOf('.');
+            if (dot >= 0 && dot < fileName.length() - 1) {
+                String ext = fileName.substring(dot + 1).toLowerCase(Locale.ROOT);
+                String mapped = EXTENSION_MIME_MAP.get(ext);
+                if (mapped != null) return mapped;
+            }
+        }
+        if (f != null) {
+            try {
+                String probed = Files.probeContentType(f.toPath());
+                if (probed != null && !probed.isBlank()) return probed;
+            } catch (IOException ignored) {}
+        }
+        return "application/octet-stream";
+    }
+
+    private String stripHtmlFallback(String html) {
+        if (html == null) return "";
+        return html.replaceAll("(?is)<br\\s*/?>", "\n")
+                .replaceAll("(?is)</p>", "\n")
+                .replaceAll("<[^>]+>", "")
+                .replace("&nbsp;", " ")
+                .trim();
+    }
+
+    private String saveCopyToSent(String email, String password, MimeMessage message, boolean isStarred, String draftUid, String sentMessageId) {
         log.info("Starting archival process for sent email from {} (isStarred={})", email, isStarred);
         Store store = null;
         Folder sentFolder = null;
@@ -310,6 +471,9 @@ public class MailSendService {
                 copy.setFlag(Flags.Flag.FLAGGED, true);
             }
             copy.saveChanges();
+            if (sentMessageId != null && !sentMessageId.isBlank()) {
+                copy.setHeader("Message-ID", sentMessageId);
+            }
             
             sentFolder.appendMessages(new Message[]{copy});
             log.info("✓ Message successfully archived to '{}' folder for {}", actualSentFolder, email);

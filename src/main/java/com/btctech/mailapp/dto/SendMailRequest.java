@@ -80,4 +80,8 @@ public class SendMailRequest {
 
     @JsonProperty("readReceiptId")
     private String readReceiptId;
+
+    private String inReplyTo;
+
+    private String references;
 }

@@ -5,12 +5,14 @@ import com.btctech.mailapp.dto.SendMailRequest;
 import com.btctech.mailapp.entity.MailAccount;
 import com.btctech.mailapp.entity.PendingEmail;
 import com.btctech.mailapp.exception.MailException;
+import com.btctech.mailapp.repository.MailDraftRepository;
 import com.btctech.mailapp.repository.PendingEmailRepository;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.annotation.PreDestroy;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.event.EventListener;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -34,6 +36,12 @@ public class PendingEmailService {
     private final SessionService sessionService;
     private final MailboxService mailboxService;
     private final ObjectMapper objectMapper;
+
+    @Autowired(required = false)
+    private FileStorageService fileStorageService;
+
+    @Autowired(required = false)
+    private MailDraftRepository mailDraftRepository;
 
     private final ScheduledExecutorService scheduledExecutor = Executors.newScheduledThreadPool(4);
     private final ConcurrentHashMap<String, ScheduledFuture<?>> scheduledTasks = new ConcurrentHashMap<>();
@@ -112,6 +120,8 @@ public class PendingEmailService {
                 .attachmentsJson(attachmentsJson)
                 .draftUid(draftUid)
                 .draftId(request.getDraftId() != null ? request.getDraftId() : request.getId())
+                .inReplyTo(request.getInReplyTo())
+                .referencesHeader(request.getReferences())
                 .isStarred(isStarred)
                 .requestReadReceipt(Boolean.TRUE.equals(request.getRequestReadReceipt()))
                 .readReceiptId(request.getReadReceiptId())
@@ -255,6 +265,8 @@ public class PendingEmailService {
                 request.setIsHtml(pendingEmail.getIsHtml());
                 request.setDraftUid(pendingEmail.getDraftUid());
                 request.setDraftId(pendingEmail.getDraftId());
+                request.setInReplyTo(pendingEmail.getInReplyTo());
+                request.setReferences(pendingEmail.getReferencesHeader());
                 request.setIsStarred(pendingEmail.getIsStarred());
                 request.setStarred(pendingEmail.getIsStarred());
                 request.setRequestReadReceipt(pendingEmail.getRequestReadReceipt());
@@ -278,6 +290,16 @@ public class PendingEmailService {
                 // Mark as SENT
                 pendingEmailRepository.markSent(sendId, "SENT", sentUid, LocalDateTime.now());
                 log.info("✓ Delivered pending email {} successfully (sentUid={})", sendId, sentUid);
+
+                // Clean up deferred draft attachment directory if draft DB row was already deleted
+                Long draftId = pendingEmail.getDraftId();
+                if (draftId != null && fileStorageService != null) {
+                    boolean stillPending = pendingEmailRepository.existsByDraftIdAndStatusIn(draftId, List.of("PENDING_UNDO", "SENDING"));
+                    boolean draftStillExists = mailDraftRepository != null && mailDraftRepository.findById(draftId).isPresent();
+                    if (!stillPending && !draftStillExists) {
+                        fileStorageService.deleteDraftDirectory(draftId);
+                    }
+                }
 
             } catch (Exception e) {
                 log.error("Failed to deliver pending email {}: {}", sendId, e.getMessage(), e);

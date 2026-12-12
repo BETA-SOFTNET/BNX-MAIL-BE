@@ -69,6 +69,12 @@ public class PendingEmail {
     @Column(name = "draft_id")
     private Long draftId;
 
+    @Column(name = "in_reply_to", length = 500)
+    private String inReplyTo;
+
+    @Column(name = "mail_references", columnDefinition = "TEXT")
+    private String referencesHeader;
+
     @Column(name = "is_starred")
     @Builder.Default
     private Boolean isStarred = false;

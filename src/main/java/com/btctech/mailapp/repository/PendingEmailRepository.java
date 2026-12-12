@@ -20,6 +20,8 @@ public interface PendingEmailRepository extends JpaRepository<PendingEmail, Long
 
     List<PendingEmail> findByUserEmailAndStatus(String userEmail, String status);
 
+    boolean existsByDraftIdAndStatusIn(Long draftId, java.util.Collection<String> statuses);
+
     List<PendingEmail> findByStatusAndUndoDeadlineBefore(String status, LocalDateTime time);
 
     default List<PendingEmail> findByStatusAndScheduledAtBefore(String status, LocalDateTime time) {

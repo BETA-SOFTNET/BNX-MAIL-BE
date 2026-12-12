@@ -9,10 +9,12 @@ import com.btctech.mailapp.entity.CollaboratorPermission;
 import com.btctech.mailapp.exception.MailException;
 import com.btctech.mailapp.repository.MailAccountRepository;
 import com.btctech.mailapp.repository.MailDraftRepository;
+import com.btctech.mailapp.repository.PendingEmailRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.core.type.TypeReference;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.multipart.MultipartFile;
@@ -22,6 +24,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.Objects;
 import java.util.Optional;
+import java.util.concurrent.ConcurrentHashMap;
 
 @Slf4j
 @Service
@@ -38,58 +41,71 @@ public class MailDraftService {
     private final ObjectMapper objectMapper;
     private final SessionService sessionService;
 
+    @Autowired(required = false)
+    private PendingEmailRepository pendingEmailRepository;
+
+    private final ConcurrentHashMap<Long, Object> draftMutationLocks = new ConcurrentHashMap<>();
+
+    private Object getDraftLock(Long draftId) {
+        return draftMutationLocks.computeIfAbsent(draftId, k -> new Object());
+    }
+
     /**
      * Upload attachment to draft
      */
     @Transactional
     public AttachmentInfo addAttachment(Long draftId, Long mailAccountId, Long userId, MultipartFile file) {
-        MailDraft draft = draftRepository.findById(draftId)
-                .orElseThrow(() -> new MailException("Draft not found"));
+        synchronized (getDraftLock(draftId)) {
+            MailDraft draft = draftRepository.findById(draftId)
+                    .orElseThrow(() -> new MailException("Draft not found"));
 
-        // Collaborative Security: Owner OR Collaborator with EDIT permission
-        boolean isOwner = Objects.equals(draft.getMailAccountId(), mailAccountId);
-        boolean hasEditAccess = collaborationService.hasPermission(draftId, userId, CollaboratorPermission.EDIT);
+            // Collaborative Security: Owner OR Collaborator with EDIT permission
+            boolean isOwner = Objects.equals(draft.getMailAccountId(), mailAccountId);
+            boolean hasEditAccess = collaborationService.hasPermission(draftId, userId, CollaboratorPermission.EDIT);
 
-        if (!isOwner && !hasEditAccess) {
-            log.warn("Unauthorized ATTACHMENT attempt on Draft {} by User {}", draftId, userId);
-            throw new MailException("You do not have permission to modify this draft");
+            if (!isOwner && !hasEditAccess) {
+                log.warn("Unauthorized ATTACHMENT attempt on Draft {} by User {}", draftId, userId);
+                throw new MailException("You do not have permission to modify this draft");
+            }
+
+            // 1. Security Check (Virus Scan & Quota)
+            attachmentSecurityService.validateQuota(mailAccountId, file.getSize());
+            attachmentSecurityService.validateFile(file);
+
+            // 2. Save to disk
+            String filePath = fileStorageService.saveFile(draftId, file);
+            
+            // 3. Generate Thumbnail (Premium UX - V3)
+            String thumbnailPath = null;
+            if (imagePreviewService.isSupportedImage(file.getOriginalFilename())) {
+                thumbnailPath = imagePreviewService.generateThumbnail(draftId, filePath, file.getOriginalFilename());
+            }
+
+            // 4. Update Database (Atomic Storage Increase)
+            mailAccountRepository.updateStorageUsed(mailAccountId, file.getSize());
+
+            // 5. Update JSON Manifest
+            AttachmentInfo info = new AttachmentInfo(
+                    file.getOriginalFilename(),
+                    filePath,
+                    thumbnailPath,
+                    file.getSize()
+            );
+
+            try {
+                // Reload latest draft inside per-draft lock to avoid lost updates under parallel uploads
+                MailDraft latestDraft = draftRepository.findById(draftId).orElse(draft);
+                List<AttachmentInfo> attachments = getAttachmentsList(latestDraft.getAttachmentsJson());
+                attachments.add(info);
+                latestDraft.setAttachmentsJson(objectMapper.writeValueAsString(attachments));
+                draftRepository.save(latestDraft);
+            } catch (Exception e) {
+                log.error("Failed to update draft attachments JSON: {}", e.getMessage());
+                throw new MailException("Failed to update attachment metadata");
+            }
+
+            return info;
         }
-
-        // 1. Security Check (Virus Scan & Quota)
-        attachmentSecurityService.validateQuota(mailAccountId, file.getSize());
-        attachmentSecurityService.validateFile(file);
-
-        // 2. Save to disk
-        String filePath = fileStorageService.saveFile(draftId, file);
-        
-        // 3. Generate Thumbnail (Premium UX - V3)
-        String thumbnailPath = null;
-        if (imagePreviewService.isSupportedImage(file.getOriginalFilename())) {
-            thumbnailPath = imagePreviewService.generateThumbnail(draftId, filePath, file.getOriginalFilename());
-        }
-
-        // 4. Update Database (Atomic Storage Increase)
-        mailAccountRepository.updateStorageUsed(mailAccountId, file.getSize());
-
-        // 5. Update JSON Manifest
-        AttachmentInfo info = new AttachmentInfo(
-                file.getOriginalFilename(),
-                filePath,
-                thumbnailPath,
-                file.getSize()
-        );
-
-        try {
-            List<AttachmentInfo> attachments = getAttachmentsList(draft.getAttachmentsJson());
-            attachments.add(info);
-            draft.setAttachmentsJson(objectMapper.writeValueAsString(attachments));
-            draftRepository.save(draft);
-        } catch (Exception e) {
-            log.error("Failed to update draft attachments JSON: {}", e.getMessage());
-            throw new MailException("Failed to update attachment metadata");
-        }
-
-        return info;
     }
 
     /**
@@ -97,36 +113,38 @@ public class MailDraftService {
      */
     @Transactional
     public void removeAttachment(Long draftId, Long mailAccountId, Long userId, String fileName) {
-        MailDraft draft = draftRepository.findById(draftId)
-                .orElseThrow(() -> new MailException("Draft not found"));
+        synchronized (getDraftLock(draftId)) {
+            MailDraft draft = draftRepository.findById(draftId)
+                    .orElseThrow(() -> new MailException("Draft not found"));
 
-        // Collaborative Security: Owner OR Collaborator with EDIT permission
-        boolean isOwner = Objects.equals(draft.getMailAccountId(), mailAccountId);
-        boolean hasEditAccess = collaborationService.hasPermission(draftId, userId, CollaboratorPermission.EDIT);
+            // Collaborative Security: Owner OR Collaborator with EDIT permission
+            boolean isOwner = Objects.equals(draft.getMailAccountId(), mailAccountId);
+            boolean hasEditAccess = collaborationService.hasPermission(draftId, userId, CollaboratorPermission.EDIT);
 
-        if (!isOwner && !hasEditAccess) {
-            log.warn("Unauthorized ATTACHMENT REMOVAL attempt on Draft {} by User {}", draftId, userId);
-            throw new MailException("You do not have permission to modify this draft");
-        }
-
-        try {
-            List<AttachmentInfo> attachments = getAttachmentsList(draft.getAttachmentsJson());
-            Optional<AttachmentInfo> toRemove = attachments.stream()
-                    .filter(a -> a.getFileName().equals(fileName))
-                    .findFirst();
-
-            if (toRemove.isPresent()) {
-                fileStorageService.deleteFile(toRemove.get().getFilePath());
-                attachments.remove(toRemove.get());
-                draft.setAttachmentsJson(objectMapper.writeValueAsString(attachments));
-                draftRepository.save(draft);
-
-                // Reclaim Storage Space
-                mailAccountRepository.updateStorageUsed(mailAccountId, -toRemove.get().getSize());
+            if (!isOwner && !hasEditAccess) {
+                log.warn("Unauthorized ATTACHMENT REMOVAL attempt on Draft {} by User {}", draftId, userId);
+                throw new MailException("You do not have permission to modify this draft");
             }
-        } catch (Exception e) {
-            log.error("Failed to remove attachment: {}", e.getMessage());
-            throw new MailException("Failed to remove attachment");
+
+            try {
+                List<AttachmentInfo> attachments = getAttachmentsList(draft.getAttachmentsJson());
+                Optional<AttachmentInfo> toRemove = attachments.stream()
+                        .filter(a -> a.getFileName().equals(fileName))
+                        .findFirst();
+
+                if (toRemove.isPresent()) {
+                    fileStorageService.deleteFile(toRemove.get().getFilePath());
+                    attachments.remove(toRemove.get());
+                    draft.setAttachmentsJson(objectMapper.writeValueAsString(attachments));
+                    draftRepository.save(draft);
+
+                    // Reclaim Storage Space
+                    mailAccountRepository.updateStorageUsed(mailAccountId, -toRemove.get().getSize());
+                }
+            } catch (Exception e) {
+                log.error("Failed to remove attachment: {}", e.getMessage());
+                throw new MailException("Failed to remove attachment");
+            }
         }
     }
 
@@ -145,6 +163,15 @@ public class MailDraftService {
      */
     @Transactional
     public MailDraft saveOrUpdateDraft(DraftRequest request) {
+        if (request.getId() != null) {
+            synchronized (getDraftLock(request.getId())) {
+                return saveOrUpdateDraftInternal(request);
+            }
+        }
+        return saveOrUpdateDraftInternal(request);
+    }
+
+    private MailDraft saveOrUpdateDraftInternal(DraftRequest request) {
         MailDraft draft;
         
         if (request.getId() != null) {
@@ -230,11 +257,18 @@ public class MailDraftService {
             log.warn("Failed to calculate storage reclamation for draft {}: {}", id, e.getMessage());
         }
 
-        // 2. Delete files from disk
-        fileStorageService.deleteDraftDirectory(id);
+        // 2. Keep uploaded files on disk if an Undo Send delivery is still pending/sending for this draft
+        boolean hasActivePendingDelivery = pendingEmailRepository != null
+                && pendingEmailRepository.existsByDraftIdAndStatusIn(id, List.of("PENDING_UNDO", "SENDING"));
+        if (!hasActivePendingDelivery) {
+            fileStorageService.deleteDraftDirectory(id);
+        } else {
+            log.info("Deferring attachment directory deletion for draft {} while pending delivery is in progress", id);
+        }
         
         // 3. Delete DB record
         draftRepository.delete(draft);
+        draftMutationLocks.remove(id);
     }
 
     /**

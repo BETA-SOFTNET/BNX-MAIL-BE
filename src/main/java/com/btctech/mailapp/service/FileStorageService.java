@@ -54,6 +54,85 @@ public class FileStorageService {
     }
 
     /**
+     * Resolve an uploaded draft attachment reliably even if the caller passed a relative path,
+     * a path from a different working directory, or only draftId + fileName.
+     */
+    public java.io.File resolveAttachmentFile(String rawFilePath, Long draftId, String fileName) {
+        Path baseUploadPath = Paths.get(uploadDir).toAbsolutePath().normalize();
+
+        if (rawFilePath != null && !rawFilePath.trim().isEmpty()) {
+            String trimmed = rawFilePath.trim();
+            try {
+                Path candidate = Paths.get(trimmed).normalize();
+                if (Files.isRegularFile(candidate)) {
+                    return candidate.toFile();
+                }
+                if (!candidate.isAbsolute()) {
+                    Path baseParent = baseUploadPath.getParent();
+                    if (baseParent != null) {
+                        Path underParent = baseParent.resolve(candidate).normalize();
+                        if (underParent.startsWith(baseUploadPath) && Files.isRegularFile(underParent)) {
+                            return underParent.toFile();
+                        }
+                    }
+                    Path underUpload = baseUploadPath.resolve(candidate).normalize();
+                    if (underUpload.startsWith(baseUploadPath) && Files.isRegularFile(underUpload)) {
+                        return underUpload.toFile();
+                    }
+                }
+            } catch (Exception e) {
+                log.debug("Failed direct attachment path check for '{}': {}", trimmed, e.getMessage());
+            }
+        }
+
+        if (draftId != null) {
+            Path draftDir = baseUploadPath.resolve(draftId.toString()).normalize();
+            if (draftDir.startsWith(baseUploadPath) && Files.isDirectory(draftDir)) {
+                if (rawFilePath != null && !rawFilePath.trim().isEmpty()) {
+                    String rawBaseName = Paths.get(rawFilePath.trim()).getFileName() != null
+                            ? Paths.get(rawFilePath.trim()).getFileName().toString()
+                            : "";
+                    if (!rawBaseName.isEmpty()) {
+                        Path byRawBase = draftDir.resolve(rawBaseName).normalize();
+                        if (byRawBase.startsWith(draftDir) && Files.isRegularFile(byRawBase)) {
+                            return byRawBase.toFile();
+                        }
+                    }
+                }
+
+                if (fileName != null && !fileName.trim().isEmpty()) {
+                    String cleanName = StringUtils.cleanPath(fileName.trim());
+                    String leafName = Paths.get(cleanName).getFileName() != null
+                            ? Paths.get(cleanName).getFileName().toString()
+                            : cleanName;
+                    Path exact = draftDir.resolve(leafName).normalize();
+                    if (exact.startsWith(draftDir) && Files.isRegularFile(exact)) {
+                        return exact.toFile();
+                    }
+                    try (var stream = Files.list(draftDir)) {
+                        java.io.File matched = stream
+                                .filter(Files::isRegularFile)
+                                .filter(p -> {
+                                    String fn = p.getFileName().toString();
+                                    return fn.equals(leafName) || fn.endsWith("_" + leafName);
+                                })
+                                .max(java.util.Comparator.comparingLong(p -> p.toFile().lastModified()))
+                                .map(Path::toFile)
+                                .orElse(null);
+                        if (matched != null) {
+                            return matched;
+                        }
+                    } catch (IOException e) {
+                        log.debug("Failed scanning draft directory {} for {}: {}", draftId, leafName, e.getMessage());
+                    }
+                }
+            }
+        }
+
+        return null;
+    }
+
+    /**
      * Delete entire draft directory
      */
     public void deleteDraftDirectory(Long draftId) {

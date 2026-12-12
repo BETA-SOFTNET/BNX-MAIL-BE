@@ -1,20 +1,29 @@
 package com.btctech.mailapp.controller;
 
+import com.btctech.mailapp.config.JwtUtil;
 import com.btctech.mailapp.dto.ApiResponse;
 import com.btctech.mailapp.dto.DraftRequest;
 import com.btctech.mailapp.dto.AttachmentInfo;
+import com.btctech.mailapp.entity.MailAccount;
 import com.btctech.mailapp.entity.MailDraft;
+import com.btctech.mailapp.entity.User;
 import com.btctech.mailapp.entity.UserSession;
 import com.btctech.mailapp.exception.MailException;
+import com.btctech.mailapp.repository.MailAccountRepository;
+import com.btctech.mailapp.repository.UserRepository;
 import com.btctech.mailapp.repository.UserSessionRepository;
 import com.btctech.mailapp.service.MailDraftService;
+import com.btctech.mailapp.service.MailboxService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
+import java.time.LocalDateTime;
 import java.util.List;
+import java.util.Optional;
 
 @Slf4j
 @RestController
@@ -25,17 +34,96 @@ public class MailDraftController {
     private final MailDraftService draftService;
     private final UserSessionRepository sessionRepository;
 
+    @Autowired(required = false)
+    private JwtUtil jwtUtil;
+
+    @Autowired(required = false)
+    private MailboxService mailboxService;
+
+    @Autowired(required = false)
+    private MailAccountRepository mailAccountRepository;
+
+    @Autowired(required = false)
+    private UserRepository userRepository;
+
     /**
-     * Helper to get authorized session from JWT
-     * Enforces Zero-Trust by extracting account context from token
+     * Helper to get authorized session context from JWT.
+     * Supports persisted UserSession rows as well as refreshed/SSO JWTs backed by an active MailAccount.
      */
     private UserSession getAuthorizedSession(String authHeader) {
         if (authHeader == null || !authHeader.startsWith("Bearer ")) {
             throw new MailException("Missing or invalid Authorization header");
         }
-        String token = authHeader.substring(7);
-        return sessionRepository.findByJwtToken(token)
-                .orElseThrow(() -> new MailException("Session not found or expired"));
+        String token = authHeader.substring(7).trim();
+        if (token.isEmpty()) {
+            throw new MailException("Missing or invalid Authorization header");
+        }
+
+        Long jwtUserId = jwtUtil != null ? jwtUtil.extractUserId(token) : null;
+        Optional<UserSession> existingOpt = sessionRepository.findByJwtToken(token);
+        if (existingOpt.isPresent()) {
+            UserSession existing = existingOpt.get();
+            boolean userMatches = jwtUserId == null || jwtUserId.equals(existing.getUserId());
+            boolean notExpired = existing.getExpiresAt() == null || existing.getExpiresAt().isAfter(LocalDateTime.now());
+            if (userMatches && notExpired && existing.getMailAccountId() != null) {
+                return existing;
+            }
+        }
+
+        String tokenEmail = null;
+        if (jwtUtil != null) {
+            try {
+                tokenEmail = jwtUtil.extractEmail(token);
+            } catch (Exception e) {
+                throw new MailException("Session not found or expired");
+            }
+        }
+
+        if (tokenEmail != null && !tokenEmail.trim().isEmpty()) {
+            String resolvedEmail = mailboxService != null
+                    ? mailboxService.resolveMailboxEmail(tokenEmail)
+                    : tokenEmail.trim().toLowerCase();
+
+            MailAccount acc = null;
+            if (mailAccountRepository != null && resolvedEmail != null) {
+                acc = mailAccountRepository.findByEmail(resolvedEmail).orElse(null);
+                if (acc == null) {
+                    List<MailAccount> matches = mailAccountRepository.findAllByEmailIgnoreCase(resolvedEmail);
+                    if (matches != null && !matches.isEmpty()) {
+                        acc = matches.stream()
+                                .filter(m -> m != null && !Boolean.FALSE.equals(m.getActive()))
+                                .findFirst()
+                                .orElse(matches.get(0));
+                    }
+                }
+            }
+            if (acc == null && mailAccountRepository != null && jwtUserId != null) {
+                List<MailAccount> userBoxes = mailAccountRepository.findByUserId(jwtUserId);
+                if (userBoxes != null && !userBoxes.isEmpty()) {
+                    acc = userBoxes.stream()
+                            .filter(a -> a != null && !Boolean.FALSE.equals(a.getActive()) && Boolean.TRUE.equals(a.getIsPrimary()))
+                            .findFirst()
+                            .orElse(userBoxes.get(0));
+                }
+            }
+
+            if (acc != null && (jwtUserId == null || jwtUserId.equals(acc.getUserId()))) {
+                Long resolvedUserId = acc.getUserId();
+                if (resolvedUserId == null && userRepository != null && acc.getEmail() != null) {
+                    resolvedUserId = userRepository.findByEmail(acc.getEmail())
+                            .map(User::getId)
+                            .orElse(jwtUserId);
+                }
+                UserSession fallback = new UserSession();
+                fallback.setId(existingOpt.map(UserSession::getId).orElse(null));
+                fallback.setJwtToken(token);
+                fallback.setMailAccountId(acc.getId());
+                fallback.setUserId(resolvedUserId != null ? resolvedUserId : jwtUserId);
+                return fallback;
+            }
+        }
+
+        throw new MailException("Session not found or expired");
     }
 
     /**
