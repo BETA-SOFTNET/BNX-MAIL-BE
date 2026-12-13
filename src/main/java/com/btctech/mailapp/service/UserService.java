@@ -276,6 +276,47 @@ public class UserService {
     }
 
     /**
+     * Enforces Standard ID format (at least 7 letters and 3 numbers)
+     * or Primary Business handle rules (derived from PAN name, blocking generic short names).
+     */
+    public void validateAccountUsernameFormat(String username, AccountType accountType, boolean isPrimary) {
+        validateUsername(username);
+        if (accountType == AccountType.BUSINESS && isPrimary) {
+            if (isBlockedGenericShortHandle(username)) {
+                throw new MailException(
+                        "Generic or short business handles are not allowed. Use your company PAN name.",
+                        "INVALID_BUSINESS_HANDLE");
+            }
+            return;
+        }
+        long letters = username.chars().filter(Character::isLetter).count();
+        long digits = username.chars().filter(Character::isDigit).count();
+        if (letters < 7 || digits < 3) {
+            throw new MailException(
+                    "Standard ID must contain at least 7 letters and 3 numbers (e.g., rahulkm123).",
+                    "INVALID_USERNAME_FORMAT");
+        }
+    }
+
+    public static String generateBusinessHandleFromPanName(String panName) {
+        if (panName == null || panName.trim().isEmpty()) {
+            return "";
+        }
+        String cleaned = panName.toLowerCase(java.util.Locale.ROOT)
+                .replaceAll("\\b(private\\s+limited|pvt\\.?\\s*ltd\\.?|limited|ltd\\.?|llp|inc\\.?|corp\\.?)\\b", " ")
+                .replaceAll("[^a-z0-9]", "");
+        return cleaned;
+    }
+
+    public static boolean isBlockedGenericShortHandle(String handle) {
+        if (handle == null || handle.length() < 6) {
+            return true;
+        }
+        return java.util.Set.of("beta", "test", "admin", "info", "mail", "company", "business", "support", "office")
+                .contains(handle.toLowerCase(java.util.Locale.ROOT));
+    }
+
+    /**
      * Create user using strategies
      */
     @Transactional
