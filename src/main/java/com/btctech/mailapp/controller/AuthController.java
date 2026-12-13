@@ -39,6 +39,9 @@ public class AuthController {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.btctech.mailapp.service.MobileAccountLimitService mobileAccountLimitService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.btctech.mailapp.service.OtpRateLimitService otpRateLimitService;
+
     @GetMapping("/mobile-availability")
     public ResponseEntity<ApiResponse<com.btctech.mailapp.service.MobileAccountLimitService.MobileAvailability>> checkMobileAvailability(
             @RequestParam("mobile") String mobile) {
