@@ -33,8 +33,10 @@ public class GlobalExceptionHandler {
     @ExceptionHandler(MailException.class)
     public ResponseEntity<ApiResponse<Object>> handleMailException(MailException ex) {
         log.warn("MailException: {}", ex.getMessage());
-        return ResponseEntity.status(HttpStatus.BAD_REQUEST)
-                .body(ApiResponse.error(ex.getMessage()));
+        ApiResponse<Object> body = ex.getErrorCode() != null
+                ? ApiResponse.error(ex.getMessage(), ex.getErrorCode())
+                : ApiResponse.error(ex.getMessage());
+        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(body);
     }
 
     /**

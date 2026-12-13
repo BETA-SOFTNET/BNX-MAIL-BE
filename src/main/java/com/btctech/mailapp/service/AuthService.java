@@ -1439,10 +1439,6 @@ public class AuthService {
             throw new MailException("Invalid phone number format. Please provide a valid 10-digit mobile number.");
         }
 
-        if (mobileAccountLimitService != null) {
-            mobileAccountLimitService.validateOtpSendAllowed(cleanMobile);
-        }
-
         String workingTemplate = resolveSmsTemplateId(null);
         String forgotTemplate = resolveSmsForgotPasswordTemplateId();
         String recoveryTemplate = b2AuthRecoveryDeliveryService != null

@@ -150,6 +150,18 @@ public class User {
     @Column(name = "gstin", length = 30, unique = true)
     private String gstin;
 
+    @Column(name = "trial_started_at")
+    private LocalDateTime trialStartedAt;
+
+    @Column(name = "trial_expires_at")
+    private LocalDateTime trialExpiresAt;
+
+    @Column(name = "digilocker_verified")
+    private Boolean digilockerVerified = false;
+
+    @Column(name = "paid_sub_id_enabled")
+    private Boolean paidSubIdEnabled = false;
+
     @PreUpdate
     public void preUpdate() {
         this.updatedAt = LocalDateTime.now();

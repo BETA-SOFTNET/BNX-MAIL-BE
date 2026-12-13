@@ -39,6 +39,10 @@ public class RegisterRequest {
     private String industry;
     private String gstin;
 
+    private Boolean isPrimary;
+
+    private Long parentUserId;
+
     // Detailed onboarding fields
     private String companySize;
     private String businessWebsite;

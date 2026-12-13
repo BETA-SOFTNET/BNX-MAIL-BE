@@ -288,12 +288,22 @@ public class UserService {
         }
 
         if (mobileAccountLimitService != null) {
-            boolean isPrimaryRequest = "BUSINESS".equalsIgnoreCase(request.getMode())
-                    && "primary".equalsIgnoreCase(request.getBusinessFlow());
-            mobileAccountLimitService.validateRegistrationAllowed(request.getPhoneNumber(), isPrimaryRequest);
+            AccountType reqType = "BUSINESS".equalsIgnoreCase(request.getMode())
+                    ? AccountType.BUSINESS
+                    : ("CHILD".equalsIgnoreCase(request.getMode()) ? AccountType.CHILD : AccountType.PUBLIC);
+            boolean isPrimaryRequest = reqType == AccountType.CHILD
+                    || ("BUSINESS".equalsIgnoreCase(request.getMode()) && "primary".equalsIgnoreCase(request.getBusinessFlow()))
+                    || (reqType == AccountType.PUBLIC && Boolean.TRUE.equals(request.getIsPrimary()));
+            mobileAccountLimitService.validateAccountCreation(
+                    request.getPhoneNumber(), reqType, isPrimaryRequest, request.getGstin(), request.getParentUserId());
         }
 
-        return strategy.register(request);
+        User created = strategy.register(request);
+        if (mobileAccountLimitService != null) {
+            mobileAccountLimitService.initializeTrialIfSecondary(created);
+            userRepository.save(created);
+        }
+        return created;
     }
 
     /**

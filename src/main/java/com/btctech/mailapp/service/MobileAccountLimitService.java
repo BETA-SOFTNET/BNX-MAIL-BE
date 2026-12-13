@@ -8,31 +8,67 @@ import com.btctech.mailapp.repository.BusinessProfileRepository;
 import com.btctech.mailapp.repository.UserRepository;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.stereotype.Service;
 
-import java.util.HashSet;
-import java.util.List;
-import java.util.Optional;
-import java.util.Set;
+import java.time.LocalDateTime;
+import java.util.*;
 
 /**
- * Enforces per-mobile-number account creation limits:
- * - Maximum 1 primary account
- * - Maximum 1 secondary account
- * - Maximum 2 Sub-IDs
+ * Centralized Account Types & Quota enforcement service.
+ *
+ * Quota Matrix:
+ * 1. PUBLIC Primary: max 1/mobile, 1 free Sub-ID (extra paid via paidSubIdEnabled hook)
+ * 2. PUBLIC Secondary: max 1/mobile, 1 free Sub-ID, 4-day cliks business trial
+ * 3. CHILD Primary: Primary only, linked to Parent, 0 Sub-IDs, DigiLocker verified
+ * 4. BUSINESS Primary: unlimited/mobile, 1 per unique GST, 1 free Sub-ID per Primary
+ * 5. BUSINESS Secondary: max 1/mobile, 0 Sub-IDs, mobile-only signup
  */
 @Slf4j
 @Service
 @RequiredArgsConstructor
 public class MobileAccountLimitService {
 
-    public static final int MAX_PRIMARY_ACCOUNTS = 1;
-    public static final int MAX_SECONDARY_ACCOUNTS = 1;
-    public static final int MAX_SUB_IDS_PER_PARENT = 1;
-    public static final int MAX_SUB_IDS = 2;
+    public static final String ERR_NUMBER_ALREADY_REGISTERED = "NUMBER_ALREADY_REGISTERED";
+    public static final String ERR_QUOTA_EXCEEDED = "QUOTA_EXCEEDED";
+    public static final String ERR_GST_ALREADY_REGISTERED = "GST_ALREADY_REGISTERED";
+    public static final String ERR_CHILD_REQUIRES_PARENT = "CHILD_REQUIRES_PARENT";
+    public static final String ERR_SECONDARY_NOT_ALLOWED = "SECONDARY_NOT_ALLOWED";
+    public static final String ERR_SUBID_NOT_ALLOWED = "SUBID_NOT_ALLOWED";
+    public static final String ERR_TRIAL_EXPIRED = "TRIAL_EXPIRED";
+
+    public static final int SECONDARY_TRIAL_DAYS = 4;
 
     private final UserRepository userRepository;
     private final BusinessProfileRepository businessProfileRepository;
+
+    @Value("${quota.enforcement.mode:LOG_ONLY}")
+    private String enforcementMode = "LOG_ONLY";
+
+    public void setEnforcementMode(String enforcementMode) {
+        this.enforcementMode = enforcementMode;
+    }
+
+    public String getEnforcementMode() {
+        return enforcementMode;
+    }
+
+    public record QuotaCheckResult(boolean allowed, String errorCode, String message) {
+        public static QuotaCheckResult ok() {
+            return new QuotaCheckResult(true, null, null);
+        }
+
+        public static QuotaCheckResult deny(String errorCode, String message) {
+            return new QuotaCheckResult(false, errorCode, message);
+        }
+    }
+
+    public record MobileAvailability(
+            boolean alreadyRegistered,
+            String message,
+            List<String> availableTypes,
+            Map<String, Integer> counts) {
+    }
 
     public String normalizeMobileKey(String mobileNumber) {
         if (mobileNumber == null) {
@@ -48,83 +84,255 @@ public class MobileAccountLimitService {
         return digits;
     }
 
+    public QuotaCheckResult canCreateAccount(
+            String mobileNumber,
+            AccountType accountType,
+            boolean isPrimary,
+            String gstin,
+            Long parentUserId) {
+
+        AccountType type = accountType != null ? accountType : AccountType.PUBLIC;
+
+        if (type == AccountType.CHILD) {
+            if (!isPrimary) {
+                return QuotaCheckResult.deny(ERR_SECONDARY_NOT_ALLOWED,
+                        "Child ID can only be a Primary account.");
+            }
+            if (parentUserId == null) {
+                return QuotaCheckResult.deny(ERR_CHILD_REQUIRES_PARENT,
+                        "Child ID requires a linked Parent account.");
+            }
+            return QuotaCheckResult.ok();
+        }
+
+        String key = normalizeMobileKey(mobileNumber);
+        if (key.isEmpty()) {
+            return QuotaCheckResult.ok();
+        }
+
+        List<User> existing = findNonSubIdAccountsForMobile(key);
+
+        if (type == AccountType.PUBLIC) {
+            if (isPrimary) {
+                long publicPrimary = existing.stream()
+                        .filter(u -> u.getAccountType() == AccountType.PUBLIC && isPrimaryUser(u))
+                        .count();
+                if (publicPrimary >= 1) {
+                    return QuotaCheckResult.deny(ERR_QUOTA_EXCEEDED,
+                            "Number already registered: only 1 Public Primary account is allowed per mobile number.");
+                }
+            } else {
+                long publicSecondary = existing.stream()
+                        .filter(u -> u.getAccountType() == AccountType.PUBLIC && !isPrimaryUser(u))
+                        .count();
+                if (publicSecondary >= 1) {
+                    return QuotaCheckResult.deny(ERR_QUOTA_EXCEEDED,
+                            "Number already registered: only 1 Public Secondary account is allowed per mobile number.");
+                }
+            }
+            return QuotaCheckResult.ok();
+        }
+
+        if (type == AccountType.BUSINESS) {
+            if (isPrimary) {
+                if (gstin != null && !gstin.trim().isEmpty()) {
+                    String cleanGstin = gstin.trim().toUpperCase(Locale.ROOT);
+                    if (userRepository.existsByGstin(cleanGstin) || businessProfileRepository.existsByGstin(cleanGstin)) {
+                        return QuotaCheckResult.deny(ERR_GST_ALREADY_REGISTERED,
+                                "This GST number is already registered to another Business Primary account.");
+                    }
+                }
+                // Unlimited Business Primary accounts per mobile as long as GST is unique
+                return QuotaCheckResult.ok();
+            } else {
+                long businessSecondary = existing.stream()
+                        .filter(u -> u.getAccountType() == AccountType.BUSINESS && !isPrimaryUser(u))
+                        .count();
+                if (businessSecondary >= 1) {
+                    return QuotaCheckResult.deny(ERR_QUOTA_EXCEEDED,
+                            "Number already registered: only 1 Business Secondary account is allowed per mobile number.");
+                }
+                return QuotaCheckResult.ok();
+            }
+        }
+
+        return QuotaCheckResult.ok();
+    }
+
+    public void validateAccountCreation(
+            String mobileNumber,
+            AccountType accountType,
+            boolean isPrimary,
+            String gstin,
+            Long parentUserId) {
+        QuotaCheckResult result = canCreateAccount(mobileNumber, accountType, isPrimary, gstin, parentUserId);
+        if (!result.allowed()) {
+            handleViolation(result.errorCode(), result.message());
+        }
+    }
+
+    /**
+     * Backward-compatible wrapper used by existing callers/tests.
+     */
     public void validateRegistrationAllowed(String mobileNumber, boolean isPrimaryAccount) {
-        String key = normalizeMobileKey(mobileNumber);
-        if (key.isEmpty()) {
-            return;
-        }
-
-        AccountCounts counts = countAccountsForMobile(key);
-        if (isPrimaryAccount) {
-            if (counts.primaryCount >= MAX_PRIMARY_ACCOUNTS) {
-                log.warn("[ACCOUNT LIMIT] Blocked primary registration for mobile ****{}: primaryCount={}",
-                        tail4(key), counts.primaryCount);
-                throw new MailException("Only 1 primary account can be created for a mobile number.");
-            }
-        } else {
-            if (counts.secondaryCount >= MAX_SECONDARY_ACCOUNTS) {
-                log.warn("[ACCOUNT LIMIT] Blocked secondary registration for mobile ****{}: secondaryCount={}",
-                        tail4(key), counts.secondaryCount);
-                throw new MailException("Only 1 secondary account can be created for a mobile number.");
-            }
-        }
+        AccountType inferredType = isPrimaryAccount ? AccountType.BUSINESS : AccountType.PUBLIC;
+        validateAccountCreation(mobileNumber, inferredType, isPrimaryAccount, null, null);
     }
 
+    /**
+     * Allow OTP send as long as at least one account type can still be created
+     * (Business Primary is always available with a new GST).
+     */
     public void validateOtpSendAllowed(String mobileNumber) {
+        // Business Primary is unlimited per mobile (with unique GST), so OTP is never globally blocked.
+        // We still log if all fixed slots are full.
         String key = normalizeMobileKey(mobileNumber);
         if (key.isEmpty()) {
             return;
         }
-
-        AccountCounts counts = countAccountsForMobile(key);
-        if (counts.primaryCount >= MAX_PRIMARY_ACCOUNTS && counts.secondaryCount >= MAX_SECONDARY_ACCOUNTS) {
-            log.warn("[ACCOUNT LIMIT] Blocked mobile OTP for ****{}: primaryCount={}, secondaryCount={}",
-                    tail4(key), counts.primaryCount, counts.secondaryCount);
-            throw new MailException(
-                    "Maximum account limit reached for this mobile number (1 primary and 1 secondary account already exist).");
+        MobileAvailability availability = getAvailableAccountTypes(key);
+        if (availability.alreadyRegistered()) {
+            log.info("[QUOTA] Mobile ****{} already has {} existing account(s); available types: {}",
+                    tail4(key), availability.counts().getOrDefault("total", 0), availability.availableTypes());
         }
     }
 
-    public void validateSubIdCreationAllowed(User parent) {
+    public QuotaCheckResult canCreateSubId(User parent) {
         if (parent == null) {
-            throw new MailException("Parent user not found");
+            return QuotaCheckResult.deny(ERR_SUBID_NOT_ALLOWED, "Parent user not found.");
         }
         if (Boolean.TRUE.equals(parent.getIsSubId())) {
-            throw new MailException("A Sub-ID cannot create another Sub-ID.");
+            return QuotaCheckResult.deny(ERR_SUBID_NOT_ALLOWED, "A Sub-ID cannot create another Sub-ID.");
         }
 
-        // 1 Sub-ID permitted per primary account and 1 Sub-ID permitted per secondary account
+        AccountType type = parent.getAccountType() != null ? parent.getAccountType() : AccountType.PUBLIC;
+        boolean primary = isPrimaryUser(parent);
+
+        if (type == AccountType.CHILD) {
+            return QuotaCheckResult.deny(ERR_SUBID_NOT_ALLOWED, "Child accounts cannot create Sub-IDs.");
+        }
+        if (type == AccountType.BUSINESS && !primary) {
+            return QuotaCheckResult.deny(ERR_SUBID_NOT_ALLOWED, "Business Secondary accounts cannot create Sub-IDs.");
+        }
+
         List<User> parentChildren = userRepository.findByParent(parent);
         long parentSubIdCount = parentChildren == null ? 0
                 : parentChildren.stream().filter(u -> Boolean.TRUE.equals(u.getIsSubId())).count();
-        if (parentSubIdCount >= MAX_SUB_IDS_PER_PARENT) {
-            String accountKind = isPrimaryUser(parent) ? "primary" : "secondary";
-            log.warn("[ACCOUNT LIMIT] Blocked Sub-ID creation for {} parent={}: parentSubIdCount={}",
-                    accountKind, parent.getUsername(), parentSubIdCount);
-            throw new MailException("Only 1 Sub-ID can be created for a " + accountKind + " account.");
+
+        if (parentSubIdCount >= 1) {
+            // Paid Sub-ID hook for Public Primary
+            if (type == AccountType.PUBLIC && primary && Boolean.TRUE.equals(parent.getPaidSubIdEnabled())) {
+                return QuotaCheckResult.ok();
+            }
+            return QuotaCheckResult.deny(ERR_QUOTA_EXCEEDED,
+                    "Only 1 free Sub-ID is included for this account.");
         }
 
-        String parentPhoneKey = normalizeMobileKey(parent.getPhoneNumber());
-        if (!parentPhoneKey.isEmpty()) {
-            long mobileSubIdCount = countSubIdsForMobile(parentPhoneKey);
-            if (mobileSubIdCount >= MAX_SUB_IDS) {
-                log.warn("[ACCOUNT LIMIT] Blocked Sub-ID creation for parent={} (mobile ****{}): mobileSubIdCount={}",
-                        parent.getUsername(), tail4(parentPhoneKey), mobileSubIdCount);
-                throw new MailException("Only 2 Sub-IDs can be created for a mobile number.");
-            }
+        return QuotaCheckResult.ok();
+    }
+
+    public void validateSubIdCreationAllowed(User parent) {
+        QuotaCheckResult result = canCreateSubId(parent);
+        if (!result.allowed()) {
+            handleViolation(result.errorCode(), result.message());
         }
     }
 
-    private AccountCounts countAccountsForMobile(String normalizedKey) {
-        String tail = tail4(normalizedKey);
-        List<User> candidates = userRepository.findByPhoneNumberContainingTail(tail);
-        int primaryCount = 0;
-        int secondaryCount = 0;
+    public MobileAvailability getAvailableAccountTypes(String mobileNumber) {
+        String key = normalizeMobileKey(mobileNumber);
+        List<User> existing = key.isEmpty() ? List.of() : findNonSubIdAccountsForMobile(key);
 
-        if (candidates == null) {
-            return new AccountCounts(0, 0);
+        int publicPrimary = 0;
+        int publicSecondary = 0;
+        int businessPrimary = 0;
+        int businessSecondary = 0;
+        int childPrimary = 0;
+
+        for (User u : existing) {
+            AccountType type = u.getAccountType() != null ? u.getAccountType() : AccountType.PUBLIC;
+            boolean primary = isPrimaryUser(u);
+            if (type == AccountType.PUBLIC) {
+                if (primary) publicPrimary++; else publicSecondary++;
+            } else if (type == AccountType.BUSINESS) {
+                if (primary) businessPrimary++; else businessSecondary++;
+            } else if (type == AccountType.CHILD) {
+                childPrimary++;
+            }
         }
 
+        List<String> available = new ArrayList<>();
+        if (publicPrimary < 1) available.add("PUBLIC_PRIMARY");
+        if (publicSecondary < 1) available.add("PUBLIC_SECONDARY");
+        available.add("CHILD_PRIMARY");
+        available.add("BUSINESS_PRIMARY"); // Unlimited with unique GST
+        if (businessSecondary < 1) available.add("BUSINESS_SECONDARY");
+
+        boolean alreadyRegistered = !existing.isEmpty();
+        String message = alreadyRegistered
+                ? "Number already registered. You can still create: " + String.join(", ", available)
+                : "Mobile number is available for all account types.";
+
+        Map<String, Integer> counts = new LinkedHashMap<>();
+        counts.put("total", existing.size());
+        counts.put("publicPrimary", publicPrimary);
+        counts.put("publicSecondary", publicSecondary);
+        counts.put("businessPrimary", businessPrimary);
+        counts.put("businessSecondary", businessSecondary);
+        counts.put("childPrimary", childPrimary);
+
+        return new MobileAvailability(alreadyRegistered, message, available, counts);
+    }
+
+    public void initializeTrialIfSecondary(User user) {
+        if (user == null || isPrimaryUser(user) || user.getAccountType() == AccountType.CHILD) {
+            return;
+        }
+        LocalDateTime now = LocalDateTime.now();
+        if (user.getTrialStartedAt() == null) {
+            user.setTrialStartedAt(now);
+        }
+        if (user.getTrialExpiresAt() == null) {
+            user.setTrialExpiresAt(now.plusDays(SECONDARY_TRIAL_DAYS));
+        }
+    }
+
+    public void enforceTrialStatus(User user) {
+        if (user == null) {
+            return;
+        }
+        if (isPrimaryUser(user)) {
+            // Correct inconsistent trial fields on Primary accounts
+            if (user.getTrialStartedAt() != null || user.getTrialExpiresAt() != null) {
+                user.setTrialStartedAt(null);
+                user.setTrialExpiresAt(null);
+            }
+            return;
+        }
+        if (user.getTrialExpiresAt() != null && LocalDateTime.now().isAfter(user.getTrialExpiresAt())) {
+            handleViolation(ERR_TRIAL_EXPIRED,
+                    "Your 4-day Secondary trial has expired. Please verify and upgrade to Primary.");
+        }
+    }
+
+    private void handleViolation(String errorCode, String message) {
+        if ("OFF".equalsIgnoreCase(enforcementMode)) {
+            return;
+        }
+        if ("LOG_ONLY".equalsIgnoreCase(enforcementMode)) {
+            log.warn("[QUOTA LOG_ONLY] {} - {}", errorCode, message);
+            return;
+        }
+        log.warn("[QUOTA ENFORCE] {} - {}", errorCode, message);
+        throw new MailException(message, errorCode);
+    }
+
+    private List<User> findNonSubIdAccountsForMobile(String normalizedKey) {
+        String tail = tail4(normalizedKey);
+        List<User> candidates = userRepository.findByPhoneNumberContainingTail(tail);
+        if (candidates == null) {
+            return List.of();
+        }
+        List<User> result = new ArrayList<>();
         for (User user : candidates) {
             if (!normalizedKey.equals(normalizeMobileKey(user.getPhoneNumber()))) {
                 continue;
@@ -132,37 +340,9 @@ public class MobileAccountLimitService {
             if (Boolean.TRUE.equals(user.getIsSubId())) {
                 continue;
             }
-            if (isPrimaryUser(user)) {
-                primaryCount++;
-            } else {
-                secondaryCount++;
-            }
+            result.add(user);
         }
-        return new AccountCounts(primaryCount, secondaryCount);
-    }
-
-    private long countSubIdsForMobile(String normalizedKey) {
-        String tail = tail4(normalizedKey);
-        List<User> candidates = userRepository.findSubIdsByPhoneTail(tail);
-        if (candidates == null) {
-            return 0;
-        }
-
-        Set<Long> seenIds = new HashSet<>();
-        long count = 0;
-        for (User sub : candidates) {
-            if (!Boolean.TRUE.equals(sub.getIsSubId())) {
-                continue;
-            }
-            String subKey = normalizeMobileKey(sub.getPhoneNumber());
-            String parentKey = sub.getParent() != null ? normalizeMobileKey(sub.getParent().getPhoneNumber()) : "";
-            if (normalizedKey.equals(subKey) || normalizedKey.equals(parentKey)) {
-                if (sub.getId() == null || seenIds.add(sub.getId())) {
-                    count++;
-                }
-            }
-        }
-        return count;
+        return result;
     }
 
     private boolean isPrimaryUser(User user) {
@@ -183,8 +363,5 @@ public class MobileAccountLimitService {
             return "";
         }
         return key.length() <= 4 ? key : key.substring(key.length() - 4);
-    }
-
-    private record AccountCounts(int primaryCount, int secondaryCount) {
     }
 }

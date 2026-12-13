@@ -26,6 +26,7 @@ class MobileAccountLimitServiceTest {
         userRepository = mock(UserRepository.class);
         businessProfileRepository = mock(BusinessProfileRepository.class);
         limitService = new MobileAccountLimitService(userRepository, businessProfileRepository);
+        limitService.setEnforcementMode("ENFORCE");
     }
 
     @Test

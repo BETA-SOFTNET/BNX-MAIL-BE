@@ -36,6 +36,16 @@ public class AuthController {
     private final com.btctech.mailapp.repository.BusinessProfileRepository businessProfileRepository;
     private final com.btctech.mailapp.repository.UserRepository userRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.btctech.mailapp.service.MobileAccountLimitService mobileAccountLimitService;
+
+    @GetMapping("/mobile-availability")
+    public ResponseEntity<ApiResponse<com.btctech.mailapp.service.MobileAccountLimitService.MobileAvailability>> checkMobileAvailability(
+            @RequestParam("mobile") String mobile) {
+        var availability = mobileAccountLimitService.getAvailableAccountTypes(mobile);
+        return ResponseEntity.ok(ApiResponse.success(availability, availability.message()));
+    }
+
     /**
      * STEP 1: Register user (username + password)
      */

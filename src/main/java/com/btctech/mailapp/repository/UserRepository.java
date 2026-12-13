@@ -44,6 +44,7 @@ public interface UserRepository extends JpaRepository<User, Long> {
 
     Optional<User> findByPanNumber(String panNumber);
     Optional<User> findByGstin(String gstin);
+    boolean existsByGstin(String gstin);
 
     @Query("SELECT u FROM User u WHERE u.phoneNumber IS NOT NULL AND u.phoneNumber <> '' AND u.phoneNumber LIKE CONCAT('%', :tail)")
     List<User> findByPhoneNumberContainingTail(@org.springframework.data.repository.query.Param("tail") String tail);
