@@ -744,6 +744,9 @@ public class AuthController {
         if (mobile == null || mobile.isEmpty()) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Mobile number is required"));
         }
+        if (otpRateLimitService != null && mobile != null) {
+            otpRateLimitService.checkAndRecord("MOBILE", mobile);
+        }
         authService.sendMobileOtp(mobile);
         return ResponseEntity.ok(ApiResponse.success(null, "OTP sent to mobile number"));
     }

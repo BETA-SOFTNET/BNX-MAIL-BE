@@ -41,6 +41,12 @@ public class UserService {
     @Autowired(required = false)
     private MobileAccountLimitService mobileAccountLimitService;
 
+    @Autowired(required = false)
+    private AccountLifecyclePolicyService accountLifecyclePolicyService;
+
+    @Autowired(required = false)
+    private SecurityPolicyService securityPolicyService;
+
     @Autowired
     public UserService(UserRepository userRepository,
             PasswordEncoder passwordEncoder,
@@ -332,6 +338,9 @@ public class UserService {
             AccountType reqType = "BUSINESS".equalsIgnoreCase(request.getMode())
                     ? AccountType.BUSINESS
                     : ("CHILD".equalsIgnoreCase(request.getMode()) ? AccountType.CHILD : AccountType.PUBLIC);
+            if (accountLifecyclePolicyService != null) {
+                accountLifecyclePolicyService.validateHandleAvailableForPublic(request.getUsername(), reqType);
+            }
             boolean isPrimaryRequest = reqType == AccountType.CHILD
                     || ("BUSINESS".equalsIgnoreCase(request.getMode()) && "primary".equalsIgnoreCase(request.getBusinessFlow()))
                     || (reqType == AccountType.PUBLIC && Boolean.TRUE.equals(request.getIsPrimary()));
@@ -362,6 +371,9 @@ public class UserService {
      */
     @Transactional
     public LoginResult authenticate(String email, String password) {
+        if (securityPolicyService != null && email != null) {
+            securityPolicyService.checkLockout(email.trim(), java.time.Instant.now());
+        }
         if (email == null || email.trim().isEmpty() || password == null) {
             log.warn("[AUTH DIAGNOSTIC] Rejected authentication: email or password is null/empty");
             throw new MailException("Invalid credentials");
