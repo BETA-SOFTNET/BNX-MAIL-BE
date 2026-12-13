@@ -80,7 +80,21 @@ public class MailSendService {
             Map.entry("7z", "application/x-7z-compressed"),
             Map.entry("txt", "text/plain"),
             Map.entry("csv", "text/csv"),
-            Map.entry("json", "application/json")
+            Map.entry("json", "application/json"),
+            Map.entry("mp4", "video/mp4"),
+            Map.entry("m4v", "video/mp4"),
+            Map.entry("mov", "video/quicktime"),
+            Map.entry("avi", "video/x-msvideo"),
+            Map.entry("webm", "video/webm"),
+            Map.entry("mkv", "video/x-matroska"),
+            Map.entry("3gp", "video/3gpp"),
+            Map.entry("wmv", "video/x-ms-wmv"),
+            Map.entry("flv", "video/x-flv"),
+            Map.entry("ogv", "video/ogg"),
+            Map.entry("mp3", "audio/mpeg"),
+            Map.entry("wav", "audio/wav"),
+            Map.entry("ogg", "audio/ogg"),
+            Map.entry("m4a", "audio/mp4")
     );
 
     @Value("${mail.smtp.host:localhost}")
@@ -399,8 +413,10 @@ public class MailSendService {
             if (item == null) continue;
             String filePath = item.getFilePath();
             if ((filePath == null || filePath.trim().isEmpty()) && item.getFileName() != null && !draftItems.isEmpty()) {
+                String targetName = item.getFileName().trim();
                 for (AttachmentInfo d : draftItems) {
-                    if (d != null && item.getFileName().equals(d.getFileName())
+                    if (d != null && d.getFileName() != null
+                            && d.getFileName().trim().equalsIgnoreCase(targetName)
                             && d.getFilePath() != null && !d.getFilePath().trim().isEmpty()) {
                         filePath = d.getFilePath();
                         break;

@@ -266,6 +266,8 @@ public class DatabaseTableInitializer implements CommandLineRunner {
             try {
                 jdbcTemplate.execute("ALTER TABLE pending_emails ADD COLUMN IF NOT EXISTS request_read_receipt BOOLEAN DEFAULT FALSE");
                 jdbcTemplate.execute("ALTER TABLE pending_emails ADD COLUMN IF NOT EXISTS read_receipt_id VARCHAR(64) NULL");
+                jdbcTemplate.execute("ALTER TABLE pending_emails ADD COLUMN IF NOT EXISTS in_reply_to VARCHAR(500) NULL");
+                jdbcTemplate.execute("ALTER TABLE pending_emails ADD COLUMN IF NOT EXISTS mail_references TEXT NULL");
             } catch (Exception ignoreEx) {
                 // Ignore if columns already exist
             }

@@ -6,6 +6,7 @@ import org.springframework.data.jpa.repository.Modifying;
 import org.springframework.data.jpa.repository.Query;
 import org.springframework.data.repository.query.Param;
 import org.springframework.stereotype.Repository;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.LocalDateTime;
 import java.util.List;
@@ -32,6 +33,7 @@ public interface PendingEmailRepository extends JpaRepository<PendingEmail, Long
      * Atomic cancellation: Only succeeds if status is still PENDING_UNDO AND current server time is strictly before undoDeadline.
      */
     @Modifying
+    @Transactional
     @Query("UPDATE PendingEmail p SET p.status = 'CANCELLED', p.updatedAt = :now WHERE p.sendId = :sendId AND p.status = 'PENDING_UNDO' AND p.undoDeadline > :now")
     int cancelIfPendingAndBeforeDeadline(
             @Param("sendId") String sendId,
@@ -42,6 +44,7 @@ public interface PendingEmailRepository extends JpaRepository<PendingEmail, Long
      * Atomic claim for delivery: Only succeeds if status is still PENDING_UNDO AND undoDeadline has arrived/passed.
      */
     @Modifying
+    @Transactional
     @Query("UPDATE PendingEmail p SET p.status = 'SENDING', p.updatedAt = :now WHERE p.sendId = :sendId AND p.status = 'PENDING_UNDO' AND p.undoDeadline <= :now")
     int claimForDeliveryIfDue(
             @Param("sendId") String sendId,
@@ -52,6 +55,7 @@ public interface PendingEmailRepository extends JpaRepository<PendingEmail, Long
      * General atomic state update query
      */
     @Modifying
+    @Transactional
     @Query("UPDATE PendingEmail p SET p.status = :newStatus, p.updatedAt = :now WHERE p.sendId = :sendId AND p.status = :expectedStatus")
     int updateStatusIfCurrentStatus(
             @Param("sendId") String sendId,
@@ -61,6 +65,7 @@ public interface PendingEmailRepository extends JpaRepository<PendingEmail, Long
     );
 
     @Modifying
+    @Transactional
     @Query("UPDATE PendingEmail p SET p.status = :newStatus, p.sentUid = :sentUid, p.sentAt = :now, p.updatedAt = :now WHERE p.sendId = :sendId")
     int markSent(
             @Param("sendId") String sendId,
@@ -70,6 +75,7 @@ public interface PendingEmailRepository extends JpaRepository<PendingEmail, Long
     );
 
     @Modifying
+    @Transactional
     @Query("UPDATE PendingEmail p SET p.status = :newStatus, p.errorMessage = :errorMessage, p.updatedAt = :now WHERE p.sendId = :sendId")
     int markFailed(
             @Param("sendId") String sendId,

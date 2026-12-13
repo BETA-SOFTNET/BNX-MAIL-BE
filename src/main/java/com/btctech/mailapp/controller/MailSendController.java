@@ -144,6 +144,7 @@ public class MailSendController {
                     data.put("sentAt", System.currentTimeMillis());
                     data.put("starred", isStarred);
                     data.put("isStarred", isStarred);
+                    data.put("attachments", pendingEmailService.parseAttachments(pending.getAttachmentsJson()));
                     if (request.getReadReceiptId() != null) {
                         data.put("readReceiptId", request.getReadReceiptId());
                         data.put("readReceiptRequested", true);
@@ -171,6 +172,9 @@ public class MailSendController {
             }
             data.put("starred", isStarred);
             data.put("isStarred", isStarred);
+            if (request.getAttachments() != null && !request.getAttachments().isEmpty()) {
+                data.put("attachments", request.getAttachments());
+            }
             if (request.getReadReceiptId() != null) {
                 data.put("readReceiptId", request.getReadReceiptId());
                 data.put("readReceiptRequested", true);
