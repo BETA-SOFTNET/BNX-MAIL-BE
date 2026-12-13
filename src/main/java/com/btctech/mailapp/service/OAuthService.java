@@ -181,6 +181,9 @@ public class OAuthService {
         Map<String, Object> claims = new java.util.HashMap<>();
         if (user.getId() != null) {
             claims.put("userId", user.getId());
+            boolean primary = Boolean.TRUE.equals(user.getIsPrimary());
+            claims.put("isPrimary", primary);
+            claims.put("is_primary", primary);
         }
         claims.put("email", canonicalEmail);
         if (profile.get("username") != null) {

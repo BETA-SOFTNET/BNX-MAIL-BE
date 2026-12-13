@@ -75,6 +75,9 @@ public class JwtUtil {
         Map<String, Object> claims = new HashMap<>();
         if (user != null && user.getId() != null) {
             claims.put("userId", user.getId());
+            boolean primary = Boolean.TRUE.equals(user.getIsPrimary());
+            claims.put("isPrimary", primary);
+            claims.put("is_primary", primary);
         }
         if (user != null && Boolean.TRUE.equals(user.getIsSubId())) {
             try {
@@ -111,6 +114,9 @@ public class JwtUtil {
         Map<String, Object> claims = new HashMap<>();
         if (user != null && user.getId() != null) {
             claims.put("userId", user.getId());
+            boolean primary = Boolean.TRUE.equals(user.getIsPrimary());
+            claims.put("isPrimary", primary);
+            claims.put("is_primary", primary);
         }
         claims.put("app_name", "BNX Mail");
         claims.put("token_type", "refresh");
