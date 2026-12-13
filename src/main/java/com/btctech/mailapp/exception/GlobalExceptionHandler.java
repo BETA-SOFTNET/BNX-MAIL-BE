@@ -16,7 +16,19 @@ import java.util.Map;
 public class GlobalExceptionHandler {
 
     /**
-     * Handle MailException → 400 Bad Request
+     * Handle IMAP connection-limit exhaustion -> 503 Service Unavailable
+     */
+    @ExceptionHandler(ImapConnectionLimitException.class)
+    public ResponseEntity<ApiResponse<Object>> handleImapConnectionLimitException(ImapConnectionLimitException ex) {
+        log.warn("ImapConnectionLimitException: {}", ex.getMessage());
+        return ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE)
+                .body(ApiResponse.error(
+                        "Mailbox server is temporarily busy (connection limit reached). Please wait a moment and try again.",
+                        "IMAP_CONNECTION_LIMIT"));
+    }
+
+    /**
+     * Handle MailException -> 400 Bad Request
      */
     @ExceptionHandler(MailException.class)
     public ResponseEntity<ApiResponse<Object>> handleMailException(MailException ex) {

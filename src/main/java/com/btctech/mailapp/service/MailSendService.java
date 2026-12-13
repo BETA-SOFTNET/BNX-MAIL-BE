@@ -468,12 +468,13 @@ public class MailSendService {
 
     private String saveCopyToSent(String email, String password, MimeMessage message, boolean isStarred, String draftUid, String sentMessageId) {
         log.info("Starting archival process for sent email from {} (isStarred={})", email, isStarred);
-        Store store = null;
+        MailReceiveService.ManagedImapSession imapSession = null;
         Folder sentFolder = null;
         String sentUid = null;
 
         try {
-            store = mailReceiveService.connect(email, password);
+            imapSession = mailReceiveService.openManagedSession(email, password);
+            Store store = imapSession.getStore();
             log.info("✓ Connected to IMAP for archival on {}:{}", imapHost, imapPort);
             String actualSentFolder = mailReceiveService.resolveSentFolderName(store);
             log.info("Resolved Sent folder name: {}", actualSentFolder);
@@ -535,11 +536,9 @@ public class MailSendService {
         } catch (Exception e) {
             log.warn("⚠ SENT ARCHIVAL WARNING: Failed to archive copy for {}. Reason: {}", email, e.getMessage());
         } finally {
-            try {
-                if (sentFolder != null && sentFolder.isOpen()) sentFolder.close(false);
-                if (store != null) store.close();
-            } catch (MessagingException e) {
-                log.debug("Error closing IMAP resources: {}", e.getMessage());
+            try { if (sentFolder != null && sentFolder.isOpen()) sentFolder.close(false); } catch (Exception ignored) {}
+            if (imapSession != null) {
+                try { imapSession.close(); } catch (Exception ignored) {}
             }
         }
         return sentUid;

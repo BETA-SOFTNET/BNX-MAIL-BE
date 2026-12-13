@@ -28,6 +28,7 @@ import com.btctech.mailapp.dto.EmailDTO;
 import com.btctech.mailapp.dto.FolderResult;
 import com.btctech.mailapp.dto.SpamClassificationResult;
 import com.btctech.mailapp.dto.StorageQuotaDTO;
+import com.btctech.mailapp.exception.ImapConnectionLimitException;
 import com.btctech.mailapp.exception.MailException;
 import com.btctech.mailapp.repository.SenderReputationRepository;
 import jakarta.mail.*;
@@ -66,6 +67,18 @@ public class MailReceiveService {
     @Value("${mail.imap.ssl.enable:false}")
     private boolean imapSslEnable;
 
+    @Value("${mail.imap.debug:false}")
+    private boolean imapDebug;
+
+    @Value("${mail.imap.max-connections-per-user:3}")
+    private int maxConnectionsPerUser;
+
+    @Value("${mail.imap.max-global-connections:24}")
+    private int maxGlobalConnections;
+
+    @Value("${mail.imap.acquire-timeout-ms:12000}")
+    private long acquireTimeoutMs;
+
     private final StarredEmailRepository starredEmailRepository;
     private final ImportantEmailRepository importantEmailRepository;
     private final SmartImportanceService smartImportanceService;
@@ -77,7 +90,251 @@ public class MailReceiveService {
     private final SenderReputationRepository senderReputationRepository;
     private final ReadReceiptService readReceiptService;
     private final Map<String, Long> lastProcessedUserTime = new java.util.concurrent.ConcurrentHashMap<>();
+    private final Set<String> spamProcessingInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet();
 
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.Semaphore> userImapSemaphores =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, Long> userConnectionLimitCooldownUntil =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger> activeConnectionsPerUser =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger> peakConnectionsPerUser =
+            new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.concurrent.atomic.AtomicInteger activeImapConnections =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private final java.util.concurrent.atomic.AtomicInteger peakImapConnections =
+            new java.util.concurrent.atomic.AtomicInteger(0);
+    private final java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Semaphore> globalImapSemaphoreRef =
+            new java.util.concurrent.atomic.AtomicReference<>();
+
+    /**
+     * Bounded, AutoCloseable IMAP store lease enforcing per-user and global concurrency limits
+     * strictly below Dovecot's mail_max_userip_connections=10 and guaranteeing closure of Store & Folders.
+     */
+    public static final class ManagedImapSession implements AutoCloseable {
+        private final Store store;
+        private final Runnable releaseAction;
+        private final java.util.concurrent.atomic.AtomicBoolean closed = new java.util.concurrent.atomic.AtomicBoolean(false);
+
+        private ManagedImapSession(Store store, Runnable releaseAction) {
+            this.store = store;
+            this.releaseAction = releaseAction;
+        }
+
+        public Store getStore() {
+            return store;
+        }
+
+        @Override
+        public void close() {
+            if (!closed.compareAndSet(false, true)) {
+                return;
+            }
+            try {
+                if (store != null) {
+                    try { store.close(); } catch (Exception ignored) {}
+                }
+            } finally {
+                if (releaseAction != null) {
+                    releaseAction.run();
+                }
+            }
+        }
+    }
+
+    private java.util.concurrent.Semaphore getGlobalImapSemaphore() {
+        java.util.concurrent.Semaphore current = globalImapSemaphoreRef.get();
+        if (current == null) {
+            int cap = Math.max(4, maxGlobalConnections > 0 ? maxGlobalConnections : 24);
+            java.util.concurrent.Semaphore created = new java.util.concurrent.Semaphore(cap, true);
+            if (globalImapSemaphoreRef.compareAndSet(null, created)) {
+                return created;
+            }
+            return globalImapSemaphoreRef.get();
+        }
+        return current;
+    }
+
+    private int effectiveMaxConnectionsPerUser() {
+        return Math.max(1, maxConnectionsPerUser > 0 ? maxConnectionsPerUser : 3);
+    }
+
+    private long effectiveAcquireTimeoutMs() {
+        return Math.max(500L, acquireTimeoutMs > 0 ? acquireTimeoutMs : 12000L);
+    }
+
+    private static String normalizeUserKey(String email) {
+        return email == null ? "_anonymous_" : email.trim().toLowerCase();
+    }
+
+    public int getActiveConnectionCount() {
+        return activeImapConnections.get();
+    }
+
+    public int getPeakConnectionCount() {
+        return peakImapConnections.get();
+    }
+
+    public int getActiveUserConnectionCount(String email) {
+        var counter = activeConnectionsPerUser.get(normalizeUserKey(email));
+        return counter != null ? counter.get() : 0;
+    }
+
+    public int getPeakUserConnectionCount(String email) {
+        var counter = peakConnectionsPerUser.get(normalizeUserKey(email));
+        return counter != null ? counter.get() : 0;
+    }
+
+    public void resetConnectionStatsForTest() {
+        activeImapConnections.set(0);
+        peakImapConnections.set(0);
+        activeConnectionsPerUser.clear();
+        peakConnectionsPerUser.clear();
+        userConnectionLimitCooldownUntil.clear();
+        userImapSemaphores.clear();
+        globalImapSemaphoreRef.set(null);
+        spamProcessingInFlight.clear();
+        lastProcessedUserTime.clear();
+    }
+
+    private static boolean isConnectionLimitThrowable(Throwable t) {
+        if (t == null) return false;
+        if (t instanceof ImapConnectionLimitException) return true;
+        String msg = t.getMessage() != null ? t.getMessage().toLowerCase() : "";
+        if (msg.contains("mail_max_userip_connections")
+                || msg.contains("maximum number of connections")
+                || msg.contains("too many simultaneous connections")
+                || msg.contains("too many connections")
+                || msg.contains("imap_connection_limit")
+                || (msg.contains("[unavailable]") && msg.contains("connection"))) {
+            return true;
+        }
+        return t.getCause() != null && isConnectionLimitThrowable(t.getCause());
+    }
+
+    private MailException wrapMailException(String contextMessage, Throwable cause) {
+        if (cause instanceof ImapConnectionLimitException limitEx) {
+            return limitEx;
+        }
+        if (isConnectionLimitThrowable(cause)) {
+            return new ImapConnectionLimitException(
+                    contextMessage + ": " + (cause.getMessage() != null ? cause.getMessage() : "IMAP connection limit exceeded"),
+                    cause);
+        }
+        String detail = cause != null && cause.getMessage() != null ? cause.getMessage() : "";
+        if (contextMessage != null && !contextMessage.isEmpty() && !detail.isEmpty() && !contextMessage.endsWith(":")) {
+            return new MailException(contextMessage + ": " + detail, cause);
+        }
+        return new MailException(contextMessage + (detail.isEmpty() ? "" : " " + detail), cause);
+    }
+
+    public ManagedImapSession openManagedSession(String email, String password) throws MessagingException {
+        return openManagedSession(email, password, effectiveAcquireTimeoutMs());
+    }
+
+    public ManagedImapSession tryOpenBackgroundSession(String email, String password) throws MessagingException {
+        // Background tasks should yield quickly if interactive traffic already occupies slots
+        return openManagedSession(email, password, 300L);
+    }
+
+    private ManagedImapSession openManagedSession(String email, String password, long waitMs) throws MessagingException {
+        String userKey = normalizeUserKey(email);
+        long now = System.currentTimeMillis();
+        Long cooldownUntil = userConnectionLimitCooldownUntil.get(userKey);
+        if (cooldownUntil != null && now < cooldownUntil) {
+            throw new ImapConnectionLimitException(
+                    "[UNAVAILABLE] Mailbox connection limit cooldown active for " + userKey + ". Please retry shortly.");
+        }
+
+        java.util.concurrent.Semaphore globalSem = getGlobalImapSemaphore();
+        java.util.concurrent.Semaphore userSem = userImapSemaphores.computeIfAbsent(
+                userKey, k -> new java.util.concurrent.Semaphore(effectiveMaxConnectionsPerUser(), true));
+
+        boolean acquiredGlobal = false;
+        boolean acquiredUser = false;
+        long deadlineNanos = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(Math.max(50L, waitMs));
+
+        try {
+            long remGlobalMs = Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+            acquiredGlobal = globalSem.tryAcquire(remGlobalMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!acquiredGlobal) {
+                throw new ImapConnectionLimitException("Global IMAP connection pool saturated; please retry shortly.");
+            }
+
+            long remUserMs = Math.max(1L, java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadlineNanos - System.nanoTime()));
+            acquiredUser = userSem.tryAcquire(remUserMs, java.util.concurrent.TimeUnit.MILLISECONDS);
+            if (!acquiredUser) {
+                throw new ImapConnectionLimitException(
+                        "Per-account IMAP connection concurrency limit reached for " + userKey + "; please retry shortly.");
+            }
+
+            int globalCurrent = activeImapConnections.incrementAndGet();
+            peakImapConnections.accumulateAndGet(globalCurrent, Math::max);
+            int userCurrent = activeConnectionsPerUser
+                    .computeIfAbsent(userKey, k -> new java.util.concurrent.atomic.AtomicInteger(0))
+                    .incrementAndGet();
+            peakConnectionsPerUser
+                    .computeIfAbsent(userKey, k -> new java.util.concurrent.atomic.AtomicInteger(0))
+                    .accumulateAndGet(userCurrent, Math::max);
+
+            Store store = null;
+            try {
+                store = connect(email, password);
+            } catch (Throwable connectErr) {
+                activeImapConnections.decrementAndGet();
+                activeConnectionsPerUser.get(userKey).decrementAndGet();
+                if (store != null) {
+                    try { store.close(); } catch (Exception ignored) {}
+                }
+                if (isConnectionLimitThrowable(connectErr)) {
+                    // Brief 4-second server cooldown prevents slamming Dovecot immediately on mail_max_userip_connections
+                    userConnectionLimitCooldownUntil.put(userKey, System.currentTimeMillis() + 4000L);
+                    throw new ImapConnectionLimitException(connectErr.getMessage(), connectErr);
+                }
+                if (connectErr instanceof MessagingException me) {
+                    throw me;
+                }
+                throw new MessagingException("IMAP connection failed: " + connectErr.getMessage(),
+                        connectErr instanceof Exception ex ? ex : null);
+            }
+
+            userConnectionLimitCooldownUntil.remove(userKey);
+            final java.util.concurrent.Semaphore userSemFinal = userSem;
+            final java.util.concurrent.Semaphore globalSemFinal = globalSem;
+            final String userKeyFinal = userKey;
+            return new ManagedImapSession(store, () -> {
+                try {
+                    activeImapConnections.decrementAndGet();
+                    var uc = activeConnectionsPerUser.get(userKeyFinal);
+                    if (uc != null) {
+                        uc.decrementAndGet();
+                    }
+                } finally {
+                    userSemFinal.release();
+                    globalSemFinal.release();
+                }
+            });
+        } catch (InterruptedException ie) {
+            Thread.currentThread().interrupt();
+            if (acquiredUser) userSem.release();
+            if (acquiredGlobal) globalSem.release();
+            throw new ImapConnectionLimitException("Interrupted while waiting for an IMAP connection slot.", ie);
+        } catch (RuntimeException | MessagingException ex) {
+            if (acquiredUser) {
+                // Counter was not incremented if exception occurred before incrementAndGet; if connectErr block ran, it already decremented
+                userSem.release();
+            }
+            if (acquiredGlobal) {
+                globalSem.release();
+            }
+            throw ex;
+        }
+    }
+
+    /**
+     * Note: The release lambda only runs once inside ManagedImapSession.close(). If openRawStore fails BEFORE creating
+     * ManagedImapSession, release permits in catch cleanly WITHOUT double-releasing after session creation!
+     */
     private final java.util.concurrent.ExecutorService spamProcessingExecutor =
             java.util.concurrent.Executors.newFixedThreadPool(2, new java.util.concurrent.ThreadFactory() {
                 private final java.util.concurrent.atomic.AtomicInteger count = new java.util.concurrent.atomic.AtomicInteger(1);
@@ -90,33 +347,41 @@ public class MailReceiveService {
             });
 
     /**
-     * Trigger asynchronous spam and inbox classification without blocking synchronous HTTP requests.
+     * Trigger asynchronous spam and inbox classification without blocking synchronous HTTP requests
+     * or stacking duplicate background IMAP connections per user.
      */
     private void triggerAsyncSpamProcessing(String email, String password) {
         if (email == null || email.trim().isEmpty() || password == null || password.trim().isEmpty()) {
             return;
         }
         String cleanUser = email.trim().toLowerCase();
+        Long cooldownUntil = userConnectionLimitCooldownUntil.get(cleanUser);
+        if (cooldownUntil != null && System.currentTimeMillis() < cooldownUntil) {
+            return;
+        }
         long nowMs = System.currentTimeMillis();
         Long lastRun = lastProcessedUserTime.get(cleanUser);
         // Throttle spam processing to at most once every 60 seconds per user
         if (lastRun != null && (nowMs - lastRun) < 60000L) {
             return;
         }
+        if (!spamProcessingInFlight.add(cleanUser)) {
+            return;
+        }
 
-        spamProcessingExecutor.submit(() -> {
-            Store bgStore = null;
-            try {
-                bgStore = connect(email, password);
-                processIncomingAndSpamEmails(bgStore, email);
-            } catch (Exception ex) {
-                log.debug("Async spam processing note for {}: {}", email, ex.getMessage());
-            } finally {
-                if (bgStore != null) {
-                    try { bgStore.close(); } catch (Exception ignored) {}
+        try {
+            spamProcessingExecutor.submit(() -> {
+                try (ManagedImapSession bgSession = tryOpenBackgroundSession(email, password)) {
+                    processIncomingAndSpamEmails(bgSession.getStore(), email);
+                } catch (Exception ex) {
+                    log.debug("Async spam processing note for {}: {}", email, ex.getMessage());
+                } finally {
+                    spamProcessingInFlight.remove(cleanUser);
                 }
-            }
-        });
+            });
+        } catch (Exception submitEx) {
+            spamProcessingInFlight.remove(cleanUser);
+        }
     }
 
     /**
@@ -127,16 +392,12 @@ public class MailReceiveService {
 
         int safePage = Math.max(1, page);
         int safeLimit = Math.max(1, limit);
-        Store store = null;
+        ManagedImapSession imapSession = null;
         Folder folder = null;
 
         try {
-            store = connect(email, password);
-
-            // Trigger non-blocking asynchronous analysis & spam classification in background
-            if ("INBOX".equalsIgnoreCase(folderName) || "Spam".equalsIgnoreCase(folderName)) {
-                triggerAsyncSpamProcessing(email, password);
-            }
+            imapSession = openManagedSession(email, password);
+            Store store = imapSession.getStore();
 
             Map<String, LocalDateTime> blockedMap = new HashMap<>();
             if ("INBOX".equalsIgnoreCase(folderName)) {
@@ -214,9 +475,13 @@ public class MailReceiveService {
                 return new FolderResult(new ArrayList<>(), 0);
             }
             log.error("Failed to fetch folder {}: {}", folderName, e.getMessage(), e);
-            throw new MailException("Failed to fetch " + folderName + ": " + e.getMessage());
+            throw wrapMailException("Failed to fetch " + folderName, e);
         } finally {
-            cleanup(store, folder);
+            cleanupManaged(imapSession, folder);
+            // Trigger background spam classification only AFTER releasing our IMAP slot
+            if ("INBOX".equalsIgnoreCase(folderName) || "Spam".equalsIgnoreCase(folderName)) {
+                triggerAsyncSpamProcessing(email, password);
+            }
         }
     }
 
@@ -535,9 +800,8 @@ public class MailReceiveService {
 
             if (!foundStorage) {
                 // Fallback to IMAP QUOTA if doveadm fails or is not available
-                Store store = null;
-                try {
-                    store = connect(email, password);
+                try (ManagedImapSession imapSession = openManagedSession(email, password)) {
+                    Store store = imapSession.getStore();
                     if (store instanceof com.sun.mail.imap.IMAPStore) {
                         com.sun.mail.imap.IMAPStore imapStore = (com.sun.mail.imap.IMAPStore) store;
                         Quota[] quotas = imapStore.getQuota("");
@@ -554,13 +818,14 @@ public class MailReceiveService {
                             }
                         }
                     }
-                } finally {
-                    if (store != null) {
-                        try { store.close(); } catch (Exception ignored) {}
-                    }
                 }
             }
+        } catch (ImapConnectionLimitException limitEx) {
+            throw limitEx;
         } catch (Exception e) {
+            if (isConnectionLimitThrowable(e)) {
+                throw wrapMailException("Failed to fetch storage quota", e);
+            }
             log.error("Failed to fetch storage quota for {}: {}", email, e.getMessage());
         }
 
@@ -575,11 +840,12 @@ public class MailReceiveService {
 
     public EmailDTO saveDraftToIMAP(String email, String password, SendMailRequest request) {
         log.info("Saving draft to IMAP Drafts folder for {}", email);
-        Store store = null;
+        ManagedImapSession imapSession = null;
         Folder draftsFolder = null;
 
         try {
-            store = connect(email, password);
+            imapSession = openManagedSession(email, password);
+            Store store = imapSession.getStore();
             String actualDraftsFolder = resolveDraftsFolderName(store);
             draftsFolder = store.getFolder(actualDraftsFolder);
             if (!draftsFolder.exists()) {
@@ -695,9 +961,9 @@ public class MailReceiveService {
 
         } catch (Exception e) {
             log.error("Failed to save draft to IMAP: {}", e.getMessage(), e);
-            throw new MailException("Failed to save draft: " + e.getMessage());
+            throw wrapMailException("Failed to save draft", e);
         } finally {
-            cleanup(store, draftsFolder);
+            cleanupManaged(imapSession, draftsFolder);
         }
     }
 
@@ -705,10 +971,11 @@ public class MailReceiveService {
         log.info("Fetching messages from Sent folders for: {}", email);
         int safePage = Math.max(1, page);
         int safeLimit = Math.max(1, limit);
-        Store store = null;
+        ManagedImapSession imapSession = null;
 
         try {
-            store = connect(email, password);
+            imapSession = openManagedSession(email, password);
+            Store store = imapSession.getStore();
             List<String> sentFolderNames = resolveAllSentFolderNames(store);
             List<String> nonEmptyFolders = inspectNonEmptyFolders(store, sentFolderNames);
 
@@ -753,9 +1020,9 @@ public class MailReceiveService {
                 return new FolderResult(new ArrayList<>(), 0);
             }
             log.error("Failed to fetch Sent folder for {}: {}", email, e.getMessage(), e);
-            throw new MailException("Failed to fetch Sent: " + e.getMessage());
+            throw wrapMailException("Failed to fetch Sent", e);
         } finally {
-            cleanup(store, null);
+            cleanupManaged(imapSession, null);
         }
     }
 
@@ -783,10 +1050,11 @@ public class MailReceiveService {
         log.info("Fetching All Mail across all retained folders for: {}", email);
         int safePage = Math.max(1, page);
         int safeLimit = Math.max(1, limit);
-        Store store = null;
+        ManagedImapSession imapSession = null;
 
         try {
-            store = connect(email, password);
+            imapSession = openManagedSession(email, password);
+            Store store = imapSession.getStore();
             List<String> targetFolders = new ArrayList<>();
             Set<String> seenLower = new HashSet<>();
 
@@ -815,9 +1083,9 @@ public class MailReceiveService {
             return fetchMergedFolderResult(store, email, "ALL_MAIL", targetFolders, safePage, safeLimit, null);
         } catch (MessagingException e) {
             log.error("Failed to fetch All Mail for {}: {}", email, e.getMessage(), e);
-            throw new MailException("Failed to fetch All Mail: " + e.getMessage());
+            throw wrapMailException("Failed to fetch All Mail", e);
         } finally {
-            cleanup(store, null);
+            cleanupManaged(imapSession, null);
         }
     }
 
@@ -825,11 +1093,12 @@ public class MailReceiveService {
         log.info("Fetching all historical emails for category '{}' for: {}", category, email);
         int safePage = Math.max(1, page);
         int safeLimit = Math.max(1, limit);
-        Store store = null;
+        ManagedImapSession imapSession = null;
         Folder inbox = null;
 
         try {
-            store = connect(email, password);
+            imapSession = openManagedSession(email, password);
+            Store store = imapSession.getStore();
             inbox = store.getFolder("INBOX");
             if (inbox == null || !inbox.exists()) {
                 return new FolderResult(new ArrayList<>(), 0, 0);
@@ -909,9 +1178,9 @@ public class MailReceiveService {
             return new FolderResult(new ArrayList<>(matching.subList(startIndex, endIndex)), totalCount, unreadMatching);
         } catch (MessagingException e) {
             log.error("Failed to fetch category '{}' for {}: {}", category, email, e.getMessage(), e);
-            throw new MailException("Failed to fetch category " + category + ": " + e.getMessage());
+            throw wrapMailException("Failed to fetch category " + category, e);
         } finally {
-            cleanup(store, inbox);
+            cleanupManaged(imapSession, inbox);
         }
     }
 
@@ -1011,10 +1280,11 @@ public class MailReceiveService {
             uniqueMappings.putIfAbsent(key, m);
         }
 
-        Store store = null;
+        ManagedImapSession imapSession = null;
         Map<String, Folder> openFolders = new HashMap<>();
         try {
-            store = connect(email, password);
+            imapSession = openManagedSession(email, password);
+            Store store = imapSession.getStore();
             List<EmailDTO> labeledEmails = new ArrayList<>();
             Set<String> seenFolderUids = new HashSet<>();
 
@@ -1046,10 +1316,10 @@ public class MailReceiveService {
             return new FolderResult(new ArrayList<>(labeledEmails.subList(startIndex, endIndex)), totalCount);
         } catch (jakarta.mail.MessagingException e) {
             log.error("Failed to connect for labeled emails: {}", e.getMessage());
-            throw new MailException("Failed to fetch labeled emails.");
+            throw wrapMailException("Failed to fetch labeled emails", e);
         } finally {
             closeCachedFolders(openFolders);
-            cleanup(store, null);
+            cleanupManaged(imapSession, null);
         }
     }
 
@@ -1083,10 +1353,11 @@ public class MailReceiveService {
             uniqueMappings.putIfAbsent(key, s);
         }
 
-        Store store = null;
+        ManagedImapSession imapSession = null;
         Map<String, Folder> openFolders = new HashMap<>();
         try {
-            store = connect(email, password);
+            imapSession = openManagedSession(email, password);
+            Store store = imapSession.getStore();
             List<EmailDTO> starredEmails = new ArrayList<>();
             Set<String> seenFolderUids = new HashSet<>();
 
@@ -1120,10 +1391,10 @@ public class MailReceiveService {
             return new FolderResult(new ArrayList<>(starredEmails.subList(startIndex, endIndex)), totalCount);
         } catch (MessagingException e) {
             log.error("Failed to connect for starred emails: {}", e.getMessage());
-            throw new MailException("Failed to fetch starred emails.");
+            throw wrapMailException("Failed to fetch starred emails", e);
         } finally {
             closeCachedFolders(openFolders);
-            cleanup(store, null);
+            cleanupManaged(imapSession, null);
         }
     }
 
@@ -1191,10 +1462,11 @@ public class MailReceiveService {
             uniqueMappingsByFolderUid.putIfAbsent(key, m);
         }
 
-        Store store = null;
+        ManagedImapSession imapSession = null;
         Map<String, Folder> openFolders = new HashMap<>();
         try {
-            store = connect(email, password);
+            imapSession = openManagedSession(email, password);
+            Store store = imapSession.getStore();
             List<EmailDTO> importantEmails = new ArrayList<>();
             Set<String> seenFolderUids = new HashSet<>();
 
@@ -1231,10 +1503,10 @@ public class MailReceiveService {
             return new FolderResult(new ArrayList<>(importantEmails.subList(startIndex, endIndex)), totalCount);
         } catch (MessagingException e) {
             log.error("Failed to connect for important emails: {}", e.getMessage());
-            throw new MailException("Failed to fetch important emails.");
+            throw wrapMailException("Failed to fetch important emails", e);
         } finally {
             closeCachedFolders(openFolders);
-            cleanup(store, null);
+            cleanupManaged(imapSession, null);
         }
     }
 
@@ -1287,13 +1559,14 @@ public class MailReceiveService {
 
     public String moveMessage(String email, String password, String sourceFolderName, String uid, String targetFolderAlias) {
         synchronized (email.intern()) {
-            Store store = null;
+            ManagedImapSession imapSession = null;
             Folder source = null;
             Folder target = null;
             String resultingUid = uid;
 
             try {
-                store = connect(email, password);
+                imapSession = openManagedSession(email, password);
+                Store store = imapSession.getStore();
 
                 String resolvedTargetFolderName;
                 if ("Trash".equalsIgnoreCase(targetFolderAlias)) {
@@ -1371,22 +1644,28 @@ public class MailReceiveService {
                 Message message = null;
                 for (String candidate : candidateList) {
                     if (candidate == null || candidate.toUpperCase().contains("STARRED") || candidate.toUpperCase().contains("ALL") || candidate.toUpperCase().contains("LABEL")) continue;
+                    Folder temp = null;
+                    boolean assignedAsSource = false;
                     try {
-                        Folder temp = store.getFolder(candidate);
-                        if (temp.exists()) {
+                        temp = store.getFolder(candidate);
+                        if (temp != null && temp.exists()) {
                             temp.open(Folder.READ_WRITE);
                             if (temp instanceof UIDFolder) {
                                 Message m = ((UIDFolder) temp).getMessageByUID(numericUid);
                                 if (m != null) {
                                     source = temp;
                                     message = m;
+                                    assignedAsSource = true;
                                     break;
                                 }
                             }
-                            temp.close(false);
                         }
                     } catch (Exception e) {
                         log.debug("Could not find message in candidate folder {}: {}", candidate, e.getMessage());
+                    } finally {
+                        if (!assignedAsSource && temp != null && temp.isOpen()) {
+                            try { temp.close(false); } catch (Exception ignored) {}
+                        }
                     }
                 }
 
@@ -1510,10 +1789,9 @@ public class MailReceiveService {
 
             } catch (Exception e) {
                 log.error("Failed to move message to {}: {}", targetFolderAlias, e.getMessage(), e);
-                throw new MailException("Failed to move message: " + e.getMessage());
+                throw wrapMailException("Failed to move message", e);
             } finally {
-                try { if (source != null && source.isOpen()) source.close(false); } catch (Exception e) {}
-                try { if (store != null && store.isConnected()) store.close(); } catch (Exception e) {}
+                cleanupManaged(imapSession, source, target);
             }
         }
     }
@@ -1601,12 +1879,13 @@ public class MailReceiveService {
     public void clearSpam(String email, String password) {
         synchronized (email.intern()) {
             log.info("Clearing all spam messages to Trash for {}", email);
-            Store store = null;
+            ManagedImapSession imapSession = null;
             Folder spam = null;
             Folder trash = null;
 
             try {
-                store = connect(email, password);
+                imapSession = openManagedSession(email, password);
+                Store store = imapSession.getStore();
                 String trashName = resolveTrashFolderName(store);
                 List<String> spamFolders = inspectNonEmptyFolders(store, resolveAllFoldersForRole(store, "Spam"));
                 if (spamFolders.isEmpty()) {
@@ -1619,41 +1898,45 @@ public class MailReceiveService {
 
                 int totalCleared = 0;
                 for (String spamName : spamFolders) {
-                    spam = store.getFolder(spamName);
-                    if (spam == null || !spam.exists() || spam.getMessageCount() == 0) continue;
-                    spam.open(Folder.READ_WRITE);
-                    Message[] messages = spam.getMessages();
-                    if (messages.length > 0) {
-                        spam.copyMessages(messages, trash);
-                        for (Message m : messages) {
-                            try { m.setFlag(Flags.Flag.DELETED, true); } catch (Exception ignored) {}
+                    try {
+                        spam = store.getFolder(spamName);
+                        if (spam == null || !spam.exists() || spam.getMessageCount() == 0) continue;
+                        spam.open(Folder.READ_WRITE);
+                        Message[] messages = spam.getMessages();
+                        if (messages.length > 0) {
+                            spam.copyMessages(messages, trash);
+                            for (Message m : messages) {
+                                try { m.setFlag(Flags.Flag.DELETED, true); } catch (Exception ignored) {}
+                            }
+                            try { spam.expunge(); } catch (Exception ignored) {}
+                            totalCleared += messages.length;
                         }
-                        try { spam.expunge(); } catch (Exception ignored) {}
-                        totalCleared += messages.length;
+                    } finally {
+                        if (spam != null && spam.isOpen()) {
+                            try { spam.close(false); } catch (Exception ignored) {}
+                        }
+                        spam = null;
                     }
-                    spam.close(false);
-                    spam = null;
                 }
                 log.info("Successfully cleared {} spam messages to Trash for {}", totalCleared, email);
             } catch (Exception e) {
                 log.error("Failed to clear spam for {}: {}", email, e.getMessage(), e);
-                throw new MailException("Failed to clear spam: " + e.getMessage());
+                throw wrapMailException("Failed to clear spam", e);
             } finally {
-                try { if (spam != null && spam.isOpen()) spam.close(false); } catch (Exception ignored) {}
-                try { if (trash != null && trash.isOpen()) trash.close(false); } catch (Exception ignored) {}
-                try { if (store != null && store.isConnected()) store.close(); } catch (Exception ignored) {}
+                cleanupManaged(imapSession, spam, trash);
             }
         }
     }
 
     private void restoreFromFolder(String email, String password, String uid, String sourceAlias) {
         synchronized (email.intern()) {
-            Store store = null;
+            ManagedImapSession imapSession = null;
             Folder source = null;
             Folder inbox = null;
 
             try {
-                store = connect(email, password);
+                imapSession = openManagedSession(email, password);
+                Store store = imapSession.getStore();
 
                 long numericUid;
                 try {
@@ -1670,8 +1953,10 @@ public class MailReceiveService {
 
                 Message message = null;
                 for (String cand : sourceCandidates) {
+                    Folder f = null;
+                    boolean assignedAsSource = false;
                     try {
-                        Folder f = store.getFolder(cand);
+                        f = store.getFolder(cand);
                         if (f != null && f.exists()) {
                             f.open(Folder.READ_WRITE);
                             if (f instanceof UIDFolder uidSrc) {
@@ -1679,12 +1964,17 @@ public class MailReceiveService {
                                 if (m != null) {
                                     source = f;
                                     message = m;
+                                    assignedAsSource = true;
                                     break;
                                 }
                             }
-                            f.close(false);
                         }
-                    } catch (Exception ignored) {}
+                    } catch (Exception ignored) {
+                    } finally {
+                        if (!assignedAsSource && f != null && f.isOpen()) {
+                            try { f.close(false); } catch (Exception ignored) {}
+                        }
+                    }
                 }
 
                 if (message == null || source == null) {
@@ -1758,10 +2048,9 @@ public class MailReceiveService {
 
             } catch (Exception e) {
                 log.error("Failed to restore from {}: {}", sourceAlias, e.getMessage(), e);
-                throw new MailException("Failed to restore from " + sourceAlias + ": " + e.getMessage());
+                throw wrapMailException("Failed to restore from " + sourceAlias, e);
             } finally {
-                try { if (source != null && source.isOpen()) source.close(false); } catch (Exception e) {}
-                try { if (store != null && store.isConnected()) store.close(); } catch (Exception e) {}
+                cleanupManaged(imapSession, source, inbox);
             }
         }
     }
@@ -1769,11 +2058,12 @@ public class MailReceiveService {
     public void deletePermanently(String email, String password, String uid) {
         synchronized (email.intern()) {
             log.info("Permanently deleting email UID {} from Trash for {}", uid, email);
-            Store store = null;
+            ManagedImapSession imapSession = null;
             Folder trash = null;
 
             try {
-                store = connect(email, password);
+                imapSession = openManagedSession(email, password);
+                Store store = imapSession.getStore();
 
                 String trashName = resolveTrashFolderName(store);
                 trash = store.getFolder(trashName);
@@ -1810,10 +2100,9 @@ public class MailReceiveService {
 
             } catch (Exception e) {
                 log.error("Failed to delete permanently: {}", e.getMessage(), e);
-                throw new MailException("Failed to delete permanently: " + e.getMessage());
+                throw wrapMailException("Failed to delete permanently", e);
             } finally {
-                try { if (trash != null && trash.isOpen()) trash.close(false); } catch (Exception e) {}
-                try { if (store != null && store.isConnected()) store.close(); } catch (Exception e) {}
+                cleanupManaged(imapSession, trash);
             }
         }
     }
@@ -1863,10 +2152,11 @@ public class MailReceiveService {
     }
 
     private void setSeenFlag(String email, String password, String uid, boolean seen) {
-        jakarta.mail.Store store = null;
+        ManagedImapSession imapSession = null;
         jakarta.mail.Folder folder = null;
         try {
-            store = connect(email, password);
+            imapSession = openManagedSession(email, password);
+            jakarta.mail.Store store = imapSession.getStore();
             long numericUid = Long.parseLong(uid);
 
             List<String> candidates = new ArrayList<>();
@@ -1884,8 +2174,10 @@ public class MailReceiveService {
             jakarta.mail.Message message = null;
 
             for (String cand : candidates) {
+                jakarta.mail.Folder f = null;
+                boolean assignedFolder = false;
                 try {
-                    jakarta.mail.Folder f = store.getFolder(cand);
+                    f = store.getFolder(cand);
                     if (f != null && f.exists()) {
                         f.open(jakarta.mail.Folder.READ_WRITE);
                         if (f instanceof jakarta.mail.UIDFolder) {
@@ -1893,18 +2185,25 @@ public class MailReceiveService {
                             if (m != null && !m.isExpunged()) {
                                 message = m;
                                 folder = f;
+                                assignedFolder = true;
                                 break;
                             }
                         }
-                        f.close(false);
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception ignored) {
+                } finally {
+                    if (!assignedFolder && f != null && f.isOpen()) {
+                        try { f.close(false); } catch (Exception ignored) {}
+                    }
+                }
             }
 
             // Fallback by message number in INBOX only if UID lookup missed across all folders
             if (message == null) {
+                jakarta.mail.Folder inboxFallback = null;
+                boolean assignedFallback = false;
                 try {
-                    jakarta.mail.Folder inboxFallback = store.getFolder("INBOX");
+                    inboxFallback = store.getFolder("INBOX");
                     if (inboxFallback != null && inboxFallback.exists()) {
                         inboxFallback.open(jakarta.mail.Folder.READ_WRITE);
                         if (numericUid > 0 && numericUid <= inboxFallback.getMessageCount()) {
@@ -1912,13 +2211,16 @@ public class MailReceiveService {
                             if (msgByNum != null && !msgByNum.isExpunged()) {
                                 message = msgByNum;
                                 folder = inboxFallback;
+                                assignedFallback = true;
                             }
                         }
-                        if (message == null) {
-                            inboxFallback.close(false);
-                        }
                     }
-                } catch (Exception ignored) {}
+                } catch (Exception ignored) {
+                } finally {
+                    if (!assignedFallback && inboxFallback != null && inboxFallback.isOpen()) {
+                        try { inboxFallback.close(false); } catch (Exception ignored) {}
+                    }
+                }
             }
 
             if (message == null || folder == null || !folder.isOpen()) {
@@ -1938,20 +2240,22 @@ public class MailReceiveService {
                     log.debug("Could not record email open activity: {}", recEx.getMessage());
                 }
             }
+        } catch (MailException me) {
+            throw me;
         } catch (Exception e) {
             log.error("Failed to set seen flag to {}: {}", seen, e.getMessage(), e);
-            throw new MailException("Failed to update read status: " + e.getMessage());
+            throw wrapMailException("Failed to update read status", e);
         } finally {
-            cleanup(store, folder);
+            cleanupManaged(imapSession, folder);
         }
     }
 
     public int getUnreadCount(String email, String password) {
-        Store store = null;
+        ManagedImapSession imapSession = null;
         Folder inbox = null;
         try {
-            triggerAsyncSpamProcessing(email, password);
-            store = connect(email, password);
+            imapSession = openManagedSession(email, password);
+            Store store = imapSession.getStore();
 
             inbox = store.getFolder("INBOX");
             if (!inbox.exists()) {
@@ -1989,7 +2293,8 @@ public class MailReceiveService {
             log.error("Failed to get unread count: {}", e.getMessage());
             return 0;
         } finally {
-            cleanup(store, inbox);
+            cleanupManaged(imapSession, inbox);
+            triggerAsyncSpamProcessing(email, password);
         }
     }
 
@@ -1998,12 +2303,12 @@ public class MailReceiveService {
         int safePage = Math.max(1, page);
         int safeLimit = Math.max(1, limit);
 
-        Store store = null;
+        ManagedImapSession imapSession = null;
         Folder folder = null;
 
         try {
-            triggerAsyncSpamProcessing(email, password);
-            store = connect(email, password);
+            imapSession = openManagedSession(email, password);
+            Store store = imapSession.getStore();
             folder = store.getFolder("INBOX");
             
             if (!folder.exists()) {
@@ -2092,18 +2397,20 @@ public class MailReceiveService {
 
         } catch (MessagingException e) {
             log.error("Failed to fetch unread emails: {}", e.getMessage(), e);
-            throw new MailException("Failed to fetch unread emails: " + e.getMessage());
+            throw wrapMailException("Failed to fetch unread emails", e);
         } finally {
-            cleanup(store, folder);
+            cleanupManaged(imapSession, folder);
+            triggerAsyncSpamProcessing(email, password);
         }
     }
 
     public EmailDTO getEmail(String email, String password, String uid) {
         log.info("Fetching single email details for UID: {}", uid);
-        Store store = null;
+        ManagedImapSession imapSession = null;
         Map<String, Folder> openFolders = new HashMap<>();
         try {
-            store = connect(email, password);
+            imapSession = openManagedSession(email, password);
+            Store store = imapSession.getStore();
             long numericUid = Long.parseLong(uid);
             List<String> candidates = buildLookupFolderCandidates(store, null);
             for (String role : new String[]{"Trash", "Spam"}) {
@@ -2118,12 +2425,14 @@ public class MailReceiveService {
             Folder msgFolder = message.getFolder();
             UIDFolder uidFolder = (msgFolder instanceof UIDFolder) ? (UIDFolder) msgFolder : null;
             return convertToDTO(message, uidFolder, email);
+        } catch (MailException me) {
+            throw me;
         } catch (Exception e) {
             log.error("Failed to fetch email details: {}", e.getMessage());
-            throw new MailException("Failed to fetch email: " + e.getMessage());
+            throw wrapMailException("Failed to fetch email", e);
         } finally {
             closeCachedFolders(openFolders);
-            cleanup(store, null);
+            cleanupManaged(imapSession, null);
         }
     }
 
@@ -2929,7 +3238,7 @@ public class MailReceiveService {
         props.put("mail.imap.host", imapHost);
         props.put("mail.imap.port", String.valueOf(imapPort));
         props.put("mail.imap.ssl.enable", String.valueOf(imapSslEnable));
-        props.put("mail.debug", "true"); // CRITICAL: Enable debug logs to see IMAP traffic
+        props.put("mail.debug", String.valueOf(imapDebug));
         if (imapSslEnable) {
             props.put("mail.imap.ssl.trust", "*");
         }
@@ -2950,16 +3259,36 @@ public class MailReceiveService {
         return store;
     }
 
+    private void cleanupManaged(ManagedImapSession session) {
+        if (session != null) {
+            try { session.close(); } catch (Exception ignored) {}
+        }
+    }
+
+    private void cleanupManaged(ManagedImapSession session, Folder... folders) {
+        if (folders != null) {
+            for (Folder f : folders) {
+                if (f != null && f.isOpen()) {
+                    try { f.close(false); } catch (Exception ignored) {}
+                }
+            }
+        }
+        if (session != null) {
+            try { session.close(); } catch (Exception ignored) {}
+        }
+    }
+
     private void cleanup(Store store, Folder folder) {
-        try { if (folder != null && folder.isOpen()) folder.close(false); } catch (Exception e) {}
-        try { if (store != null) store.close(); } catch (Exception e) {}
+        try { if (folder != null && folder.isOpen()) folder.close(false); } catch (Exception ignored) {}
+        try { if (store != null) store.close(); } catch (Exception ignored) {}
     }
 
     public void downloadAttachment(String email, String password, String folderName, String uid, String fileName, java.io.OutputStream os) {
-        Store store = null;
+        ManagedImapSession imapSession = null;
         Map<String, Folder> openFolders = new HashMap<>();
         try {
-            store = connect(email, password);
+            imapSession = openManagedSession(email, password);
+            Store store = imapSession.getStore();
             long numericUid = Long.parseLong(uid);
             List<String> candidates = buildLookupFolderCandidates(store, folderName);
             for (String role : new String[]{"Trash", "Spam"}) {
@@ -2971,12 +3300,14 @@ public class MailReceiveService {
             if (message == null) throw new MailException("Email with UID " + uid + " not found");
             if (message.getContent() instanceof Multipart) findAndWriteAttachment((Multipart) message.getContent(), fileName, os);
             else throw new MailException("No attachments found");
+        } catch (MailException me) {
+            throw me;
         } catch (Exception e) {
             log.error("Download failed for UID {}: {}", uid, e.getMessage());
-            throw new MailException("Download failed: " + e.getMessage());
+            throw wrapMailException("Download failed", e);
         } finally {
             closeCachedFolders(openFolders);
-            cleanup(store, null);
+            cleanupManaged(imapSession, null);
         }
     }
 
@@ -3049,7 +3380,7 @@ public class MailReceiveService {
 
     public com.btctech.mailapp.dto.AnalyticsDTO getAnalytics(String email, String password, String timezoneId) {
         log.info("Fetching analytics for: {} with timezone: {}", email, timezoneId);
-        Store store = null;
+        ManagedImapSession imapSession = null;
         com.btctech.mailapp.dto.AnalyticsDTO analytics = new com.btctech.mailapp.dto.AnalyticsDTO();
         
         java.util.Map<String, Integer> folderCounts = new java.util.HashMap<>();
@@ -3061,7 +3392,8 @@ public class MailReceiveService {
         java.util.Map<String, Integer> topReceivers = new java.util.HashMap<>();
 
         try {
-            store = connect(email, password);
+            imapSession = openManagedSession(email, password);
+            Store store = imapSession.getStore();
             String[] commonFolders = {"INBOX", resolveSentFolderName(store), resolveDraftsFolderName(store), resolveSpamFolderName(store), resolveTrashFolderName(store), resolveArchiveFolderName(store)};
             String[] folderLabels = {"INBOX", "Sent", "Drafts", "Spam", "Trash", "Archive"};
 
@@ -3137,11 +3469,14 @@ public class MailReceiveService {
                                     }
                                 }
                             }
-                            f.close(false);
                         }
                     }
                 } catch (Exception ex) {
                     log.warn("Analytics: failed to process folder {}", commonFolders[i], ex);
+                } finally {
+                    if (f != null && f.isOpen()) {
+                        try { f.close(false); } catch (Exception ignored) {}
+                    }
                 }
             }
 
@@ -3155,9 +3490,9 @@ public class MailReceiveService {
 
         } catch (Exception e) {
             log.error("Failed to fetch analytics for {}: {}", email, e.getMessage(), e);
-            throw new MailException("Failed to fetch analytics: " + e.getMessage());
+            throw wrapMailException("Failed to fetch analytics", e);
         } finally {
-            cleanup(store, null);
+            cleanupManaged(imapSession, null);
         }
         
         return analytics;

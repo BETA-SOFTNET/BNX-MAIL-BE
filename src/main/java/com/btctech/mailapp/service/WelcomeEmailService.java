@@ -167,10 +167,11 @@ public class WelcomeEmailService {
      * Delivery Strategy 1: Appends the message directly to INBOX via IMAP.
      */
     private boolean deliverViaImap(String email, String password, MimeMessage message) {
-        Store store = null;
+        MailReceiveService.ManagedImapSession imapSession = null;
         Folder inbox = null;
         try {
-            store = mailReceiveService.connect(email, password);
+            imapSession = mailReceiveService.openManagedSession(email, password);
+            Store store = imapSession.getStore();
             inbox = store.getFolder("INBOX");
             if (!inbox.exists()) {
                 inbox.create(Folder.HOLDS_MESSAGES);
@@ -191,8 +192,8 @@ public class WelcomeEmailService {
             if (inbox != null && inbox.isOpen()) {
                 try { inbox.close(false); } catch (Exception ignored) {}
             }
-            if (store != null && store.isConnected()) {
-                try { store.close(); } catch (Exception ignored) {}
+            if (imapSession != null) {
+                try { imapSession.close(); } catch (Exception ignored) {}
             }
         }
     }

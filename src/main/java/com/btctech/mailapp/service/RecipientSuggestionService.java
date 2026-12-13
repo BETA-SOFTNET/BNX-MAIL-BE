@@ -275,6 +275,7 @@ public class RecipientSuggestionService {
                 String cleanToken = authToken.startsWith("Bearer ") ? authToken.substring(7) : authToken;
                 String password = sessionService.getPasswordFromSession(cleanToken);
                 if (password != null && !password.trim().isEmpty()) {
+                    boolean imapLimited = false;
                     // Priority 1: Inbox received emails (senders)
                     try {
                         FolderResult inboxResult = mailReceiveService.getInbox(userEmail, password, 1, 50);
@@ -283,35 +284,45 @@ public class RecipientSuggestionService {
                                 processAddressField(contactsMap, email.getFrom(), key, "INBOX");
                             }
                         }
+                    } catch (com.btctech.mailapp.exception.ImapConnectionLimitException limitEx) {
+                        imapLimited = true;
+                        log.debug("Recipient suggestions paused after IMAP connection limit: {}", limitEx.getMessage());
                     } catch (Exception inboxEx) {
                         log.debug("Inbox folder contacts check skipped: {}", inboxEx.getMessage());
                     }
 
                     // Priority 2: Sent emails (recipients: to, cc, bcc)
-                    try {
-                        FolderResult sentResult = mailReceiveService.getSent(userEmail, password, 1, 50);
-                        if (sentResult != null && sentResult.getEmails() != null) {
-                            for (EmailDTO email : sentResult.getEmails()) {
-                                processAddressField(contactsMap, email.getTo(), key, "SENT");
-                                processAddressField(contactsMap, email.getCc(), key, "SENT");
-                                processAddressField(contactsMap, email.getBcc(), key, "SENT");
+                    if (!imapLimited) {
+                        try {
+                            FolderResult sentResult = mailReceiveService.getSent(userEmail, password, 1, 50);
+                            if (sentResult != null && sentResult.getEmails() != null) {
+                                for (EmailDTO email : sentResult.getEmails()) {
+                                    processAddressField(contactsMap, email.getTo(), key, "SENT");
+                                    processAddressField(contactsMap, email.getCc(), key, "SENT");
+                                    processAddressField(contactsMap, email.getBcc(), key, "SENT");
+                                }
                             }
+                        } catch (com.btctech.mailapp.exception.ImapConnectionLimitException limitEx) {
+                            imapLimited = true;
+                            log.debug("Recipient suggestions paused after IMAP connection limit: {}", limitEx.getMessage());
+                        } catch (Exception sentEx) {
+                            log.debug("Sent folder contacts check skipped: {}", sentEx.getMessage());
                         }
-                    } catch (Exception sentEx) {
-                        log.debug("Sent folder contacts check skipped: {}", sentEx.getMessage());
                     }
 
                     // Priority 3: Starred emails
-                    try {
-                        FolderResult starredResult = mailReceiveService.getStarred(userEmail, password, 1, 50);
-                        if (starredResult != null && starredResult.getEmails() != null) {
-                            for (EmailDTO email : starredResult.getEmails()) {
-                                processAddressField(contactsMap, email.getFrom(), key, "STARRED");
-                                processAddressField(contactsMap, email.getTo(), key, "STARRED");
+                    if (!imapLimited) {
+                        try {
+                            FolderResult starredResult = mailReceiveService.getStarred(userEmail, password, 1, 50);
+                            if (starredResult != null && starredResult.getEmails() != null) {
+                                for (EmailDTO email : starredResult.getEmails()) {
+                                    processAddressField(contactsMap, email.getFrom(), key, "STARRED");
+                                    processAddressField(contactsMap, email.getTo(), key, "STARRED");
+                                }
                             }
+                        } catch (Exception starredEx) {
+                            log.debug("Starred folder contacts check skipped: {}", starredEx.getMessage());
                         }
-                    } catch (Exception starredEx) {
-                        log.debug("Starred folder contacts check skipped: {}", starredEx.getMessage());
                     }
                 }
             } catch (Exception e) {

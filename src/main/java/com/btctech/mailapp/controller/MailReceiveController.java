@@ -55,6 +55,21 @@ public class MailReceiveController {
         return isImapAuthenticationError(e) || isMailboxSessionError(e);
     }
 
+    private boolean isImapConnectionLimitError(Throwable e) {
+        if (e == null) return false;
+        if (e instanceof com.btctech.mailapp.exception.ImapConnectionLimitException) return true;
+        String msg = e.getMessage() != null ? e.getMessage().toLowerCase() : "";
+        if (msg.contains("mail_max_userip_connections")
+                || msg.contains("maximum number of connections")
+                || msg.contains("too many simultaneous connections")
+                || msg.contains("too many connections")
+                || msg.contains("imap_connection_limit")
+                || (msg.contains("[unavailable]") && msg.contains("connection"))) {
+            return true;
+        }
+        return e.getCause() != null && isImapConnectionLimitError(e.getCause());
+    }
+
     private <T> ResponseEntity<ApiResponse<T>> buildMailboxSessionMissingResponse() {
         return ResponseEntity.status(401)
                 .body(ApiResponse.error(
@@ -67,6 +82,14 @@ public class MailReceiveController {
             String userEmail,
             String fallbackPrefix,
             Throwable e) {
+        if (isImapConnectionLimitError(e)) {
+            log.warn("[MAIL DIAGNOSTIC] ✗ 503 IMAP_CONNECTION_LIMIT on {} for {}: {}",
+                    endpoint, userEmail, e.getMessage());
+            return ResponseEntity.status(503)
+                    .body(ApiResponse.error(
+                            "Mailbox server is temporarily busy (connection limit reached). Please wait a moment and try again.",
+                            "IMAP_CONNECTION_LIMIT"));
+        }
         if (isImapAuthenticationError(e)) {
             log.warn("[MAIL DIAGNOSTIC] ✗ 401 MAILBOX_AUTH_FAILED on {}: IMAP authentication failed for {}: {}",
                     endpoint, userEmail, e.getMessage());
@@ -220,9 +243,7 @@ public class MailReceiveController {
 
         } catch (Throwable e) {
             String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
-            log.error("CRITICAL error fetching analytics for {}: {}", userEmail, e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to fetch analytics: " + e.getMessage()));
+            return buildMailAuthOrServerErrorResponse("/api/mail/analytics", userEmail, "Failed to fetch analytics", e);
         }
     }
 
@@ -249,9 +270,8 @@ public class MailReceiveController {
             return ResponseEntity.ok(ApiResponse.success(quota, "Storage quota fetched successfully"));
 
         } catch (Throwable e) {
-            log.error("Error fetching storage quota: {}", e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to fetch storage quota: " + e.getMessage()));
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            return buildMailAuthOrServerErrorResponse("/api/mail/storage-quota", userEmail, "Failed to fetch storage quota", e);
         }
     }
 
@@ -292,9 +312,8 @@ public class MailReceiveController {
                     ApiResponse.success(response, "Category " + category + " fetched successfully"));
 
         } catch (Throwable e) {
-            log.error("CRITICAL error fetching category {}: {}", category, e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to fetch categorized emails: " + e.getMessage()));
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            return buildMailAuthOrServerErrorResponse("/api/mail/category/" + category, userEmail, "Failed to fetch categorized emails", e);
         }
     }
 
@@ -511,6 +530,10 @@ public class MailReceiveController {
                     ApiResponse.success(null, "Star status toggled successfully"));
 
         } catch (Throwable e) {
+            if (isImapConnectionLimitError(e) || isAuthenticationOrSessionError(e)) {
+                String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+                return buildMailAuthOrServerErrorResponse("/api/mail/star/" + uid, userEmail, "Failed to toggle star status", e);
+            }
             String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
             log.error("CRITICAL error toggling star status for UID {} in folder {} for {}: {}", uid, folder, userEmail, e.getMessage(), e);
             
@@ -600,9 +623,7 @@ public class MailReceiveController {
 
         } catch (Throwable e) {
             String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
-            log.error("CRITICAL error updating important status for UID {} in folder {} for {}: {}", uid, folder, userEmail, e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to update important status: " + e.getMessage()));
+            return buildMailAuthOrServerErrorResponse("/api/mail/important/" + uid, userEmail, "Failed to update important status", e);
         }
     }
 
@@ -853,9 +874,7 @@ public class MailReceiveController {
 
         } catch (Throwable e) {
             String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
-            log.error("CRITICAL error saving draft for {}: {}", userEmail, e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to save draft: " + e.getMessage()));
+            return buildMailAuthOrServerErrorResponse("/api/mail/draft", userEmail, "Failed to save draft", e);
         }
     }
 
@@ -889,9 +908,8 @@ public class MailReceiveController {
                     ApiResponse.success(null, "Email moved to trash successfully"));
 
         } catch (Throwable e) {
-            log.error("CRITICAL error moving email UID {} to trash from {}: {}", uid, folder, e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to move email to trash: " + e.getMessage()));
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            return buildMailAuthOrServerErrorResponse("/api/mail/trash/" + uid, userEmail, "Failed to move email to trash", e);
         }
     }
 
@@ -920,9 +938,8 @@ public class MailReceiveController {
                     ApiResponse.success(null, "All spam moved to trash successfully"));
 
         } catch (Throwable e) {
-            log.error("CRITICAL error clearing spam for {}: {}", authentication.getName(), e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to clear spam: " + e.getMessage()));
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            return buildMailAuthOrServerErrorResponse("/api/mail/spam/clear", userEmail, "Failed to clear spam", e);
         }
     }
 
@@ -953,9 +970,8 @@ public class MailReceiveController {
                     ApiResponse.success(null, "Email marked as spam successfully"));
 
         } catch (Throwable e) {
-            log.error("CRITICAL error marking email UID {} as spam from {}: {}", uid, folder, e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to mark as spam: " + e.getMessage()));
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            return buildMailAuthOrServerErrorResponse("/api/mail/spam/" + uid, userEmail, "Failed to mark as spam", e);
         }
     }
 
@@ -1002,9 +1018,8 @@ public class MailReceiveController {
                     ApiResponse.success(null, "Email snoozed successfully"));
 
         } catch (Exception e) {
-            log.error("CRITICAL error snoozing email UID {}: {}", uid, e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to snooze email: " + e.getMessage()));
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            return buildMailAuthOrServerErrorResponse("/api/mail/snooze/" + uid, userEmail, "Failed to snooze email", e);
         }
     }
 
@@ -1035,10 +1050,8 @@ public class MailReceiveController {
                     ApiResponse.success(null, "Email archived successfully"));
 
         } catch (Throwable e) {
-            log.error("CRITICAL error archiving email UID {} from {}: {}", uid, folder, e.getMessage(), e);
-            String detail = e.getMessage() + (e.getCause() != null ? " | Cause: " + e.getCause().getMessage() : "");
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to archive email: " + detail));
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            return buildMailAuthOrServerErrorResponse("/api/mail/archive/" + uid, userEmail, "Failed to archive email", e);
         }
     }
 
@@ -1068,10 +1081,8 @@ public class MailReceiveController {
                     ApiResponse.success(null, "Email restored to Inbox successfully"));
 
         } catch (Throwable e) {
-            log.error("CRITICAL error unarchiving email UID {}: {}", uid, e.getMessage(), e);
-            String detail = e.getMessage() + (e.getCause() != null ? " | Cause: " + e.getCause().getMessage() : "");
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to unarchive email: " + detail));
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            return buildMailAuthOrServerErrorResponse("/api/mail/unarchive/" + uid, userEmail, "Failed to unarchive email", e);
         }
     }
 
@@ -1103,9 +1114,8 @@ public class MailReceiveController {
                     ApiResponse.success(null, "Email restored successfully"));
 
         } catch (Throwable e) {
-            log.error("CRITICAL error restoring email from trash: {}", e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to restore email: " + e.getMessage()));
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            return buildMailAuthOrServerErrorResponse("/api/mail/restore/" + uid, userEmail, "Failed to restore email", e);
         }
     }
 
@@ -1135,9 +1145,8 @@ public class MailReceiveController {
                     ApiResponse.success(null, "Email restored from spam successfully"));
 
         } catch (Throwable e) {
-            log.error("CRITICAL error restoring email from spam: {}", e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to restore from spam: " + e.getMessage()));
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            return buildMailAuthOrServerErrorResponse("/api/mail/restore-spam/" + uid, userEmail, "Failed to restore from spam", e);
         }
     }
 
@@ -1167,9 +1176,8 @@ public class MailReceiveController {
                     ApiResponse.success(null, "Email deleted permanently"));
 
         } catch (Throwable e) {
-            log.error("CRITICAL error deleting email permanently: {}", e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to delete email permanently: " + e.getMessage()));
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            return buildMailAuthOrServerErrorResponse("/api/mail/permanent/" + uid, userEmail, "Failed to delete email permanently", e);
         }
     }
 
@@ -1233,9 +1241,8 @@ public class MailReceiveController {
                     ApiResponse.success(null, "Email marked as read"));
 
         } catch (Throwable e) {
-            log.error("CRITICAL error marking email as read: {}", e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to mark email as read: " + e.getMessage()));
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            return buildMailAuthOrServerErrorResponse("/api/mail/read/" + uid, userEmail, "Failed to mark email as read", e);
         }
     }
 
@@ -1265,9 +1272,8 @@ public class MailReceiveController {
                     ApiResponse.success(null, "Email marked as unread"));
 
         } catch (Throwable e) {
-            log.error("CRITICAL error marking email as unread: {}", e.getMessage(), e);
-            return ResponseEntity.status(500)
-                    .body(ApiResponse.error("Failed to mark email as unread: " + e.getMessage()));
+            String userEmail = (authentication != null) ? authentication.getName() : "Unknown User";
+            return buildMailAuthOrServerErrorResponse("/api/mail/unread/" + uid, userEmail, "Failed to mark email as unread", e);
         }
     }
 
@@ -1314,7 +1320,7 @@ public class MailReceiveController {
         } catch (Exception e) {
             log.error("Failed to stream attachment: {}", e.getMessage());
             if (!response.isCommitted()) {
-                response.setStatus(500);
+                response.setStatus(isImapConnectionLimitError(e) ? 503 : 500);
             }
         }
     }
