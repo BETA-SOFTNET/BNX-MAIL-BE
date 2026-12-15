@@ -200,7 +200,11 @@ public class MailDraftController {
             @RequestParam("file") MultipartFile file) {
         
         UserSession session = getAuthorizedSession(authHeader);
-        log.info("Uploading attachment to draft: {} for account: {}", id, session.getMailAccountId());
+        log.info("Uploading attachment to draft: {} for account: {} (file='{}', type='{}', size={} bytes)",
+                id, session.getMailAccountId(),
+                file != null ? file.getOriginalFilename() : null,
+                file != null ? file.getContentType() : null,
+                file != null ? file.getSize() : -1L);
         
         AttachmentInfo info = draftService.addAttachment(id, session.getMailAccountId(), session.getUserId(), file);
         return ResponseEntity.ok(ApiResponse.success(info, "Attachment uploaded successfully"));

@@ -68,43 +68,58 @@ public class MailDraftService {
                 throw new MailException("You do not have permission to modify this draft");
             }
 
-            // 1. Security Check (Virus Scan & Quota)
+            // 1. Validate file type/size and storage quota before writing to disk
+            attachmentSecurityService.validateSupportedAttachment(file);
             attachmentSecurityService.validateQuota(mailAccountId, file.getSize());
-            attachmentSecurityService.validateFile(file);
 
-            // 2. Save to disk
+            String safeDisplayName = fileStorageService.extractSafeDisplayFileName(file.getOriginalFilename());
+
+            // 2. Save original file cleanly to disk before security scan or optional preview generation
             String filePath = fileStorageService.saveFile(draftId, file);
-            
-            // 3. Generate Thumbnail (Premium UX - V3)
             String thumbnailPath = null;
-            if (imagePreviewService.isSupportedImage(file.getOriginalFilename())) {
-                thumbnailPath = imagePreviewService.generateThumbnail(draftId, filePath, file.getOriginalFilename());
-            }
-
-            // 4. Update Database (Atomic Storage Increase)
-            mailAccountRepository.updateStorageUsed(mailAccountId, file.getSize());
-
-            // 5. Update JSON Manifest
-            AttachmentInfo info = new AttachmentInfo(
-                    file.getOriginalFilename(),
-                    filePath,
-                    thumbnailPath,
-                    file.getSize()
-            );
 
             try {
+                // 3. Scan stored file from disk so the upload stream is never double-consumed
+                attachmentSecurityService.validateSavedFile(java.nio.file.Paths.get(filePath), safeDisplayName, file.getSize());
+
+                // 4. Generate optional image thumbnail (non-fatal if preview generation fails)
+                if (imagePreviewService.isSupportedImage(safeDisplayName)) {
+                    try {
+                        thumbnailPath = imagePreviewService.generateThumbnail(draftId, filePath, safeDisplayName);
+                    } catch (Throwable thumbEx) {
+                        log.warn("Optional thumbnail preview failed for draft {} ({}): {}", draftId, safeDisplayName, thumbEx.getMessage());
+                        thumbnailPath = null;
+                    }
+                }
+
+                // 5. Update Database (Atomic Storage Increase & JSON Manifest)
+                mailAccountRepository.updateStorageUsed(mailAccountId, file.getSize());
+
+                AttachmentInfo info = new AttachmentInfo(
+                        safeDisplayName,
+                        filePath,
+                        thumbnailPath,
+                        file.getSize()
+                );
+
                 // Reload latest draft inside per-draft lock to avoid lost updates under parallel uploads
                 MailDraft latestDraft = draftRepository.findById(draftId).orElse(draft);
                 List<AttachmentInfo> attachments = getAttachmentsList(latestDraft.getAttachmentsJson());
                 attachments.add(info);
                 latestDraft.setAttachmentsJson(objectMapper.writeValueAsString(attachments));
                 draftRepository.save(latestDraft);
+
+                return info;
+            } catch (RuntimeException ex) {
+                fileStorageService.deleteFile(filePath);
+                imagePreviewService.deleteThumbnailFile(fileStorageService.getUploadDir(), draftId, thumbnailPath);
+                throw ex;
             } catch (Exception e) {
-                log.error("Failed to update draft attachments JSON: {}", e.getMessage());
+                fileStorageService.deleteFile(filePath);
+                imagePreviewService.deleteThumbnailFile(fileStorageService.getUploadDir(), draftId, thumbnailPath);
+                log.error("Failed to update draft {} attachments JSON for {}: {}", draftId, safeDisplayName, e.getMessage(), e);
                 throw new MailException("Failed to update attachment metadata");
             }
-
-            return info;
         }
     }
 
@@ -134,6 +149,7 @@ public class MailDraftService {
 
                 if (toRemove.isPresent()) {
                     fileStorageService.deleteFile(toRemove.get().getFilePath());
+                    imagePreviewService.deleteThumbnailFile(fileStorageService.getUploadDir(), draftId, toRemove.get().getThumbnailPath());
                     attachments.remove(toRemove.get());
                     draft.setAttachmentsJson(objectMapper.writeValueAsString(attachments));
                     draftRepository.save(draft);

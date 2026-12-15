@@ -8,8 +8,8 @@ import org.springframework.util.StringUtils;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
+import java.io.InputStream;
 import java.nio.file.*;
-import java.util.Objects;
 
 @Slf4j
 @Service
@@ -18,27 +18,68 @@ public class FileStorageService {
     @Value("${file.upload-dir:uploads/drafts}")
     private String uploadDir;
 
+    public String getUploadDir() {
+        return uploadDir;
+    }
+
+    /**
+     * Extract a safe display leaf filename without path traversal or directory components.
+     */
+    public String extractSafeDisplayFileName(String rawName) {
+        String candidate = rawName != null ? rawName.replace('\\', '/').trim() : "";
+        if (candidate.isEmpty()) {
+            return "attachment";
+        }
+        String cleaned = StringUtils.cleanPath(candidate);
+        if (cleaned.contains("..")) {
+            throw new MailException("Invalid attachment filename.");
+        }
+        int lastSlash = cleaned.lastIndexOf('/');
+        String leaf = lastSlash >= 0 ? cleaned.substring(lastSlash + 1).trim() : cleaned.trim();
+        return leaf.isEmpty() ? "attachment" : leaf;
+    }
+
     /**
      * Save file to disk
      */
     public String saveFile(Long draftId, MultipartFile file) {
+        if (draftId == null) {
+            throw new MailException("Draft ID is required to store attachment.");
+        }
+        if (file == null || file.isEmpty()) {
+            throw new MailException("Cannot upload an empty attachment file.");
+        }
+        Path targetLocation = null;
         try {
-            Path draftPath = Paths.get(uploadDir).resolve(draftId.toString());
+            Path draftPath = Paths.get(uploadDir).toAbsolutePath().normalize().resolve(draftId.toString()).normalize();
             if (!Files.exists(draftPath)) {
                 Files.createDirectories(draftPath);
             }
 
-            String fileName = StringUtils.cleanPath(Objects.requireNonNull(file.getOriginalFilename()));
-            // Collision prevention: append timestamp
-            String uniqueFileName = System.currentTimeMillis() + "_" + fileName;
-            Path targetLocation = draftPath.resolve(uniqueFileName);
+            String displayFileName = extractSafeDisplayFileName(file.getOriginalFilename());
+            String safeDiskName = displayFileName.replaceAll("[<>:\"/\\\\|?*\\x00-\\x1F]", "_");
+            // Collision prevention: append timestamp while keeping suffix intact for attachment resolution
+            String uniqueFileName = System.currentTimeMillis() + "_" + safeDiskName;
+            targetLocation = draftPath.resolve(uniqueFileName).normalize();
+            if (!targetLocation.startsWith(draftPath)) {
+                throw new MailException("Invalid attachment storage path.");
+            }
 
-            Files.copy(file.getInputStream(), targetLocation, StandardCopyOption.REPLACE_EXISTING);
-            
+            try (InputStream inputStream = file.getInputStream()) {
+                Files.copy(inputStream, targetLocation, StandardCopyOption.REPLACE_EXISTING);
+            }
+
             return targetLocation.toString();
+        } catch (MailException ex) {
+            throw ex;
         } catch (IOException ex) {
-            log.error("Could not store file for draft {}. Error: {}", draftId, ex.getMessage());
-            throw new MailException("Could not store file. Please try again!");
+            if (targetLocation != null) {
+                try {
+                    Files.deleteIfExists(targetLocation);
+                } catch (IOException ignored) {}
+            }
+            log.error("Could not store file for draft {}. Error: {}", draftId, ex.getMessage(), ex);
+            throw new MailException("Could not store attachment file. Please try again.");
         }
     }
 

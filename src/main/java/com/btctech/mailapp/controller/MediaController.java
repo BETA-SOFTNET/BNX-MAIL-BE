@@ -2,6 +2,7 @@ package com.btctech.mailapp.controller;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.core.io.Resource;
 import org.springframework.core.io.UrlResource;
 import org.springframework.http.HttpHeaders;
@@ -9,7 +10,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
 
-import java.io.File;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 
@@ -23,7 +24,8 @@ import java.nio.file.Paths;
 @RequiredArgsConstructor
 public class MediaController {
 
-    private static final String UPLOAD_DIR = "uploads/drafts";
+    @Value("${file.upload-dir:uploads/drafts}")
+    private String uploadDir = "uploads/drafts";
 
     /**
      * Stream thumbnail preview for a draft attachment.
@@ -35,20 +37,27 @@ public class MediaController {
             @PathVariable String thumbFileName) {
         
         try {
-            // Path: uploads/drafts/{draftId}/thumbnails/{thumbFileName}
-            Path filePath = Paths.get(UPLOAD_DIR, String.valueOf(draftId), "thumbnails", thumbFileName);
-            File file = filePath.toFile();
+            if (thumbFileName == null || thumbFileName.isBlank() || thumbFileName.contains("..") || thumbFileName.contains("/") || thumbFileName.contains("\\")) {
+                return ResponseEntity.badRequest().build();
+            }
 
-            if (!file.exists()) {
+            Path thumbDir = Paths.get(uploadDir).toAbsolutePath().normalize()
+                    .resolve(String.valueOf(draftId))
+                    .resolve("thumbnails")
+                    .normalize();
+            Path filePath = thumbDir.resolve(thumbFileName).normalize();
+
+            if (!filePath.startsWith(thumbDir) || !Files.isRegularFile(filePath)) {
                 log.warn("Thumbnail not found: {}", filePath);
                 return ResponseEntity.notFound().build();
             }
 
             Resource resource = new UrlResource(filePath.toUri());
-            
-            // Determine content type
-            String contentType = "image/jpeg"; // Thumbnails are JPG by default in ImagePreviewService
-            
+            String contentType = Files.probeContentType(filePath);
+            if (contentType == null || contentType.isBlank()) {
+                contentType = "image/jpeg";
+            }
+
             return ResponseEntity.ok()
                     .contentType(MediaType.parseMediaType(contentType))
                     .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"" + thumbFileName + "\"")
