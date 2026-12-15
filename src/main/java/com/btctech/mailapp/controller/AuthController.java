@@ -42,11 +42,46 @@ public class AuthController {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.btctech.mailapp.service.OtpRateLimitService otpRateLimitService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.btctech.mailapp.service.B2AuthPushChallengeService b2AuthPushChallengeService;
+
     @GetMapping("/mobile-availability")
     public ResponseEntity<ApiResponse<com.btctech.mailapp.service.MobileAccountLimitService.MobileAvailability>> checkMobileAvailability(
             @RequestParam("mobile") String mobile) {
         var availability = mobileAccountLimitService.getAvailableAccountTypes(mobile);
         return ResponseEntity.ok(ApiResponse.success(availability, availability.message()));
+    }
+
+    @PostMapping("/login/b2auth-challenge")
+    public ResponseEntity<ApiResponse<com.btctech.mailapp.service.B2AuthPushChallengeService.PushChallenge>> createB2AuthChallenge(
+            @RequestBody java.util.Map<String, Object> body) {
+        Long userId = Long.valueOf(String.valueOf(body.get("userId")));
+        String deviceId = String.valueOf(body.getOrDefault("deviceId", "unknown"));
+        var type = com.btctech.mailapp.service.B2AuthPushChallengeService.DeviceType.valueOf(
+                String.valueOf(body.getOrDefault("deviceType", "LAPTOP")).toUpperCase());
+        return ResponseEntity.ok(ApiResponse.success(
+                b2AuthPushChallengeService.createChallenge(userId, deviceId, type),
+                "Push approval sent to your trusted device."));
+    }
+
+    @GetMapping("/login/b2auth-status/{challengeId}")
+    public ResponseEntity<ApiResponse<com.btctech.mailapp.service.B2AuthPushChallengeService.PushChallenge>> getB2AuthStatus(
+            @PathVariable String challengeId) {
+        return ResponseEntity.ok(ApiResponse.success(
+                b2AuthPushChallengeService.getStatus(challengeId), "Status retrieved."));
+    }
+
+    @PostMapping("/login/b2auth-approve")
+    public ResponseEntity<ApiResponse<com.btctech.mailapp.service.B2AuthPushChallengeService.PushChallenge>> approveB2AuthChallenge(
+            @RequestBody java.util.Map<String, Object> body) {
+        String challengeId = String.valueOf(body.get("challengeId"));
+        boolean approved = Boolean.parseBoolean(String.valueOf(body.getOrDefault("approved", true)));
+        Integer selectedNumber = body.get("selectedNumber") != null
+                ? Integer.valueOf(String.valueOf(body.get("selectedNumber")))
+                : null;
+        return ResponseEntity.ok(ApiResponse.success(
+                b2AuthPushChallengeService.respondToChallenge(challengeId, approved, selectedNumber),
+                approved ? "Device approved." : "Login denied."));
     }
 
     /**
