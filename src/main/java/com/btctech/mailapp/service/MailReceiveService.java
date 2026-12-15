@@ -1543,17 +1543,61 @@ public class MailReceiveService {
     @Transactional
     public void snoozeEmail(String email, String password, String sourceFolder, String uid, java.time.LocalDateTime wakeUpAt) {
         log.info("Snoozing email UID {} from {} until {}", uid, sourceFolder, wakeUpAt);
-        
+
+        String normalizedSource = getStaticNormalizedFolderName(sourceFolder);
+        if ("Snoozed".equalsIgnoreCase(normalizedSource)) {
+            List<SnoozedEmail> existing = snoozedEmailRepository.findByUserEmailAndUid(email, uid);
+            String originalFolder = existing.stream()
+                    .map(SnoozedEmail::getOriginalFolderName)
+                    .filter(f -> f != null && !f.isBlank() && !"Snoozed".equalsIgnoreCase(getStaticNormalizedFolderName(f)))
+                    .findFirst()
+                    .orElse("INBOX");
+            if (!existing.isEmpty()) {
+                SnoozedEmail record = existing.get(0);
+                record.setWakeUpAt(wakeUpAt);
+                record.setOriginalFolderName(originalFolder);
+                record.setProcessed(false);
+                snoozedEmailRepository.save(record);
+                if (existing.size() > 1) {
+                    snoozedEmailRepository.deleteAll(existing.subList(1, existing.size()));
+                }
+                snoozedEmailRepository.flush();
+                return;
+            }
+            sourceFolder = originalFolder;
+        }
+
         String newUid = moveMessage(email, password, sourceFolder, uid, "Snoozed");
-        
+
+        List<SnoozedEmail> stale = snoozedEmailRepository.findByUserEmailAndUid(email, newUid);
+        if (!stale.isEmpty()) {
+            snoozedEmailRepository.deleteAll(stale);
+        }
+
         SnoozedEmail snooze = SnoozedEmail.builder()
             .userEmail(email)
             .uid(newUid)
             .originalFolderName(sourceFolder)
             .wakeUpAt(wakeUpAt)
             .build();
-            
-        snoozedEmailRepository.save(snooze);
+
+        snoozedEmailRepository.saveAndFlush(snooze);
+    }
+
+    @Transactional
+    public void unsnoozeEmail(String email, String password, String uid) {
+        log.info("Unsnoozing email UID {} for {}", uid, email);
+
+        restoreFromFolder(email, password, uid, "Snoozed", true);
+
+        List<SnoozedEmail> snoozedRecords = snoozedEmailRepository.findByUserEmailAndUid(email, uid);
+        if (!snoozedRecords.isEmpty()) {
+            snoozedEmailRepository.deleteAll(snoozedRecords);
+            snoozedEmailRepository.flush();
+            log.info("Cleared {} snooze record(s) from database for UID {} ({})", snoozedRecords.size(), uid, email);
+        } else {
+            log.debug("No snoozed_emails DB record found for UID {} ({}) during unsnooze", uid, email);
+        }
     }
 
 
@@ -1758,23 +1802,23 @@ public class MailReceiveService {
                 List<MailLabelMapping> labels = filterLabelsForSourceFolder(labelMappingRepository.findByUserEmailAndEmailUid(email, uid), actualSourceNorm);
                 List<ImportantEmail> importants = filterImportantForSourceFolder(importantEmailRepository.findByUserEmailAndUid(email, uid), actualSourceNorm);
 
-                if (!stars.isEmpty() || !labels.isEmpty() || !importants.isEmpty()) {
-                    try {
-                        target.open(Folder.READ_WRITE);
-                        if (target instanceof UIDFolder) {
-                            int count = target.getMessageCount();
-                            if (count > 0) {
-                                Message newMsg = target.getMessage(count);
-                                String newUidStr = String.valueOf(((UIDFolder) target).getUID(newMsg));
-                                resultingUid = newUidStr;
+                try {
+                    target.open(Folder.READ_WRITE);
+                    if (target instanceof UIDFolder) {
+                        int count = target.getMessageCount();
+                        if (count > 0) {
+                            Message newMsg = target.getMessage(count);
+                            String newUidStr = String.valueOf(((UIDFolder) target).getUID(newMsg));
+                            resultingUid = newUidStr;
+                            if (!stars.isEmpty() || !labels.isEmpty() || !importants.isEmpty()) {
                                 migrateMappingsAfterMove(email, newUidStr, targetNorm, stars, labels, importants);
                             }
                         }
-                    } catch (Exception ex) {
-                        log.warn("Failed to update UID mapping after copy: {}", ex.getMessage());
-                    } finally {
-                        try { if (target != null && target.isOpen()) target.close(false); } catch (Exception ignored) {}
                     }
+                } catch (Exception ex) {
+                    log.warn("Failed to update UID mapping after copy: {}", ex.getMessage());
+                } finally {
+                    try { if (target != null && target.isOpen()) target.close(false); } catch (Exception ignored) {}
                 }
 
                 message.setFlag(Flags.Flag.DELETED, true);
@@ -1929,6 +1973,10 @@ public class MailReceiveService {
     }
 
     private void restoreFromFolder(String email, String password, String uid, String sourceAlias) {
+        restoreFromFolder(email, password, uid, sourceAlias, false);
+    }
+
+    private void restoreFromFolder(String email, String password, String uid, String sourceAlias, boolean forceInbox) {
         synchronized (email.intern()) {
             ManagedImapSession imapSession = null;
             Folder source = null;
@@ -2001,7 +2049,9 @@ public class MailReceiveService {
                 }
 
                 String targetFolderName;
-                if (isDraft) {
+                if (forceInbox) {
+                    targetFolderName = "INBOX";
+                } else if (isDraft) {
                     targetFolderName = resolveDraftsFolderName(store);
                 } else if (isSentMessage) {
                     targetFolderName = resolveSentFolderName(store);

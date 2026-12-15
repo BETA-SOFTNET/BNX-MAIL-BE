@@ -14,5 +14,7 @@ public interface SnoozedEmailRepository extends JpaRepository<SnoozedEmail, Long
     
     List<SnoozedEmail> findByProcessedFalseAndWakeUpAtBefore(LocalDateTime time);
     
+    List<SnoozedEmail> findByUserEmailAndUid(String userEmail, String uid);
+
     Optional<SnoozedEmail> findByUserEmailAndUidAndOriginalFolderName(String userEmail, String uid, String originalFolderName);
 }

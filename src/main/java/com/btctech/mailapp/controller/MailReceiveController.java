@@ -13,6 +13,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.List;
+import java.util.Map;
 
 @Slf4j
 @RestController
@@ -976,19 +977,39 @@ public class MailReceiveController {
     }
 
     /**
-     * Snooze email
+     * Snooze or unsnooze email
      */
     @PostMapping("/snooze/{uid}")
     public ResponseEntity<ApiResponse<Void>> snoozeEmail(
             @PathVariable String uid,
-            @RequestParam String wakeUpAt,
+            @RequestParam(required = false) String wakeUpAt,
             @RequestParam(defaultValue = "INBOX") String folder,
+            @RequestParam(required = false, defaultValue = "false") boolean unsnooze,
+            @RequestBody(required = false) Map<String, Object> body,
             @RequestHeader("Authorization") String authHeader,
             Authentication authentication) {
 
         try {
             String email = resolveEmail(authentication);
-            log.info("Snooze request for {} in folder {} until {}", uid, folder, wakeUpAt);
+
+            String effectiveWakeUpAt = wakeUpAt;
+            String effectiveFolder = folder;
+            boolean effectiveUnsnooze = unsnooze;
+
+            if (body != null) {
+                if (!effectiveUnsnooze && body.get("unsnooze") instanceof Boolean b) {
+                    effectiveUnsnooze = b;
+                }
+                if ((effectiveWakeUpAt == null || effectiveWakeUpAt.isBlank()) && body.get("wakeUpAt") != null) {
+                    effectiveWakeUpAt = String.valueOf(body.get("wakeUpAt"));
+                }
+                if ("INBOX".equals(effectiveFolder) && body.get("folder") != null) {
+                    effectiveFolder = String.valueOf(body.get("folder"));
+                }
+            }
+
+            log.info("Snooze/Unsnooze request for {} in folder {} (wakeUpAt={}, unsnooze={})",
+                    uid, effectiveFolder, effectiveWakeUpAt, effectiveUnsnooze);
 
             String token = authHeader.substring(7);
             String password = sessionService.getPasswordFromSession(token);
@@ -997,22 +1018,39 @@ public class MailReceiveController {
                 return buildMailboxSessionMissingResponse();
             }
 
+            boolean isWakeUpCleared = effectiveWakeUpAt == null
+                    || effectiveWakeUpAt.isBlank()
+                    || "null".equalsIgnoreCase(effectiveWakeUpAt.trim());
+
+            if (effectiveUnsnooze || isWakeUpCleared) {
+                mailReceiveService.unsnoozeEmail(email, password, uid);
+                return ResponseEntity.ok(
+                        ApiResponse.success(null, "Email unsnoozed successfully"));
+            }
+
             java.time.LocalDateTime wakeTime;
             try {
-                if (wakeUpAt.endsWith("Z")) {
-                    wakeTime = java.time.Instant.parse(wakeUpAt).atZone(java.time.ZoneId.systemDefault()).toLocalDateTime();
-                } else if (wakeUpAt.contains("+") || (wakeUpAt.contains("-") && wakeUpAt.lastIndexOf('-') > wakeUpAt.indexOf('T'))) {
-                    wakeTime = java.time.ZonedDateTime.parse(wakeUpAt).toLocalDateTime();
+                if (effectiveWakeUpAt.endsWith("Z")) {
+                    wakeTime = java.time.Instant.parse(effectiveWakeUpAt).atZone(java.time.ZoneId.systemDefault()).toLocalDateTime();
+                } else if (effectiveWakeUpAt.contains("+") || (effectiveWakeUpAt.contains("-") && effectiveWakeUpAt.lastIndexOf('-') > effectiveWakeUpAt.indexOf('T'))) {
+                    wakeTime = java.time.ZonedDateTime.parse(effectiveWakeUpAt).toLocalDateTime();
                 } else {
-                    wakeTime = java.time.LocalDateTime.parse(wakeUpAt);
+                    wakeTime = java.time.LocalDateTime.parse(effectiveWakeUpAt);
                 }
             } catch (Exception parseEx) {
-                log.warn("Failed to parse wakeUpAt with standard format, attempting fallback for: {}", wakeUpAt, parseEx);
-                String clean = wakeUpAt.replace("Z", "");
+                log.warn("Failed to parse wakeUpAt with standard format, attempting fallback for: {}", effectiveWakeUpAt, parseEx);
+                String clean = effectiveWakeUpAt.replace("Z", "");
                 wakeTime = java.time.LocalDateTime.parse(clean);
             }
 
-            mailReceiveService.snoozeEmail(email, password, folder, uid, wakeTime);
+            boolean isSnoozedFolder = effectiveFolder != null && effectiveFolder.toUpperCase().contains("SNOOZE");
+            if (isSnoozedFolder && !wakeTime.isAfter(java.time.LocalDateTime.now().plusSeconds(5))) {
+                mailReceiveService.unsnoozeEmail(email, password, uid);
+                return ResponseEntity.ok(
+                        ApiResponse.success(null, "Email unsnoozed successfully"));
+            }
+
+            mailReceiveService.snoozeEmail(email, password, effectiveFolder, uid, wakeTime);
 
             return ResponseEntity.ok(
                     ApiResponse.success(null, "Email snoozed successfully"));
