@@ -86,7 +86,8 @@ public class UserController {
         data.put("mailboxes", mailboxSummaries);
         data.put("recoveryEmail", user.getRecoveryEmail());
         data.put("profilePicture", user.getProfilePicture());
-        data.put("profilePictureUrl", user.getProfilePicture() != null ? "/api/users/profile-picture/" + user.getUsername() : null);
+        data.put("profilePictureUrl", com.btctech.mailapp.service.ProfilePictureService.buildPublicUrl(
+                user.getProfilePicture(), user.getUsername(), true, null));
         data.put("phoneNumber", user.getPhoneNumber());
         data.put("dob", user.getDob());
         data.put("nickname", user.getNickname());
@@ -198,7 +199,8 @@ public class UserController {
                 .fontSize(settings.getFontSize())
                 .density(settings.getDensity())
                 .wallpaper(settings.getWallpaper() != null ? settings.getWallpaper() : "default")
-                .profilePictureUrl(user.getProfilePicture() != null ? "/api/users/profile-picture/" + user.getUsername() : null)
+                .profilePictureUrl(com.btctech.mailapp.service.ProfilePictureService.buildPublicUrl(
+                        user.getProfilePicture(), user.getUsername(), true, null))
                 .storageLimit(settings.getStorageLimit())
                 .undoSendDelay(settings.getUndoSendDelay())
                 .spellingCheckEnabled(settings.getSpellingCheckEnabled())
@@ -325,7 +327,8 @@ public class UserController {
                 .fontSize(saved.getFontSize())
                 .density(saved.getDensity())
                 .wallpaper(saved.getWallpaper() != null ? saved.getWallpaper() : "default")
-                .profilePictureUrl(user.getProfilePicture() != null ? "/api/users/profile-picture/" + user.getUsername() : null)
+                .profilePictureUrl(com.btctech.mailapp.service.ProfilePictureService.buildPublicUrl(
+                        user.getProfilePicture(), user.getUsername(), true, null))
                 .storageLimit(saved.getStorageLimit())
                 .undoSendDelay(saved.getUndoSendDelay())
                 .spellingCheckEnabled(saved.getSpellingCheckEnabled())

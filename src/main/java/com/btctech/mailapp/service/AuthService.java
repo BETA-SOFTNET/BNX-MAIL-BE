@@ -1255,7 +1255,8 @@ public class AuthService {
                 .refreshTokenExpiresIn(refreshExpiresIn)
                 .profilePicture(user.getProfilePicture())
                 .profilePictureUrl(
-                        user.getProfilePicture() != null ? "/api/users/profile-picture/" + user.getUsername() : null)
+                        com.btctech.mailapp.service.ProfilePictureService.buildPublicUrl(
+                                user.getProfilePicture(), user.getUsername(), true, null))
                 .mailboxes(boxSummaries)
                 .isAutoUpgraded(autoUpgraded)
                 .onboarded(onboardedVal)

@@ -88,6 +88,9 @@ public class MailReceiveService {
     private final ProcessedEmailRepository processedEmailRepository;
     private final SpamClassifierService spamClassifierService;
     private final SenderReputationRepository senderReputationRepository;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private ProfilePictureService profilePictureService;
     private final ReadReceiptService readReceiptService;
     private final Map<String, Long> lastProcessedUserTime = new java.util.concurrent.ConcurrentHashMap<>();
     private final Set<String> spamProcessingInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet();
@@ -2681,8 +2684,8 @@ public class MailReceiveService {
         dto.setFrom(safeExtractFromRaw(message));
         if (dto.getFrom() != null) {
             String cleanFrom = extractEmailAddress(dto.getFrom());
-            if (cleanFrom != null) {
-                dto.setAvatarUrl("/api/users/profile-picture/" + cleanFrom);
+            if (cleanFrom != null && profilePictureService != null) {
+                dto.setAvatarUrl(profilePictureService.resolveAvatarUrlForEmail(cleanFrom));
             }
         }
 

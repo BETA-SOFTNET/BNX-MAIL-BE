@@ -321,9 +321,8 @@ public class OAuthService {
                 : fullName);
         data.put("accountType", accountType);
         data.put("role", user.getRole());
-        data.put("profilePictureUrl", user.getProfilePicture() != null && user.getUsername() != null
-                ? "/api/users/profile-picture/" + user.getUsername()
-                : null);
+        data.put("profilePictureUrl", com.btctech.mailapp.service.ProfilePictureService.buildPublicUrl(
+                user.getProfilePicture(), user.getUsername(), true, null));
         return data;
     }
 

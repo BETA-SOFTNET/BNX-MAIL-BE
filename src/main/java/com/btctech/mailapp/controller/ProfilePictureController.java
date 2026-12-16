@@ -6,24 +6,27 @@ import com.btctech.mailapp.entity.MailAccount;
 import com.btctech.mailapp.entity.User;
 import com.btctech.mailapp.repository.MailAccountRepository;
 import com.btctech.mailapp.repository.UserRepository;
+import com.btctech.mailapp.service.ProfilePictureService;
+import com.btctech.mailapp.service.RecipientSuggestionService;
 import com.btctech.mailapp.service.UserService;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
-import org.springframework.core.io.Resource;
-import org.springframework.core.io.UrlResource;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
-import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.*;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.URI;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.nio.file.StandardCopyOption;
+import java.util.Base64;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
@@ -38,6 +41,12 @@ public class ProfilePictureController {
     private final MailAccountRepository mailAccountRepository;
     private final UserService userService;
     private final JwtUtil jwtUtil;
+
+    @Autowired(required = false)
+    private ProfilePictureService profilePictureService;
+
+    @Autowired(required = false)
+    private RecipientSuggestionService recipientSuggestionService;
 
     private static final String UPLOAD_DIR = "uploads/profile-pictures";
     private static final long MAX_FILE_SIZE = 5 * 1024 * 1024; // 5 MB
@@ -64,13 +73,7 @@ public class ProfilePictureController {
             }
 
             // Delete old file if exists
-            if (user.getProfilePicture() != null) {
-                try {
-                    Files.deleteIfExists(uploadPath.resolve(user.getProfilePicture()));
-                } catch (IOException e) {
-                    log.warn("Could not delete old profile picture file: {}", e.getMessage());
-                }
-            }
+            deleteStoredLocalFileIfExists(user.getProfilePicture());
 
             // Save new file
             String extension = getFileExtension(file.getOriginalFilename());
@@ -81,10 +84,12 @@ public class ProfilePictureController {
             // Update user entity
             user.setProfilePicture(fileName);
             userRepository.save(user);
+            invalidateProfilePictureCaches();
 
+            String version = ProfilePictureService.computeVersionToken(fileName);
             Map<String, Object> data = new HashMap<>();
             data.put("profilePicture", fileName);
-            data.put("profilePictureUrl", "/api/users/profile-picture/" + user.getUsername());
+            data.put("profilePictureUrl", "/api/users/profile-picture/" + user.getUsername() + "?v=" + version);
 
             return ResponseEntity.ok(ApiResponse.success(data, "Profile picture uploaded successfully"));
 
@@ -107,10 +112,10 @@ public class ProfilePictureController {
             User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
 
             if (user.getProfilePicture() != null) {
-                Path filePath = Paths.get(UPLOAD_DIR).resolve(user.getProfilePicture());
-                Files.deleteIfExists(filePath);
+                deleteStoredLocalFileIfExists(user.getProfilePicture());
                 user.setProfilePicture(null);
                 userRepository.save(user);
+                invalidateProfilePictureCaches();
             }
 
             return ResponseEntity.ok(ApiResponse.success(null, "Profile picture deleted successfully"));
@@ -150,13 +155,7 @@ public class ProfilePictureController {
             }
 
             // Delete old file if exists
-            if (account.getProfilePicture() != null) {
-                try {
-                    Files.deleteIfExists(uploadPath.resolve(account.getProfilePicture()));
-                } catch (IOException e) {
-                    log.warn("Could not delete old email profile picture file: {}", e.getMessage());
-                }
-            }
+            deleteStoredLocalFileIfExists(account.getProfilePicture());
 
             // Save new file
             String extension = getFileExtension(file.getOriginalFilename());
@@ -167,10 +166,12 @@ public class ProfilePictureController {
             // Update mail account
             account.setProfilePicture(fileName);
             mailAccountRepository.save(account);
+            invalidateProfilePictureCaches();
 
+            String version = ProfilePictureService.computeVersionToken(fileName);
             Map<String, Object> data = new HashMap<>();
             data.put("profilePicture", fileName);
-            data.put("profilePictureUrl", "/api/users/profile-picture/" + account.getEmail());
+            data.put("profilePictureUrl", "/api/users/profile-picture/" + account.getEmail() + "?v=" + version);
 
             return ResponseEntity.ok(ApiResponse.success(data, "Email profile picture uploaded successfully"));
 
@@ -201,10 +202,10 @@ public class ProfilePictureController {
             }
 
             if (account.getProfilePicture() != null) {
-                Path filePath = Paths.get(UPLOAD_DIR).resolve(account.getProfilePicture());
-                Files.deleteIfExists(filePath);
+                deleteStoredLocalFileIfExists(account.getProfilePicture());
                 account.setProfilePicture(null);
                 mailAccountRepository.save(account);
+                invalidateProfilePictureCaches();
             }
 
             return ResponseEntity.ok(ApiResponse.success(null, "Email profile picture deleted successfully"));
@@ -216,95 +217,145 @@ public class ProfilePictureController {
 
     /**
      * GET: Public retrieval of profile picture. Resolves mail account first, then falls back to user.
-     * Serves dynamic SVG initials avatar if none is set.
+     * Returns 404 when no picture exists unless fallback=true is requested.
      */
     @GetMapping("/users/profile-picture/{usernameOrEmail:.+}")
     public ResponseEntity<?> getProfilePicture(
             @PathVariable String usernameOrEmail,
-            @RequestParam(value = "fallback", required = false, defaultValue = "false") boolean fallback) {
+            @RequestParam(value = "fallback", required = false, defaultValue = "false") boolean fallback,
+            @RequestParam(value = "v", required = false) String version) {
         try {
-            String profilePictureFilename = null;
-            String displayName = usernameOrEmail;
+            ProfilePictureService resolver = profilePictureService != null
+                    ? profilePictureService
+                    : new ProfilePictureService(userRepository, mailAccountRepository);
 
-            if (usernameOrEmail.contains("@")) {
-                // Email identifier
-                Optional<MailAccount> accountOpt = mailAccountRepository.findByEmail(usernameOrEmail);
-                if (accountOpt.isPresent()) {
-                    MailAccount account = accountOpt.get();
-                    displayName = account.getEmailName();
-                    if (account.getProfilePicture() != null) {
-                        profilePictureFilename = account.getProfilePicture();
-                    } else {
-                        // Fallback to owner user avatar
-                        Optional<User> ownerOpt = userRepository.findById(account.getUserId());
-                        if (ownerOpt.isPresent() && ownerOpt.get().getProfilePicture() != null) {
-                            profilePictureFilename = ownerOpt.get().getProfilePicture();
-                            displayName = ownerOpt.get().getFirstName();
-                        }
-                    }
-                } else {
-                    // Try to look up User by main email
-                    Optional<User> userOpt = userRepository.findByEmail(usernameOrEmail);
-                    if (userOpt.isPresent()) {
-                        User user = userOpt.get();
-                        displayName = user.getFirstName();
-                        if (user.getProfilePicture() != null) {
-                            profilePictureFilename = user.getProfilePicture();
-                        }
+            ProfilePictureService.ResolvedPictureData resolved = resolver.resolveForIdentifier(usernameOrEmail);
+            String profilePictureValue = resolved != null ? resolved.pictureValue() : null;
+            String displayName = (resolved != null && resolved.displayName() != null) ? resolved.displayName() : usernameOrEmail;
+
+            if (profilePictureValue != null && !profilePictureValue.trim().isEmpty()) {
+                String pic = profilePictureValue.trim();
+
+                // 1. Data URI stored directly (e.g., onboarding upload)
+                if (pic.startsWith("data:")) {
+                    ResponseEntity<?> dataResponse = serveDataUriImage(pic, version);
+                    if (dataResponse != null) {
+                        return dataResponse;
                     }
                 }
-            } else if (usernameOrEmail.matches("\\d+")) {
-                // User ID identifier
-                Optional<User> userOpt = userRepository.findById(Long.parseLong(usernameOrEmail));
-                if (userOpt.isPresent()) {
-                    User user = userOpt.get();
-                    displayName = user.getFirstName() != null ? user.getFirstName() : user.getUsername();
-                    if (user.getProfilePicture() != null) {
-                        profilePictureFilename = user.getProfilePicture();
-                    }
+
+                // 2. External HTTP/HTTPS URL stored directly
+                if (pic.startsWith("http://") || pic.startsWith("https://")) {
+                    return ResponseEntity.status(HttpStatus.FOUND)
+                            .location(URI.create(pic))
+                            .header(HttpHeaders.CACHE_CONTROL, "no-cache, must-revalidate")
+                            .build();
                 }
-            } else {
-                // Username identifier
-                Optional<User> userOpt = userRepository.findByUsername(usernameOrEmail);
-                if (userOpt.isPresent()) {
-                    User user = userOpt.get();
-                    displayName = user.getFirstName();
-                    if (user.getProfilePicture() != null) {
-                        profilePictureFilename = user.getProfilePicture();
+
+                // 3. Stored local file under uploads/profile-pictures
+                Path filePath = resolver.resolveSafeFilePath(pic);
+                if (filePath != null) {
+                    try {
+                        File file = filePath.toFile();
+                        if (file.exists() && file.isFile() && file.canRead() && file.length() > 0) {
+                            byte[] fileBytes = Files.readAllBytes(filePath);
+                            String contentType = resolveImageContentType(filePath, pic);
+                            String cacheControl = (version != null && !version.isBlank())
+                                    ? "public, max-age=3600"
+                                    : "no-cache, must-revalidate";
+
+                            return ResponseEntity.ok()
+                                    .contentType(MediaType.parseMediaType(contentType))
+                                    .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"" + file.getName() + "\"")
+                                    .header(HttpHeaders.ETAG, "\"" + ProfilePictureService.computeVersionToken(pic) + "\"")
+                                    .header(HttpHeaders.CACHE_CONTROL, cacheControl)
+                                    .body(fileBytes);
+                        }
+                    } catch (Exception fileEx) {
+                        log.warn("Could not read profile picture file for {}: {}", usernameOrEmail, fileEx.getMessage());
                     }
                 }
             }
 
-            if (profilePictureFilename != null) {
-                try {
-                    Path filePath = Paths.get(UPLOAD_DIR).resolve(profilePictureFilename);
-                    File file = filePath.toFile();
-
-                    if (file.exists() && file.isFile() && file.canRead() && file.length() > 0) {
-                        byte[] fileBytes = Files.readAllBytes(filePath);
-                        String contentType = Files.probeContentType(filePath);
-                        if (contentType == null) {
-                            contentType = "image/jpeg";
-                        }
-
-                        return ResponseEntity.ok()
-                                .contentType(MediaType.parseMediaType(contentType))
-                                .header(HttpHeaders.CONTENT_DISPOSITION, "inline; filename=\"" + file.getName() + "\"")
-                                .header(HttpHeaders.CACHE_CONTROL, "public, max-age=3600")
-                                .body(fileBytes);
-                    }
-                } catch (Exception fileEx) {
-                    log.warn("Could not read profile picture file for {}: {}", usernameOrEmail, fileEx.getMessage());
-                }
+            if (fallback) {
+                return serveDefaultAvatar(displayName);
             }
 
-            // Always serve default SVG avatar when no picture file exists or file read fails
-            return serveDefaultAvatar(displayName);
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                    .build();
 
         } catch (Exception e) {
             log.error("Error retrieving profile picture for {}: {}", usernameOrEmail, e.getMessage());
-            return serveDefaultAvatar(usernameOrEmail);
+            if (fallback) {
+                return serveDefaultAvatar(usernameOrEmail);
+            }
+            return ResponseEntity.status(HttpStatus.NOT_FOUND)
+                    .header(HttpHeaders.CACHE_CONTROL, "no-store")
+                    .build();
         }
+    }
+
+    private void invalidateProfilePictureCaches() {
+        if (profilePictureService != null) {
+            profilePictureService.clearCache();
+        }
+        if (recipientSuggestionService != null) {
+            recipientSuggestionService.clearContactsCache();
+        }
+    }
+
+    private void deleteStoredLocalFileIfExists(String rawPicture) {
+        if (rawPicture == null || rawPicture.trim().isEmpty()) return;
+        String pic = rawPicture.trim();
+        if (pic.startsWith("data:") || pic.startsWith("http://") || pic.startsWith("https://") || pic.startsWith("/")) {
+            return;
+        }
+        try {
+            Path root = Paths.get(UPLOAD_DIR).toAbsolutePath().normalize();
+            Path target = root.resolve(pic).normalize();
+            if (target.startsWith(root)) {
+                Files.deleteIfExists(target);
+            }
+        } catch (IOException e) {
+            log.warn("Could not delete old profile picture file: {}", e.getMessage());
+        }
+    }
+
+    private ResponseEntity<?> serveDataUriImage(String dataUri, String version) {
+        try {
+            int commaIdx = dataUri.indexOf(',');
+            if (commaIdx <= 5) return null;
+            String header = dataUri.substring(5, commaIdx);
+            if (!header.contains(";base64")) return null;
+            String mimeType = header.substring(0, header.indexOf(';')).trim();
+            if (!mimeType.startsWith("image/")) return null;
+            byte[] decoded = Base64.getDecoder().decode(dataUri.substring(commaIdx + 1).trim());
+            if (decoded.length == 0) return null;
+            String cacheControl = (version != null && !version.isBlank())
+                    ? "public, max-age=3600"
+                    : "no-cache, must-revalidate";
+            return ResponseEntity.ok()
+                    .contentType(MediaType.parseMediaType(mimeType))
+                    .header(HttpHeaders.CACHE_CONTROL, cacheControl)
+                    .body(decoded);
+        } catch (Exception e) {
+            log.debug("Failed to decode data URI profile picture: {}", e.getMessage());
+            return null;
+        }
+    }
+
+    private String resolveImageContentType(Path filePath, String fileName) throws IOException {
+        String contentType = Files.probeContentType(filePath);
+        if (contentType != null && contentType.startsWith("image/")) {
+            return contentType;
+        }
+        String lower = fileName != null ? fileName.toLowerCase() : "";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".svg")) return "image/svg+xml";
+        return "image/jpeg";
     }
 
     private void validateFile(MultipartFile file) {

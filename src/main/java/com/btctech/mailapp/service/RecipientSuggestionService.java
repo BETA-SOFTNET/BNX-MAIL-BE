@@ -38,6 +38,9 @@ public class RecipientSuggestionService {
     private final StarredEmailRepository starredEmailRepository;
     private final ConnectionRepository connectionRepository;
 
+    @Autowired(required = false)
+    private ProfilePictureService profilePictureService;
+
     // In-memory cache for recent contacts per user (5-minute TTL)
     private final Map<String, CachedContacts> contactsCache = new ConcurrentHashMap<>();
     private static final long CACHE_TTL_MS = 5 * 60 * 1000L;
@@ -172,7 +175,7 @@ public class RecipientSuggestionService {
             if (contact != null && contact.getEmail() != null) {
                 String norm = contact.getEmail().trim().toLowerCase();
                 if (seenEmails.add(norm)) {
-                    combined.add(contact);
+                    combined.add(copyWithResolvedAvatar(contact));
                     if (combined.size() >= maxResults) break;
                 }
             }
@@ -430,38 +433,39 @@ public class RecipientSuggestionService {
 
         Set<String> bnxDomains = getBnxmailDomains();
 
-        // 1. Search MailAccount by exact email
+        // 1. Search MailAccount by exact email (case-insensitive)
         if (mailAccountRepository != null) {
             try {
-                Optional<MailAccount> accOpt = mailAccountRepository.findByEmail(cleanEmail);
+                Optional<MailAccount> accOpt = findActiveMailAccount(cleanEmail);
                 if (accOpt.isPresent()) {
                     MailAccount acc = accOpt.get();
-                    if (Boolean.TRUE.equals(acc.getActive())) {
-                        String name = acc.getEmailName();
-                        String avatarUrl = null;
-                        if (userRepository != null && acc.getUserId() != null) {
-                            try {
-                                Optional<User> uOpt = userRepository.findById(acc.getUserId());
-                                if (uOpt.isPresent() && !Boolean.FALSE.equals(uOpt.get().getActive())) {
-                                    User u = uOpt.get();
-                                    String fn = getFullName(u);
-                                    if (fn != null && !fn.trim().isEmpty()) {
-                                        name = fn.trim();
-                                    }
-                                    avatarUrl = resolveAvatarUrl(u, cleanEmail);
+                    String name = acc.getEmailName();
+                    User ownerUser = null;
+                    if (userRepository != null && acc.getUserId() != null) {
+                        try {
+                            Optional<User> uOpt = userRepository.findById(acc.getUserId());
+                            if (uOpt.isPresent()) {
+                                if (Boolean.FALSE.equals(uOpt.get().getActive())) {
+                                    return Optional.empty();
                                 }
-                            } catch (Exception ignored) {}
-                        }
-                        return Optional.of(RecipientSuggestionDTO.builder()
-                                .name(name != null && !name.trim().isEmpty() ? name : cleanEmail.split("@")[0])
-                                .email(cleanEmail)
-                                .source("BNXMAIL_USER")
-                                .category("DATABASE_USER")
-                                .avatarUrl(avatarUrl)
-                                .isPreviousContact(false)
-                                .count(0)
-                                .build());
+                                ownerUser = uOpt.get();
+                                String fn = getFullName(ownerUser);
+                                if (fn != null && !fn.trim().isEmpty()) {
+                                    name = fn.trim();
+                                }
+                            }
+                        } catch (Exception ignored) {}
                     }
+                    String avatarUrl = resolveAvatarUrlForAccountAndUser(acc, ownerUser, cleanEmail);
+                    return Optional.of(RecipientSuggestionDTO.builder()
+                            .name(name != null && !name.trim().isEmpty() ? name : cleanEmail.split("@")[0])
+                            .email(cleanEmail)
+                            .source("BNXMAIL_USER")
+                            .category("DATABASE_USER")
+                            .avatarUrl(avatarUrl)
+                            .isPreviousContact(false)
+                            .count(0)
+                            .build());
                 }
             } catch (Exception e) {
                 log.warn("Error looking up mail account for {}: {}", cleanEmail, e.getMessage());
@@ -506,14 +510,65 @@ public class RecipientSuggestionService {
         return Optional.empty();
     }
 
+    public void clearContactsCache() {
+        contactsCache.clear();
+    }
+
+    private RecipientSuggestionDTO copyWithResolvedAvatar(RecipientSuggestionDTO contact) {
+        String email = contact.getEmail() != null ? contact.getEmail().trim().toLowerCase() : null;
+        String avatarUrl = resolveAvatarUrlForContactEmail(email);
+        return RecipientSuggestionDTO.builder()
+                .name(contact.getName())
+                .email(contact.getEmail())
+                .source(contact.getSource())
+                .category(contact.getCategory())
+                .avatarUrl(avatarUrl)
+                .isPreviousContact(contact.isPreviousContact())
+                .count(contact.getCount())
+                .build();
+    }
+
+    private String resolveAvatarUrlForContactEmail(String email) {
+        if (email == null || email.trim().isEmpty()) return null;
+        if (profilePictureService != null) {
+            return profilePictureService.resolveAvatarUrlForEmail(email);
+        }
+        return new ProfilePictureService(userRepository, mailAccountRepository).resolveAvatarUrlForEmail(email);
+    }
+
+    private Optional<MailAccount> findActiveMailAccount(String cleanEmail) {
+        try {
+            List<MailAccount> list = mailAccountRepository.findAllByEmailIgnoreCase(cleanEmail);
+            if (list != null && !list.isEmpty()) {
+                return list.stream().filter(a -> a != null && Boolean.TRUE.equals(a.getActive())).findFirst();
+            }
+        } catch (Exception ignored) {}
+        try {
+            Optional<MailAccount> opt = mailAccountRepository.findByEmail(cleanEmail);
+            if (opt != null && opt.isPresent() && Boolean.TRUE.equals(opt.get().getActive())) {
+                return opt;
+            }
+        } catch (Exception ignored) {}
+        return Optional.empty();
+    }
+
+    private String resolveAvatarUrlForAccountAndUser(MailAccount acc, User user, String cleanEmail) {
+        String resolved = ProfilePictureService.resolveAvatarUrlStatic(acc, user, cleanEmail);
+        if (resolved != null) return resolved;
+        if (user != null) {
+            return resolveAvatarUrl(user, cleanEmail);
+        }
+        return null;
+    }
+
     private String resolveAvatarUrl(User user, String cleanEmail) {
-        if (user == null) return null;
+        if (user == null || Boolean.FALSE.equals(user.getActive())) return null;
         if (user.getProfilePicture() != null && !user.getProfilePicture().trim().isEmpty()) {
             String pic = user.getProfilePicture().trim();
             if (pic.startsWith("data:") || pic.startsWith("http://") || pic.startsWith("https://")) {
                 return pic;
             }
-            return "/api/users/profile-picture/" + cleanEmail;
+            return ProfilePictureService.buildPublicUrl(pic, cleanEmail, true, java.nio.file.Paths.get(ProfilePictureService.DEFAULT_UPLOAD_DIR));
         }
         return null;
     }
@@ -552,12 +607,14 @@ public class RecipientSuggestionService {
                         if (!seenEmails.add(cleanEmail)) continue;
 
                         String name = account.getEmailName();
+                        User ownerUser = null;
                         if (userRepository != null && account.getUserId() != null) {
                             try {
                                 Optional<User> uOpt = userRepository.findById(account.getUserId());
                                 if (uOpt.isPresent()) {
                                     User u = uOpt.get();
                                     if (Boolean.FALSE.equals(u.getActive())) continue;
+                                    ownerUser = u;
                                     String fullName = getFullName(u);
                                     if (fullName != null && !fullName.isEmpty()) {
                                         name = fullName;
@@ -570,6 +627,7 @@ public class RecipientSuggestionService {
                                 .name(name != null ? name : cleanEmail.split("@")[0])
                                 .email(cleanEmail)
                                 .source("BNXMAIL_USER")
+                                .avatarUrl(resolveAvatarUrlForAccountAndUser(account, ownerUser, cleanEmail))
                                 .isPreviousContact(false)
                                 .count(0)
                                 .build());
@@ -606,6 +664,7 @@ public class RecipientSuggestionService {
                                 .name(name != null ? name : user.getUsername())
                                 .email(cleanEmail)
                                 .source("BNXMAIL_USER")
+                                .avatarUrl(resolveAvatarUrl(user, cleanEmail))
                                 .isPreviousContact(false)
                                 .count(0)
                                 .build());
