@@ -18,6 +18,9 @@ public class FileStorageService {
     @Value("${file.upload-dir:uploads/drafts}")
     private String uploadDir;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private S3AttachmentStorageService s3AttachmentStorageService;
+
     public String getUploadDir() {
         return uploadDir;
     }
@@ -67,6 +70,23 @@ public class FileStorageService {
 
             try (InputStream inputStream = file.getInputStream()) {
                 Files.copy(inputStream, targetLocation, StandardCopyOption.REPLACE_EXISTING);
+            }
+
+            if (s3AttachmentStorageService == null) {
+                log.info("[S3] S3AttachmentStorageService is not injected; skipping S3 upload for draft {}", draftId);
+            } else if (!s3AttachmentStorageService.isEnabled()) {
+                log.info("[S3] S3 upload skipped for draft {} (enabled=false or missing bucket/accessKey/secretKey)", draftId);
+            } else {
+                try {
+                    String objectKey = s3AttachmentStorageService.buildObjectKey(draftId, displayFileName);
+                    byte[] bytes = Files.readAllBytes(targetLocation);
+                    log.info("[S3] Uploading {} bytes for draft {} to key {}", bytes.length, draftId, objectKey);
+                    String s3Url = s3AttachmentStorageService.uploadBytes(objectKey, bytes, file.getContentType());
+                    return s3Url;
+                } catch (Exception s3Ex) {
+                    log.warn("[S3] Failed to upload attachment for draft {} ({}): {}",
+                            draftId, displayFileName, s3Ex.getMessage(), s3Ex);
+                }
             }
 
             return targetLocation.toString();
