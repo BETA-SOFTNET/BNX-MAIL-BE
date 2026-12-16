@@ -97,7 +97,7 @@ public class UserController {
         data.put("occupation", user.getOccupation());
         data.put("bio", user.getBio());
         data.put("accountType", user.getAccountType());
-        data.put("isPrimary", primaryAccount.isPresent() && primaryAccount.get().getIsPrimary());
+        data.put("isPrimary", Boolean.TRUE.equals(user.getIsPrimary()));
         data.put("role", user.getRole());
         data.put("active", user.getActive());
         data.put("approved", user.getApproved());

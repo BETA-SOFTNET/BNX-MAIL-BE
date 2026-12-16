@@ -181,9 +181,7 @@ public class OAuthService {
         Map<String, Object> claims = new java.util.HashMap<>();
         if (user.getId() != null) {
             claims.put("userId", user.getId());
-            boolean primary = Boolean.TRUE.equals(user.getIsPrimary())
-                    || (user.getAccountType() == com.btctech.mailapp.entity.AccountType.BUSINESS
-                            && "ORG_ADMIN".equalsIgnoreCase(user.getRole()));
+            boolean primary = Boolean.TRUE.equals(user.getIsPrimary());
             claims.put("isPrimary", primary);
             claims.put("is_primary", primary);
         }
