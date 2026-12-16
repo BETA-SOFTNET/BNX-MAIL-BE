@@ -122,6 +122,9 @@ public class PendingEmailService {
                 .draftId(request.getDraftId() != null ? request.getDraftId() : request.getId())
                 .inReplyTo(request.getInReplyTo())
                 .referencesHeader(request.getReferences())
+                .replyMode(request.getReplyMode())
+                .sourceEmailUid(request.getSourceEmailUid())
+                .sourceFolder(request.getSourceFolder())
                 .isStarred(isStarred)
                 .requestReadReceipt(Boolean.TRUE.equals(request.getRequestReadReceipt()))
                 .readReceiptId(request.getReadReceiptId())
@@ -163,6 +166,15 @@ public class PendingEmailService {
         log.info("Cancellation requested for sendId: {} by user: {}", sendId, userEmail);
 
         synchronized (getLock(sendId)) {
+            Optional<PendingEmail> existingBySendId = pendingEmailRepository.findBySendId(sendId);
+            if (existingBySendId.isPresent()) {
+                String owner = existingBySendId.get().getUserEmail();
+                if (owner != null && (userEmail == null || !owner.trim().equalsIgnoreCase(userEmail.trim()))) {
+                    log.warn("Unauthorized cancel attempt on sendId {} by user {}", sendId, userEmail);
+                    throw new MailException("Unauthorized: only the sender can cancel this pending email");
+                }
+            }
+
             // Cancel in-memory scheduled future if still waiting
             ScheduledFuture<?> future = scheduledTasks.remove(sendId);
             if (future != null) {
@@ -177,12 +189,12 @@ public class PendingEmailService {
             if (updated == 1) {
                 log.info("✓ Successfully cancelled pending email {}", sendId);
                 sendLocks.remove(sendId);
-                return pendingEmailRepository.findBySendIdAndUserEmail(sendId, userEmail)
+                return findOwnedPendingEmail(sendId, userEmail)
                         .orElseThrow(() -> new MailException("Pending email not found"));
             }
 
             // Could not update - inspect why to return clear, accurate error response
-            PendingEmail pendingEmail = pendingEmailRepository.findBySendIdAndUserEmail(sendId, userEmail)
+            PendingEmail pendingEmail = findOwnedPendingEmail(sendId, userEmail)
                     .orElseThrow(() -> new MailException("Pending email not found"));
 
             if ("CANCELLED".equalsIgnoreCase(pendingEmail.getStatus())) {
@@ -349,11 +361,25 @@ public class PendingEmailService {
         }
     }
 
+    private Optional<PendingEmail> findOwnedPendingEmail(String sendId, String userEmail) {
+        if (sendId == null || userEmail == null) return Optional.empty();
+        Optional<PendingEmail> exact = pendingEmailRepository.findBySendIdAndUserEmail(sendId, userEmail);
+        if (exact != null && exact.isPresent()) {
+            return exact;
+        }
+        Optional<PendingEmail> byId = pendingEmailRepository.findBySendId(sendId);
+        if (byId != null && byId.isPresent() && byId.get().getUserEmail() != null
+                && byId.get().getUserEmail().trim().equalsIgnoreCase(userEmail.trim())) {
+            return byId;
+        }
+        return Optional.empty();
+    }
+
     /**
      * Get pending email by sendId and user email.
      */
     public Optional<PendingEmail> getPendingEmail(String sendId, String userEmail) {
-        return pendingEmailRepository.findBySendIdAndUserEmail(sendId, userEmail);
+        return findOwnedPendingEmail(sendId, userEmail);
     }
 
     /**

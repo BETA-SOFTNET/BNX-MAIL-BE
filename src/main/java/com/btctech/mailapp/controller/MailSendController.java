@@ -131,6 +131,7 @@ public class MailSendController {
                     Map<String, Object> data = new HashMap<>();
                     data.put("sendId", pending.getSendId());
                     data.put("status", pending.getStatus());
+                    data.put("queued", true);
                     data.put("delaySeconds", delaySeconds);
                     data.put("undoDeadline", pending.getUndoDeadline().toString());
                     data.put("expiresAt", expiresAt);
@@ -141,6 +142,11 @@ public class MailSendController {
                     data.put("subject", request.getSubject());
                     data.put("body", request.getBody());
                     data.put("isHtml", request.getIsHtml());
+                    data.put("inReplyTo", request.getInReplyTo());
+                    data.put("references", request.getReferences());
+                    data.put("replyMode", request.getReplyMode());
+                    data.put("sourceEmailUid", request.getSourceEmailUid());
+                    data.put("sourceFolder", request.getSourceFolder());
                     data.put("sentAt", System.currentTimeMillis());
                     data.put("starred", isStarred);
                     data.put("isStarred", isStarred);
@@ -198,6 +204,13 @@ public class MailSendController {
         }
     }
 
+    private String resolveAuthenticatedMailboxEmail(Authentication authentication) {
+        if (authentication == null || authentication.getName() == null) return null;
+        return mailboxService != null
+                ? mailboxService.resolveMailboxEmail(authentication.getName())
+                : authentication.getName();
+    }
+
     /**
      * Undo Send within the 5-second cancellation window.
      * Cancels pending delivery and returns original email details for Compose restoration.
@@ -207,7 +220,10 @@ public class MailSendController {
             @PathVariable String sendId,
             Authentication authentication) {
         try {
-            String userEmail = authentication.getName();
+            String userEmail = resolveAuthenticatedMailboxEmail(authentication);
+            if (userEmail == null || userEmail.trim().isEmpty()) {
+                return ResponseEntity.status(401).body(ApiResponse.error("Unauthorized"));
+            }
             com.btctech.mailapp.entity.PendingEmail cancelled = pendingEmailService.cancelPendingEmail(sendId, userEmail);
 
             Map<String, Object> data = new HashMap<>();
@@ -222,6 +238,11 @@ public class MailSendController {
             data.put("isHtml", cancelled.getIsHtml());
             data.put("draftUid", cancelled.getDraftUid());
             data.put("draftId", cancelled.getDraftId());
+            data.put("inReplyTo", cancelled.getInReplyTo());
+            data.put("references", cancelled.getReferencesHeader());
+            data.put("replyMode", cancelled.getReplyMode());
+            data.put("sourceEmailUid", cancelled.getSourceEmailUid());
+            data.put("sourceFolder", cancelled.getSourceFolder());
             data.put("isStarred", cancelled.getIsStarred());
             data.put("starred", cancelled.getIsStarred());
             data.put("attachments", pendingEmailService.parseAttachments(cancelled.getAttachmentsJson()));
@@ -230,7 +251,14 @@ public class MailSendController {
             return ResponseEntity.ok(ApiResponse.success(data, "Sending cancelled successfully"));
         } catch (MailException e) {
             log.warn("Undo send rejected: {}", e.getMessage());
-            return ResponseEntity.badRequest().body(ApiResponse.error(e.getMessage()));
+            String msg = e.getMessage() != null ? e.getMessage() : "";
+            if (msg.toLowerCase().contains("unauthorized")) {
+                return ResponseEntity.status(403).body(ApiResponse.error(msg));
+            }
+            if (msg.toLowerCase().contains("not found")) {
+                return ResponseEntity.status(404).body(ApiResponse.error(msg));
+            }
+            return ResponseEntity.badRequest().body(ApiResponse.error(msg));
         } catch (Exception e) {
             log.error("Undo send error: {}", e.getMessage(), e);
             return ResponseEntity.badRequest().body(ApiResponse.error("Failed to undo email: " + e.getMessage()));
@@ -245,10 +273,10 @@ public class MailSendController {
             @PathVariable String sendId,
             Authentication authentication) {
         try {
-            if (authentication == null || authentication.getName() == null) {
+            String userEmail = resolveAuthenticatedMailboxEmail(authentication);
+            if (userEmail == null || userEmail.trim().isEmpty()) {
                 return ResponseEntity.status(401).body(ApiResponse.error("Unauthorized"));
             }
-            String userEmail = authentication.getName();
             com.btctech.mailapp.entity.PendingEmail email = pendingEmailService.getPendingEmail(sendId, userEmail)
                     .orElse(null);
             if (email == null) {
@@ -275,6 +303,14 @@ public class MailSendController {
             data.put("isHtml", email.getIsHtml());
             data.put("draftUid", email.getDraftUid());
             data.put("draftId", email.getDraftId());
+            data.put("inReplyTo", email.getInReplyTo());
+            data.put("references", email.getReferencesHeader());
+            data.put("replyMode", email.getReplyMode());
+            data.put("sourceEmailUid", email.getSourceEmailUid());
+            data.put("sourceFolder", email.getSourceFolder());
+            data.put("sentUid", email.getSentUid());
+            data.put("sentAt", email.getSentAt() != null ? email.getSentAt().toString() : null);
+            data.put("errorMessage", email.getErrorMessage());
             data.put("attachments", pendingEmailService.parseAttachments(email.getAttachmentsJson()));
             data.put("expiresAt", expiresAt);
             data.put("remainingSeconds", remainingSeconds);
@@ -295,10 +331,10 @@ public class MailSendController {
     @GetMapping("/pending")
     public ResponseEntity<ApiResponse<List<Map<String, Object>>>> getActivePendingEmails(Authentication authentication) {
         try {
-            if (authentication == null || authentication.getName() == null) {
+            String userEmail = resolveAuthenticatedMailboxEmail(authentication);
+            if (userEmail == null || userEmail.trim().isEmpty()) {
                 return ResponseEntity.ok(ApiResponse.success(new ArrayList<>(), "Active pending emails"));
             }
-            String userEmail = authentication.getName();
             List<com.btctech.mailapp.entity.PendingEmail> list = pendingEmailService.getActivePendingEmails(userEmail);
             List<Map<String, Object>> result = new ArrayList<>();
             long now = System.currentTimeMillis();
@@ -325,6 +361,11 @@ public class MailSendController {
                     data.put("isHtml", email.getIsHtml());
                     data.put("draftUid", email.getDraftUid());
                     data.put("draftId", email.getDraftId());
+                    data.put("inReplyTo", email.getInReplyTo());
+                    data.put("references", email.getReferencesHeader());
+                    data.put("replyMode", email.getReplyMode());
+                    data.put("sourceEmailUid", email.getSourceEmailUid());
+                    data.put("sourceFolder", email.getSourceFolder());
                     data.put("attachments", pendingEmailService.parseAttachments(email.getAttachmentsJson()));
                     data.put("expiresAt", expiresAt);
                     data.put("remainingSeconds", remainingSeconds);

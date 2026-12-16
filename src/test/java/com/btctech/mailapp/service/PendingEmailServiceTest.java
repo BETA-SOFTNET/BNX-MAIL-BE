@@ -325,4 +325,51 @@ class PendingEmailServiceTest {
         assertEquals(1, attachments.size());
         assertEquals("contract.pdf", attachments.get(0).getFileName());
     }
+
+    @Test
+    @DisplayName("Test 11: Unauthorized user cannot cancel another user's pending email")
+    void testUnauthorizedUserCannotCancelPendingEmail() {
+        String sendId = "send-owned-by-alice";
+        PendingEmail alicePending = PendingEmail.builder()
+                .sendId(sendId)
+                .userEmail("alice@bnxmail.com")
+                .status("PENDING_UNDO")
+                .undoDeadline(LocalDateTime.now().plusSeconds(4))
+                .build();
+
+        when(pendingEmailRepository.findBySendId(sendId)).thenReturn(Optional.of(alicePending));
+
+        MailException ex = assertThrows(MailException.class, () ->
+                pendingEmailService.cancelPendingEmail(sendId, "attacker@bnxmail.com"));
+        assertTrue(ex.getMessage().toLowerCase().contains("unauthorized"));
+
+        verify(pendingEmailRepository, never()).cancelIfPendingAndBeforeDeadline(any(), any());
+        verify(pendingEmailRepository, never()).save(any());
+    }
+
+    @Test
+    @DisplayName("Test 12: Reply and Forward context metadata is preserved when queuing and cancelling")
+    void testReplyAndForwardMetadataPreserved() {
+        SendMailRequest req = new SendMailRequest();
+        req.setTo("bob@bnxmail.com");
+        req.setSubject("Re: Design Review");
+        req.setBody("<p>Looks good</p>");
+        req.setInReplyTo("<orig-99@bnxmail.com>");
+        req.setReferences("<root-1@bnxmail.com> <orig-99@bnxmail.com>");
+        req.setReplyMode("replyAll");
+        req.setSourceEmailUid("99");
+        req.setSourceFolder("INBOX");
+        req.setSendId("send-reply-ctx");
+
+        when(pendingEmailRepository.findBySendId("send-reply-ctx")).thenReturn(Optional.empty());
+        when(pendingEmailRepository.save(any(PendingEmail.class))).thenAnswer(i -> i.getArgument(0));
+
+        PendingEmail queued = pendingEmailService.queuePendingEmail("alice@bnxmail.com", 1L, 10L, "pass", req, 5);
+
+        assertEquals("replyAll", queued.getReplyMode());
+        assertEquals("99", queued.getSourceEmailUid());
+        assertEquals("INBOX", queued.getSourceFolder());
+        assertEquals("<orig-99@bnxmail.com>", queued.getInReplyTo());
+        assertEquals("<root-1@bnxmail.com> <orig-99@bnxmail.com>", queued.getReferencesHeader());
+    }
 }

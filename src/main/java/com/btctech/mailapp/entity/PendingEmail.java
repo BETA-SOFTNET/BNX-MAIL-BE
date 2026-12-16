@@ -75,6 +75,15 @@ public class PendingEmail {
     @Column(name = "mail_references", columnDefinition = "TEXT")
     private String referencesHeader;
 
+    @Column(name = "reply_mode", length = 32)
+    private String replyMode;
+
+    @Column(name = "source_email_uid", length = 100)
+    private String sourceEmailUid;
+
+    @Column(name = "source_folder", length = 100)
+    private String sourceFolder;
+
     @Column(name = "is_starred")
     @Builder.Default
     private Boolean isStarred = false;

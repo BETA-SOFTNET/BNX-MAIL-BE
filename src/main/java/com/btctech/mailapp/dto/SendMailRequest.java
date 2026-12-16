@@ -84,4 +84,10 @@ public class SendMailRequest {
     private String inReplyTo;
 
     private String references;
+
+    private String replyMode;
+
+    private String sourceEmailUid;
+
+    private String sourceFolder;
 }
