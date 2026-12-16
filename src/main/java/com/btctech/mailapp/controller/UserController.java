@@ -70,7 +70,7 @@ public class UserController {
             Map<String, Object> mb = new HashMap<>();
             mb.put("emailId", box.getId());
             mb.put("email", box.getEmail());
-            mb.put("isPrimary", box.getIsPrimary());
+            mb.put("isPrimary", Boolean.TRUE.equals(user.getIsPrimary()) && Boolean.TRUE.equals(box.getIsPrimary()));
             mailboxSummaries.add(mb);
         }
 

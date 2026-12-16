@@ -235,7 +235,9 @@ public class OAuthService {
         String tokenSubject = !resolvedSubject.isEmpty()
                 ? resolvedSubject
                 : (!canonicalEmail.isEmpty() ? canonicalEmail : cleanIdentifier);
-        String accessToken = jwtUtil.generateTokenWithClaims(claims, tokenSubject);
+        // 30 days (1 month) expiration for SSO access token
+        long thirtyDaysMs = 30L * 24 * 60 * 60 * 1000;
+        String accessToken = jwtUtil.generateTokenWithClaims(claims, tokenSubject, thirtyDaysMs);
         long expiresIn = 3600L;
         try {
             Long calc = jwtUtil.getExpirationSeconds(accessToken);

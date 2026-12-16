@@ -59,10 +59,14 @@ public class JwtUtil {
     }
 
     public String generateTokenWithClaims(Map<String, Object> claims, String username) {
+        return generateTokenWithClaims(claims, username, jwtExpiration);
+    }
+
+    public String generateTokenWithClaims(Map<String, Object> claims, String username, long expirationDuration) {
         if (!claims.containsKey("app_name")) {
             claims.put("app_name", "BNX Mail");
         }
-        return generateToken(claims, username, jwtExpiration);
+        return generateToken(claims, username, expirationDuration);
     }
 
     public String generateToken(String username) {
