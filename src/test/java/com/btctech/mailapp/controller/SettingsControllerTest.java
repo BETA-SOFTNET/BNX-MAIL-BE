@@ -6,17 +6,27 @@ import com.btctech.mailapp.entity.User;
 import com.btctech.mailapp.entity.UserSettings;
 import com.btctech.mailapp.service.UserService;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.MediaType;
+import org.springframework.mock.web.MockMultipartFile;
 import org.springframework.test.web.servlet.MockMvc;
+import org.springframework.test.web.servlet.MvcResult;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.Paths;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.Map;
 
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.multipart;
+import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
@@ -47,6 +57,13 @@ class SettingsControllerTest {
             if ("valid.jwt.token.b".equals(token)) return "userb@bnxmail.com";
             throw new RuntimeException("Invalid token");
         }
+
+        @Override
+        public Long extractUserId(String token) {
+            if ("valid.jwt.token.a".equals(token)) return 1L;
+            if ("valid.jwt.token.b".equals(token)) return 2L;
+            return null;
+        }
     }
 
     static class FakeUserService extends UserService {
@@ -66,6 +83,17 @@ class SettingsControllerTest {
         }
 
         @Override
+        public User resolveUserFromClaims(Long userId, String identifier) {
+            if (identifier != null && users.containsKey(identifier)) {
+                return users.get(identifier);
+            }
+            return users.values().stream()
+                    .filter(u -> userId != null && userId.equals(u.getId()))
+                    .findFirst()
+                    .orElse(null);
+        }
+
+        @Override
         public User getUserByEmailOrUsername(String identifier) {
             User u = users.get(identifier);
             if (u == null) throw new RuntimeException("User not found: " + identifier);
@@ -81,6 +109,7 @@ class SettingsControllerTest {
                         .fontFamily("Arial")
                         .textStyleFontSize("Normal")
                         .textColor("#000000")
+                        .wallpaper("default")
                         .build();
                 userSettingsMap.put(user.getId(), s);
             }
@@ -95,6 +124,15 @@ class SettingsControllerTest {
             if (newSettings.getFontFamily() != null) existing.setFontFamily(newSettings.getFontFamily());
             if (newSettings.getTextStyleFontSize() != null) existing.setTextStyleFontSize(newSettings.getTextStyleFontSize());
             if (newSettings.getTextColor() != null) existing.setTextColor(newSettings.getTextColor());
+            if (newSettings.getWallpaper() != null) existing.setWallpaper(newSettings.getWallpaper());
+            userSettingsMap.put(user.getId(), existing);
+            return existing;
+        }
+
+        @Override
+        public UserSettings resetWallpaper(User user) {
+            UserSettings existing = getSettings(user);
+            existing.setWallpaper("default");
             userSettingsMap.put(user.getId(), existing);
             return existing;
         }
@@ -368,5 +406,134 @@ class SettingsControllerTest {
                 .andExpect(status().isOk());
 
         org.junit.jupiter.api.Assertions.assertEquals(initialCount + 2, userService.updateSettingsCallCount);
+    }
+
+    @AfterEach
+    void cleanupWallpaperFiles() throws Exception {
+        for (String idDir : new String[]{"1", "2"}) {
+            Path dir = Paths.get("uploads/wallpapers").toAbsolutePath().normalize().resolve(idDir);
+            if (Files.exists(dir)) {
+                try (var stream = Files.walk(dir)) {
+                    stream.sorted(Comparator.reverseOrder()).forEach(p -> {
+                        try { Files.deleteIfExists(p); } catch (Exception ignored) {}
+                    });
+                }
+            }
+        }
+    }
+
+    @Test
+    @DisplayName("15. Wallpaper isolation: updating User A wallpaper leaves User B untouched")
+    void wallpaperIsolation_betweenUsers() throws Exception {
+        String presetUrl = "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=1920&q=80";
+
+        mockMvc.perform(put("/api/settings/wallpaper")
+                        .header("Authorization", tokenA)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("wallpaper", presetUrl))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.wallpaper").value(presetUrl));
+
+        // User A gets saved wallpaper (cross-browser / new window retrieval)
+        mockMvc.perform(get("/api/settings/wallpaper")
+                        .header("Authorization", tokenA))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.wallpaper").value(presetUrl));
+
+        // User B remains default
+        mockMvc.perform(get("/api/settings/wallpaper")
+                        .header("Authorization", tokenB))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.wallpaper").value("default"));
+    }
+
+    @Test
+    @DisplayName("16. Custom wallpaper upload persists on server and enforces strict user ownership")
+    void wallpaperUpload_persistsAndEnforcesOwnership() throws Exception {
+        MockMultipartFile file = new MockMultipartFile(
+                "file",
+                "ocean-bg.png",
+                "image/png",
+                "fake-png-content".getBytes()
+        );
+
+        MvcResult uploadResult = mockMvc.perform(multipart("/api/settings/wallpaper/upload")
+                        .file(file)
+                        .header("Authorization", tokenA))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andReturn();
+
+        Map<?, ?> uploadBody = objectMapper.readValue(uploadResult.getResponse().getContentAsString(), Map.class);
+        String wallpaperUrl = String.valueOf(uploadBody.get("wallpaperUrl"));
+        org.junit.jupiter.api.Assertions.assertTrue(wallpaperUrl.startsWith("/api/settings/wallpaper/file/1/"));
+
+        // Save uploaded wallpaper to User A
+        mockMvc.perform(put("/api/settings/wallpaper")
+                        .header("Authorization", tokenA)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("wallpaper", wallpaperUrl))))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.wallpaper").value(wallpaperUrl));
+
+        // Owner User A can fetch the file
+        mockMvc.perform(get(wallpaperUrl)
+                        .header("Authorization", tokenA))
+                .andExpect(status().isOk());
+
+        // Cross-account User B cannot fetch User A's wallpaper file (403 Forbidden)
+        mockMvc.perform(get(wallpaperUrl)
+                        .header("Authorization", tokenB))
+                .andExpect(status().isForbidden());
+
+        // Cross-account User B cannot set User A's wallpaper path as their own (403 Forbidden)
+        mockMvc.perform(put("/api/settings/wallpaper")
+                        .header("Authorization", tokenB)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("wallpaper", wallpaperUrl))))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    @DisplayName("17. Reset / Delete wallpaper resets only caller's wallpaper and preserves other settings")
+    void wallpaperReset_resetsOnlyCallerAndPreservesOtherSettings() throws Exception {
+        String customUrlA = "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?w=1920&q=80";
+        String customUrlB = "https://images.unsplash.com/photo-1522383225653-ed111181a951?w=1920&q=80";
+
+        userService.getSettings(userA).setFontFamily("Georgia");
+        userService.getSettings(userA).setWallpaper(customUrlA);
+        userService.getSettings(userB).setWallpaper(customUrlB);
+
+        mockMvc.perform(delete("/api/settings/wallpaper")
+                        .header("Authorization", tokenA))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.success").value(true))
+                .andExpect(jsonPath("$.wallpaper").value("default"));
+
+        org.junit.jupiter.api.Assertions.assertEquals("default", userService.getSettings(userA).getWallpaper());
+        org.junit.jupiter.api.Assertions.assertEquals("Georgia", userService.getSettings(userA).getFontFamily());
+        org.junit.jupiter.api.Assertions.assertEquals(customUrlB, userService.getSettings(userB).getWallpaper());
+
+        mockMvc.perform(post("/api/settings/wallpaper/reset")
+                        .header("Authorization", tokenB))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.wallpaper").value("default"));
+    }
+
+    @Test
+    @DisplayName("18. Reject invalid data/blob URLs on PUT /api/settings/wallpaper")
+    void wallpaperUpdate_rejectsInlineDataOrBlobUrls() throws Exception {
+        mockMvc.perform(put("/api/settings/wallpaper")
+                        .header("Authorization", tokenA)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("wallpaper", "data:image/png;base64,abc"))))
+                .andExpect(status().isBadRequest());
+
+        mockMvc.perform(put("/api/settings/wallpaper")
+                        .header("Authorization", tokenA)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(objectMapper.writeValueAsString(Map.of("wallpaper", "blob:https://bnxmail.com/123"))))
+                .andExpect(status().isBadRequest());
     }
 }

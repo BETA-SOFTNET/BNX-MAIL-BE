@@ -57,7 +57,7 @@ public class UserSettings {
     @Builder.Default
     private String density = "Default"; // Compact, Default, Comfortable
     @Builder.Default
-    @Column(name = "wallpaper")
+    @Column(name = "wallpaper", length = 2048)
     private String wallpaper = "default";
 
     @Builder.Default

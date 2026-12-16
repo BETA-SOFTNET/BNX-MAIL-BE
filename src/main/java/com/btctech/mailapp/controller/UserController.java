@@ -197,6 +197,7 @@ public class UserController {
                 .accentColor(settings.getAccentColor())
                 .fontSize(settings.getFontSize())
                 .density(settings.getDensity())
+                .wallpaper(settings.getWallpaper() != null ? settings.getWallpaper() : "default")
                 .profilePictureUrl(user.getProfilePicture() != null ? "/api/users/profile-picture/" + user.getUsername() : null)
                 .storageLimit(settings.getStorageLimit())
                 .undoSendDelay(settings.getUndoSendDelay())
@@ -227,6 +228,45 @@ public class UserController {
         String identifier = jwtUtil.extractEmail(token);
         User user = userService.resolveUserFromClaims(jwtUtil.extractUserId(token), identifier);
         
+        String validatedWallpaper = null;
+        if (settingsUpdate.getWallpaper() != null) {
+            String trimmedWallpaper = settingsUpdate.getWallpaper().trim();
+            if (trimmedWallpaper.isEmpty() || "default".equalsIgnoreCase(trimmedWallpaper)) {
+                validatedWallpaper = "default";
+            } else if (trimmedWallpaper.startsWith("/api/settings/wallpaper/file/")) {
+                String remainder = trimmedWallpaper.substring("/api/settings/wallpaper/file/".length());
+                int slashIdx = remainder.indexOf('/');
+                if (slashIdx <= 0 || slashIdx >= remainder.length() - 1) {
+                    return ResponseEntity.badRequest()
+                            .body(ApiResponse.error("Invalid wallpaper file reference"));
+                }
+                String pathUserId = remainder.substring(0, slashIdx);
+                String fileName = remainder.substring(slashIdx + 1);
+                if (user.getId() == null || !String.valueOf(user.getId()).equals(pathUserId)) {
+                    return ResponseEntity.status(403)
+                            .body(ApiResponse.error("Access denied. You do not own this wallpaper."));
+                }
+                if (fileName.contains("..") || fileName.contains("/") || fileName.contains("\\")) {
+                    return ResponseEntity.badRequest()
+                            .body(ApiResponse.error("Invalid wallpaper file reference"));
+                }
+                validatedWallpaper = trimmedWallpaper;
+            } else {
+                try {
+                    java.net.URI uri = java.net.URI.create(trimmedWallpaper);
+                    String scheme = uri.getScheme();
+                    if (scheme == null || (!"https".equalsIgnoreCase(scheme) && !"http".equalsIgnoreCase(scheme)) || uri.getHost() == null || trimmedWallpaper.length() > 2048) {
+                        return ResponseEntity.badRequest()
+                                .body(ApiResponse.error("Invalid wallpaper URL"));
+                    }
+                    validatedWallpaper = trimmedWallpaper;
+                } catch (Exception ex) {
+                    return ResponseEntity.badRequest()
+                            .body(ApiResponse.error("Invalid wallpaper URL"));
+                }
+            }
+        }
+
         com.btctech.mailapp.entity.UserSettings update = com.btctech.mailapp.entity.UserSettings.builder()
                 .phoneNumber(settingsUpdate.getPhoneNumber())
                 .location(settingsUpdate.getLocation())
@@ -244,6 +284,7 @@ public class UserController {
                 .accentColor(settingsUpdate.getAccentColor())
                 .fontSize(settingsUpdate.getFontSize())
                 .density(settingsUpdate.getDensity())
+                .wallpaper(validatedWallpaper)
                 .undoSendDelay(settingsUpdate.getUndoSendDelay())
                 .spellingCheckEnabled(settingsUpdate.getSpellingCheckEnabled())
                 .grammarCheckEnabled(settingsUpdate.getGrammarCheckEnabled())
@@ -283,6 +324,7 @@ public class UserController {
                 .accentColor(saved.getAccentColor())
                 .fontSize(saved.getFontSize())
                 .density(saved.getDensity())
+                .wallpaper(saved.getWallpaper() != null ? saved.getWallpaper() : "default")
                 .profilePictureUrl(user.getProfilePicture() != null ? "/api/users/profile-picture/" + user.getUsername() : null)
                 .storageLimit(saved.getStorageLimit())
                 .undoSendDelay(saved.getUndoSendDelay())
