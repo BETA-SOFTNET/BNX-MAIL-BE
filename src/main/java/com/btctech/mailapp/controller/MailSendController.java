@@ -130,9 +130,11 @@ public class MailSendController {
 
                     Map<String, Object> data = new HashMap<>();
                     data.put("sendId", pending.getSendId());
+                    data.put("pendingId", pending.getSendId());
                     data.put("status", pending.getStatus());
                     data.put("queued", true);
                     data.put("delaySeconds", delaySeconds);
+                    data.put("remainingSeconds", delaySeconds);
                     data.put("undoDeadline", pending.getUndoDeadline().toString());
                     data.put("expiresAt", expiresAt);
                     data.put("from", fromEmail);
@@ -159,7 +161,7 @@ public class MailSendController {
                     log.info("✓ Email queued with {}s undo window (sendId={}) from {} to {}", delaySeconds, pending.getSendId(), fromEmail, request.getTo());
                     return ResponseEntity.ok(ApiResponse.success(data, "Message sent"));
                 } catch (Exception queueEx) {
-                    log.warn("Failed to queue pending email with undo window (falling back to immediate send): {}", queueEx.getMessage());
+                    log.error("Failed to queue pending email with undo window (falling back to immediate send): {}", queueEx.getMessage(), queueEx);
                 }
             }
 
@@ -168,6 +170,8 @@ public class MailSendController {
 
             // Response payload
             Map<String, Object> data = new HashMap<>();
+            data.put("status", "SENT");
+            data.put("queued", false);
             data.put("from", fromEmail);
             data.put("to", request.getTo());
             data.put("subject", request.getSubject());
@@ -228,6 +232,7 @@ public class MailSendController {
 
             Map<String, Object> data = new HashMap<>();
             data.put("sendId", cancelled.getSendId());
+            data.put("pendingId", cancelled.getSendId());
             data.put("status", cancelled.getStatus());
             data.put("to", cancelled.getToRecipient());
             data.put("cc", cancelled.getCc());
@@ -252,11 +257,15 @@ public class MailSendController {
         } catch (MailException e) {
             log.warn("Undo send rejected: {}", e.getMessage());
             String msg = e.getMessage() != null ? e.getMessage() : "";
-            if (msg.toLowerCase().contains("unauthorized")) {
+            String lower = msg.toLowerCase();
+            if (lower.contains("unauthorized")) {
                 return ResponseEntity.status(403).body(ApiResponse.error(msg));
             }
-            if (msg.toLowerCase().contains("not found")) {
+            if (lower.contains("not found")) {
                 return ResponseEntity.status(404).body(ApiResponse.error(msg));
+            }
+            if (lower.contains("expired") || lower.contains("already") || lower.contains("no longer available")) {
+                return ResponseEntity.status(409).body(ApiResponse.error(msg));
             }
             return ResponseEntity.badRequest().body(ApiResponse.error(msg));
         } catch (Exception e) {
@@ -291,6 +300,7 @@ public class MailSendController {
 
             Map<String, Object> data = new HashMap<>();
             data.put("sendId", email.getSendId());
+            data.put("pendingId", email.getSendId());
             data.put("status", email.getStatus());
             data.put("undoDeadline", email.getUndoDeadline() != null ? email.getUndoDeadline().toString() : null);
             data.put("from", email.getUserEmail());
@@ -349,6 +359,7 @@ public class MailSendController {
 
                     Map<String, Object> data = new HashMap<>();
                     data.put("sendId", email.getSendId());
+                    data.put("pendingId", email.getSendId());
                     data.put("status", email.getStatus());
                     data.put("undoDeadline", email.getUndoDeadline() != null ? email.getUndoDeadline().toString() : null);
                     data.put("from", email.getUserEmail());

@@ -101,6 +101,11 @@ public class PendingEmailService {
 
         boolean isStarred = Boolean.TRUE.equals(request.getIsStarred()) || Boolean.TRUE.equals(request.getStarred());
 
+        String rawSubject = request.getSubject() != null ? request.getSubject().trim() : "";
+        String safeSubject = rawSubject.length() > 500 ? rawSubject.substring(0, 500) : rawSubject;
+        String safeBody = request.getBody() != null ? request.getBody() : "";
+        String safeTo = request.getTo() != null ? request.getTo().trim() : "";
+
         LocalDateTime now = LocalDateTime.now();
         LocalDateTime undoDeadline = now.plusSeconds(Math.max(1, delaySeconds));
 
@@ -110,11 +115,11 @@ public class PendingEmailService {
                 .userId(userId)
                 .mailAccountId(mailAccountId)
                 .encryptedPassword(encryptedPassword)
-                .toRecipient(request.getTo())
+                .toRecipient(safeTo)
                 .cc(request.getCc())
                 .bcc(request.getBcc())
-                .subject(request.getSubject())
-                .body(request.getBody())
+                .subject(safeSubject)
+                .body(safeBody)
                 .fromName(request.getFromName())
                 .isHtml(request.getIsHtml() != null ? request.getIsHtml() : true)
                 .attachmentsJson(attachmentsJson)
@@ -279,6 +284,10 @@ public class PendingEmailService {
                 request.setDraftId(pendingEmail.getDraftId());
                 request.setInReplyTo(pendingEmail.getInReplyTo());
                 request.setReferences(pendingEmail.getReferencesHeader());
+                request.setReplyMode(pendingEmail.getReplyMode());
+                request.setSourceEmailUid(pendingEmail.getSourceEmailUid());
+                request.setSourceFolder(pendingEmail.getSourceFolder());
+                request.setSendId(pendingEmail.getSendId());
                 request.setIsStarred(pendingEmail.getIsStarred());
                 request.setStarred(pendingEmail.getIsStarred());
                 request.setRequestReadReceipt(pendingEmail.getRequestReadReceipt());
@@ -367,6 +376,10 @@ public class PendingEmailService {
         if (exact != null && exact.isPresent()) {
             return exact;
         }
+        Optional<PendingEmail> ignoreCase = pendingEmailRepository.findBySendIdAndUserEmailIgnoreCase(sendId, userEmail);
+        if (ignoreCase != null && ignoreCase.isPresent()) {
+            return ignoreCase;
+        }
         Optional<PendingEmail> byId = pendingEmailRepository.findBySendId(sendId);
         if (byId != null && byId.isPresent() && byId.get().getUserEmail() != null
                 && byId.get().getUserEmail().trim().equalsIgnoreCase(userEmail.trim())) {
@@ -376,17 +389,38 @@ public class PendingEmailService {
     }
 
     /**
-     * Get pending email by sendId and user email.
+     * Get pending/delivered email by sendId (or sentUid after delivery) and user email.
+     * Never triggers delivery; never returns empty merely because status transitioned to SENT.
      */
     public Optional<PendingEmail> getPendingEmail(String sendId, String userEmail) {
-        return findOwnedPendingEmail(sendId, userEmail);
+        Optional<PendingEmail> bySendId = findOwnedPendingEmail(sendId, userEmail);
+        if (bySendId.isPresent()) {
+            return bySendId;
+        }
+        if (sendId != null && userEmail != null) {
+            Optional<PendingEmail> bySentUid = pendingEmailRepository.findFirstBySentUidAndUserEmailIgnoreCase(sendId, userEmail.trim());
+            if (bySentUid != null && bySentUid.isPresent()) {
+                return bySentUid;
+            }
+        }
+        return Optional.empty();
     }
 
     /**
      * Get all active PENDING_UNDO emails for the given user.
      */
     public List<PendingEmail> getActivePendingEmails(String userEmail) {
-        return pendingEmailRepository.findByUserEmailAndStatus(userEmail, "PENDING_UNDO");
+        List<PendingEmail> exact = pendingEmailRepository.findByUserEmailAndStatus(userEmail, "PENDING_UNDO");
+        if (exact != null && !exact.isEmpty()) {
+            return exact;
+        }
+        if (userEmail != null) {
+            List<PendingEmail> ignoreCase = pendingEmailRepository.findByUserEmailIgnoreCaseAndStatus(userEmail.trim(), "PENDING_UNDO");
+            if (ignoreCase != null) {
+                return ignoreCase;
+            }
+        }
+        return Collections.emptyList();
     }
 
     /**

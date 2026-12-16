@@ -130,6 +130,11 @@ public class DatabaseTableInitializer implements CommandLineRunner {
                     attachments_json LONGTEXT,
                     draft_uid VARCHAR(100),
                     draft_id BIGINT,
+                    in_reply_to VARCHAR(500),
+                    mail_references TEXT,
+                    reply_mode VARCHAR(32),
+                    source_email_uid VARCHAR(100),
+                    source_folder VARCHAR(100),
                     is_starred BOOLEAN DEFAULT FALSE,
                     status VARCHAR(32) NOT NULL DEFAULT 'PENDING_UNDO',
                     undo_deadline TIMESTAMP NOT NULL,
@@ -268,6 +273,9 @@ public class DatabaseTableInitializer implements CommandLineRunner {
                 jdbcTemplate.execute("ALTER TABLE pending_emails ADD COLUMN IF NOT EXISTS read_receipt_id VARCHAR(64) NULL");
                 jdbcTemplate.execute("ALTER TABLE pending_emails ADD COLUMN IF NOT EXISTS in_reply_to VARCHAR(500) NULL");
                 jdbcTemplate.execute("ALTER TABLE pending_emails ADD COLUMN IF NOT EXISTS mail_references TEXT NULL");
+                jdbcTemplate.execute("ALTER TABLE pending_emails ADD COLUMN IF NOT EXISTS reply_mode VARCHAR(32) NULL");
+                jdbcTemplate.execute("ALTER TABLE pending_emails ADD COLUMN IF NOT EXISTS source_email_uid VARCHAR(100) NULL");
+                jdbcTemplate.execute("ALTER TABLE pending_emails ADD COLUMN IF NOT EXISTS source_folder VARCHAR(100) NULL");
             } catch (Exception ignoreEx) {
                 // Ignore if columns already exist
             }

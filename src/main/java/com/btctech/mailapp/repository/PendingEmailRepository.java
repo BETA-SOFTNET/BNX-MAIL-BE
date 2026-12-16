@@ -19,7 +19,13 @@ public interface PendingEmailRepository extends JpaRepository<PendingEmail, Long
 
     Optional<PendingEmail> findBySendIdAndUserEmail(String sendId, String userEmail);
 
+    Optional<PendingEmail> findBySendIdAndUserEmailIgnoreCase(String sendId, String userEmail);
+
+    Optional<PendingEmail> findFirstBySentUidAndUserEmailIgnoreCase(String sentUid, String userEmail);
+
     List<PendingEmail> findByUserEmailAndStatus(String userEmail, String status);
+
+    List<PendingEmail> findByUserEmailIgnoreCaseAndStatus(String userEmail, String status);
 
     boolean existsByDraftIdAndStatusIn(Long draftId, java.util.Collection<String> statuses);
 

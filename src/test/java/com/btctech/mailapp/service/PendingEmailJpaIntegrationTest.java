@@ -392,4 +392,112 @@ class PendingEmailJpaIntegrationTest {
         List<String> extractedFwdAtts = (List<String>) ReflectionTestUtils.invokeMethod(realReceiveService, "extractAttachments", fwdImapMsg);
         assertEquals(List.of("Contract-Review.pdf"), extractedFwdAtts);
     }
+
+    @Test
+    void backendGeneratedPendingIdSupportsViewBeforeAndAfterDeliveryAndAtomicUndo() throws Exception {
+        MailAccount acc = new MailAccount();
+        acc.setUserId(30L);
+        acc.setDomainId(1L);
+        acc.setEmailName("alice");
+        acc.setEmail("alice@bnxmail.com");
+        acc.setMaildirPath("/var/mail/alice");
+        acc = mailAccountRepository.save(acc);
+
+        User user = new User();
+        user.setId(30L);
+        user.setEmail("alice@bnxmail.com");
+
+        SessionService sessionService = mock(SessionService.class);
+        when(sessionService.getPasswordFromSession("jwt-30")).thenReturn("pass-30");
+        when(sessionService.encrypt(anyString())).thenAnswer(inv -> "enc:" + inv.getArgument(0));
+        when(sessionService.decrypt(anyString())).thenAnswer(inv -> ((String) inv.getArgument(0)).substring(4));
+
+        MailboxService mailboxService = mock(MailboxService.class);
+        when(mailboxService.resolveMailboxEmail("alice@bnxmail.com")).thenReturn("alice@bnxmail.com");
+        when(mailboxService.getMailAccountByEmail("alice@bnxmail.com")).thenReturn(acc);
+
+        UserService userService = mock(UserService.class);
+        when(userService.getUserByEmailOrUsername("alice@bnxmail.com")).thenReturn(user);
+
+        MailSendService sendService = mock(MailSendService.class);
+        when(sendService.sendMail(eq("alice@bnxmail.com"), eq("pass-30"), any(SendMailRequest.class)))
+                .thenReturn("sent-imap-uid-888");
+
+        PendingEmailService pendingEmailService = new PendingEmailService(
+                pendingEmailRepository, sendService, sessionService, mailboxService, objectMapper
+        );
+
+        MailSendController controller = new MailSendController(
+                sendService, sessionService, mailboxService, userService,
+                mock(ScheduledEmailRepository.class), objectMapper, pendingEmailService, mock(ReadReceiptService.class)
+        );
+
+        Authentication auth = new UsernamePasswordAuthenticationToken("alice@bnxmail.com", null, List.of());
+
+        // 1. Send WITHOUT client-supplied sendId -> backend generates authoritative pendingId/sendId
+        SendMailRequest req1 = new SendMailRequest();
+        req1.setTo("bob@bnxmail.com");
+        req1.setSubject("First Pending");
+        req1.setBody("<p>Body 1</p>");
+        req1.setIsHtml(true);
+        req1.setUndoDelay(5);
+        req1.setReplyMode("compose");
+
+        var sendResp1 = controller.sendMail(req1, "Bearer jwt-30", auth);
+        assertEquals(200, sendResp1.getStatusCode().value());
+        Map<String, Object> d1 = sendResp1.getBody().getData();
+        String backendPendingId1 = (String) d1.get("pendingId");
+        assertNotNull(backendPendingId1);
+        assertEquals(backendPendingId1, d1.get("sendId"));
+        assertEquals("PENDING_UNDO", d1.get("status"));
+        assertEquals(Boolean.TRUE, d1.get("queued"));
+
+        // 2. View message BEFORE delivery returns 200 without triggering sendMail
+        var viewBeforeResp = controller.getPendingEmail(backendPendingId1, auth);
+        assertEquals(200, viewBeforeResp.getStatusCode().value());
+        assertEquals("PENDING_UNDO", viewBeforeResp.getBody().getData().get("status"));
+        verify(sendService, never()).sendMail(any(), any(), any());
+
+        // 3. Undo within 5s window succeeds and restores email fields
+        var undoResp1 = controller.undoSend(backendPendingId1, auth);
+        assertEquals(200, undoResp1.getStatusCode().value());
+        assertEquals("CANCELLED", undoResp1.getBody().getData().get("status"));
+        assertEquals("First Pending", undoResp1.getBody().getData().get("subject"));
+        verify(sendService, never()).sendMail(any(), any(), any());
+
+        // 4. Send a second email -> independent backend ID, then let it deliver
+        SendMailRequest req2 = new SendMailRequest();
+        req2.setTo("carol@bnxmail.com");
+        req2.setSubject("Second Pending");
+        req2.setBody("<p>Body 2</p>");
+        req2.setIsHtml(true);
+        req2.setUndoDelay(5);
+
+        Map<String, Object> d2 = controller.sendMail(req2, "Bearer jwt-30", auth).getBody().getData();
+        String backendPendingId2 = (String) d2.get("pendingId");
+        assertNotNull(backendPendingId2);
+        assertNotEquals(backendPendingId1, backendPendingId2);
+
+        PendingEmail stored2 = pendingEmailRepository.findBySendId(backendPendingId2).orElseThrow();
+        stored2.setUndoDeadline(LocalDateTime.now().minusSeconds(1));
+        pendingEmailRepository.save(stored2);
+        pendingEmailService.deliverPendingEmail(backendPendingId2);
+
+        // 5. View message AFTER delivery returns 200 (never 404) with SENT + sentUid, and lookup by sentUid also works
+        var viewAfterByPending = controller.getPendingEmail(backendPendingId2, auth);
+        assertEquals(200, viewAfterByPending.getStatusCode().value());
+        assertEquals("SENT", viewAfterByPending.getBody().getData().get("status"));
+        assertEquals("sent-imap-uid-888", viewAfterByPending.getBody().getData().get("sentUid"));
+
+        var viewAfterBySentUid = controller.getPendingEmail("sent-imap-uid-888", auth);
+        assertEquals(200, viewAfterBySentUid.getStatusCode().value());
+        assertEquals(backendPendingId2, viewAfterBySentUid.getBody().getData().get("pendingId"));
+
+        // 6. Undo after delivery returns 409 Conflict; nonexistent ID returns 404
+        var undoAfterDelivery = controller.undoSend(backendPendingId2, auth);
+        assertEquals(409, undoAfterDelivery.getStatusCode().value());
+
+        var undoMissing = controller.undoSend("non-existent-pending-id", auth);
+        assertEquals(404, undoMissing.getStatusCode().value());
+    }
 }
