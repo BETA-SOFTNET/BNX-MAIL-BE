@@ -149,10 +149,50 @@ public class AdminController {
         return ResponseEntity.ok(ApiResponse.success(adminService.getSystemSettings(), "Settings fetched successfully"));
     }
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.btctech.mailapp.service.AccountLifecyclePolicyService accountLifecyclePolicyService;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.btctech.mailapp.repository.UserRepository userRepository;
+
     @PutMapping("/system/settings")
     public ResponseEntity<ApiResponse<String>> updateSystemSettings(@RequestBody Map<String, String> payload) {
         String adminUsername = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication().getName();
         adminService.updateSystemSettings(adminUsername, payload);
         return ResponseEntity.ok(ApiResponse.success("Settings Updated", "System settings have been successfully updated."));
+    }
+
+    @GetMapping("/deletion-requests")
+    public ResponseEntity<ApiResponse<java.util.List<com.btctech.mailapp.service.AccountLifecyclePolicyService.DeletionRequestRecord>>> getDeletionRequests() {
+        var list = accountLifecyclePolicyService != null
+                ? accountLifecyclePolicyService.listDeletionRequests()
+                : java.util.List.<com.btctech.mailapp.service.AccountLifecyclePolicyService.DeletionRequestRecord>of();
+        return ResponseEntity.ok(ApiResponse.success(list, "Deletion requests fetched."));
+    }
+
+    @PostMapping("/deletion-requests/{id}/approve")
+    public ResponseEntity<ApiResponse<String>> approveDeletionRequest(@PathVariable String id) {
+        var rec = accountLifecyclePolicyService.updateDeletionRequestStatus(id, "APPROVED");
+        accountLifecyclePolicyService.markHandleDeleted(rec.username());
+        if (userRepository != null && rec.userId() != null) {
+            userRepository.findById(rec.userId()).ifPresent(user -> {
+                user.setActive(false);
+                user.setApproved(false);
+                user.setPhoneNumber(null);
+                user.setRecoveryEmail(null);
+                user.setProfilePicture(null);
+                user.setAadhaarNumber(null);
+                user.setAadhaarName(null);
+                user.setPanNumber(null);
+                userRepository.save(user);
+            });
+        }
+        return ResponseEntity.ok(ApiResponse.success("APPROVED", "Account and associated data deleted."));
+    }
+
+    @PostMapping("/deletion-requests/{id}/reject")
+    public ResponseEntity<ApiResponse<String>> rejectDeletionRequest(@PathVariable String id) {
+        accountLifecyclePolicyService.updateDeletionRequestStatus(id, "REJECTED");
+        return ResponseEntity.ok(ApiResponse.success("REJECTED", "Deletion request rejected."));
     }
 }

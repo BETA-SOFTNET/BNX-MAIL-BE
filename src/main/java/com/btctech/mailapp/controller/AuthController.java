@@ -45,6 +45,40 @@ public class AuthController {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.btctech.mailapp.service.B2AuthPushChallengeService b2AuthPushChallengeService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private org.springframework.security.crypto.password.PasswordEncoder passwordEncoder;
+
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.btctech.mailapp.service.AccountLifecyclePolicyService accountLifecyclePolicyService;
+
+    @PostMapping("/request-account-deletion")
+    public ResponseEntity<ApiResponse<Void>> requestAccountDeletion(
+            @RequestBody java.util.Map<String, String> body) {
+        String email = body != null ? body.get("email") : null;
+        String password = body != null ? body.get("password") : null;
+        if (email == null || email.isBlank() || password == null || password.isBlank()) {
+            return ResponseEntity.badRequest().body(ApiResponse.error("Email and password are required."));
+        }
+        String cleanEmail = email.trim().toLowerCase();
+        String usernamePart = cleanEmail.contains("@") ? cleanEmail.substring(0, cleanEmail.indexOf('@')) : cleanEmail;
+
+        com.btctech.mailapp.entity.User user = userRepository.findByEmail(cleanEmail)
+                .or(() -> userRepository.findByUsername(usernamePart))
+                .orElse(null);
+        if (user == null || passwordEncoder == null || !passwordEncoder.matches(password, user.getPassword())) {
+            return ResponseEntity.status(401).body(ApiResponse.error("Invalid email or password."));
+        }
+
+        String reason = body != null ? body.get("reason") : null;
+        if (accountLifecyclePolicyService != null) {
+            accountLifecyclePolicyService.submitDeletionRequest(
+                    user.getId(), cleanEmail, user.getUsername(), reason);
+        }
+
+        return ResponseEntity.ok(ApiResponse.success(null,
+                "Your account deletion request has been submitted for admin approval."));
+    }
+
     @GetMapping("/mobile-availability")
     public ResponseEntity<ApiResponse<com.btctech.mailapp.service.MobileAccountLimitService.MobileAvailability>> checkMobileAvailability(
             @RequestParam("mobile") String mobile) {

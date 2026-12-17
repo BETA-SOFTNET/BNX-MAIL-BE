@@ -8,6 +8,7 @@ import org.springframework.stereotype.Service;
 import java.time.LocalDateTime;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 
@@ -28,6 +29,41 @@ public class AccountLifecyclePolicyService {
             "beta", "admin", "sales", "support", "test", "test1", "test2", "test3", "balajiravi", "mrb");
 
     private final Set<String> deletedHandles = ConcurrentHashMap.newKeySet();
+    private final Map<String, DeletionRequestRecord> deletionRequests = new ConcurrentHashMap<>();
+
+    public record DeletionRequestRecord(
+            String id,
+            Long userId,
+            String email,
+            String username,
+            String reason,
+            String status,
+            LocalDateTime requestedAt) {
+    }
+
+    public DeletionRequestRecord submitDeletionRequest(Long userId, String email, String username, String reason) {
+        String id = java.util.UUID.randomUUID().toString();
+        DeletionRequestRecord rec = new DeletionRequestRecord(
+                id, userId, email, username, reason, "PENDING", LocalDateTime.now());
+        deletionRequests.put(id, rec);
+        return rec;
+    }
+
+    public List<DeletionRequestRecord> listDeletionRequests() {
+        return new java.util.ArrayList<>(deletionRequests.values());
+    }
+
+    public DeletionRequestRecord updateDeletionRequestStatus(String id, String status) {
+        DeletionRequestRecord existing = deletionRequests.get(id);
+        if (existing == null) {
+            throw new MailException("Deletion request not found.");
+        }
+        DeletionRequestRecord updated = new DeletionRequestRecord(
+                existing.id(), existing.userId(), existing.email(), existing.username(),
+                existing.reason(), status, existing.requestedAt());
+        deletionRequests.put(id, updated);
+        return updated;
+    }
 
     public void markHandleDeleted(String username) {
         if (username != null && !username.isBlank()) {
