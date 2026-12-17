@@ -28,6 +28,8 @@ public class SpecialBusinessAccountSeeder implements CommandLineRunner {
     private static final List<String> SPECIAL_HANDLES = List.of(
             "beta", "admin", "sales", "support", "test", "test1", "test2", "test3", "balajiravi", "mrb");
 
+    private static final List<String> SPECIAL_PERSONAL_HANDLES = List.of("test4", "test5");
+
     private final UserRepository userRepository;
     private final BusinessProfileRepository businessProfileRepository;
     private final PasswordEncoder passwordEncoder;
@@ -80,6 +82,34 @@ public class SpecialBusinessAccountSeeder implements CommandLineRunner {
                 mailReq.setPassword(defaultPassword);
                 mailboxService.createCustomEmail(user, mailReq, defaultPassword, "bnxmail.com");
                 log.info("[SEED] Provisioned special business account: {}@bnxmail.com", handle);
+            } catch (Exception e) {
+                log.warn("[SEED] Failed to provision {}@bnxmail.com: {}", handle, e.getMessage());
+            }
+        }
+
+        for (String handle : SPECIAL_PERSONAL_HANDLES) {
+            if (userRepository.existsByUsername(handle)) {
+                continue;
+            }
+            try {
+                User user = new User();
+                user.setUsername(handle);
+                user.setPassword(passwordEncoder.encode(defaultPassword));
+                user.setFirstName(handle);
+                user.setLastName("User");
+                user.setAccountType(AccountType.PUBLIC);
+                user.setIsPrimary(true);
+                user.setIsSubId(false);
+                user.setRole("USER");
+                user.setActive(true);
+                user.setApproved(true);
+                userRepository.save(user);
+
+                CreateEmailRequest mailReq = new CreateEmailRequest();
+                mailReq.setEmailName(handle);
+                mailReq.setPassword(defaultPassword);
+                mailboxService.createCustomEmail(user, mailReq, defaultPassword, "bnxmail.com");
+                log.info("[SEED] Provisioned special personal account: {}@bnxmail.com", handle);
             } catch (Exception e) {
                 log.warn("[SEED] Failed to provision {}@bnxmail.com: {}", handle, e.getMessage());
             }
