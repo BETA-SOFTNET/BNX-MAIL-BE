@@ -66,64 +66,128 @@ public class VerificationController {
         }
     }
 
+    private User resolveAuthenticatedUser(String authHeader, String endpointPath) {
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            return null;
+        }
+        try {
+            String token = authHeader.substring(7).trim();
+            if (token.isEmpty()) {
+                return null;
+            }
+            String email = jwtUtil.extractEmail(token);
+            Long userId = jwtUtil.extractUserId(token);
+            return userId != null
+                    ? userService.resolveUserFromClaims(userId, email)
+                    : userService.getUserByEmail(email);
+        } catch (Exception ex) {
+            log.warn("Invalid JWT on {}: {}", endpointPath, ex.getClass().getSimpleName());
+            return null;
+        }
+    }
+
     @PostMapping("/verify-pan/{emailId}")
     public ResponseEntity<ApiResponse<String>> verifyPanAndPromote(
             @PathVariable Long emailId,
-            @RequestBody com.btctech.mailapp.dto.cashfree.CashfreePanRequest panRequest,
-            @RequestHeader("Authorization") String authHeader) {
+            @RequestBody(required = false) com.btctech.mailapp.dto.cashfree.CashfreePanRequest panRequest,
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+
+        User user = resolveAuthenticatedUser(authHeader, "/api/verification/verify-pan/" + emailId);
+        if (user == null) {
+            return ResponseEntity.status(401)
+                    .body(ApiResponse.error("Unable to verify your session. Please try again."));
+        }
+
+        if (panRequest == null || panRequest.getPan() == null || panRequest.getPan().trim().isEmpty()) {
+            return ResponseEntity.badRequest()
+                    .body(ApiResponse.error(com.btctech.mailapp.service.CashfreeService.MSG_INVALID_PAN, "INVALID_PAN"));
+        }
 
         try {
-            String token = authHeader.substring(7);
-            String email = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmail(email);
-
-            if (user == null) {
-                return ResponseEntity.status(401).body(ApiResponse.error("User not found from token"));
-            }
-
-            boolean success = verificationService.verifyPanAndFinalize(user.getId(), emailId, panRequest.getPan(), panRequest.getName(), panRequest.getGstin());
+            boolean success = verificationService.verifyPanAndFinalize(
+                    user.getId(), emailId, panRequest.getPan(), panRequest.getName(), panRequest.getGstin());
 
             if (success) {
                 return ResponseEntity.ok(ApiResponse.success("Success", "PAN verified successfully. Email is now primary."));
             } else {
                 return ResponseEntity.badRequest().body(ApiResponse.error("PAN Verification failed or invalid details."));
             }
+        } catch (com.btctech.mailapp.exception.GstVerificationException ex) {
+            log.warn("PAN/GST verification rejected (emailId={}, status={}, code={}): {}",
+                    emailId, ex.getStatus().value(), ex.getErrorCode(), ex.getMessage());
+            return ResponseEntity.status(ex.getStatus())
+                    .body(ApiResponse.error(ex.getMessage(), ex.getErrorCode()));
+        } catch (com.btctech.mailapp.exception.MailException ex) {
+            log.warn("PAN verification mailbox check failed (emailId={}): {}", emailId, ex.getMessage());
+            return ResponseEntity.badRequest().body(ApiResponse.error(ex.getMessage()));
         } catch (Exception e) {
-            log.error("Failed to verify PAN: {}", e.getMessage(), e);
-            return ResponseEntity.badRequest().body(ApiResponse.error(e.getMessage()));
+            log.error("Failed to verify PAN (emailId={}): {}", emailId, e.getMessage());
+            return ResponseEntity.status(org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(ApiResponse.error(
+                            com.btctech.mailapp.service.CashfreeService.MSG_PAN_GST_UNAVAILABLE,
+                            "VERIFICATION_SERVICE_UNAVAILABLE"));
         }
     }
 
     @PostMapping("/verify-gst/{emailId}")
     public ResponseEntity<ApiResponse<String>> verifyGstAndPromote(
             @PathVariable Long emailId,
-            @RequestBody Map<String, String> request,
-            @RequestHeader("Authorization") String authHeader) {
+            @RequestBody(required = false) Map<String, String> request,
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+
+        if (authHeader == null || !authHeader.startsWith("Bearer ")) {
+            return ResponseEntity.status(401)
+                    .body(ApiResponse.error("Unable to verify your session. Please try again."));
+        }
+
+        User user;
+        try {
+            String token = authHeader.substring(7).trim();
+            String email = jwtUtil.extractEmail(token);
+            Long userId = jwtUtil.extractUserId(token);
+            user = userId != null
+                    ? userService.resolveUserFromClaims(userId, email)
+                    : userService.getUserByEmail(email);
+        } catch (Exception ex) {
+            log.warn("Invalid JWT on /api/verification/verify-gst/{}: {}", emailId, ex.getClass().getSimpleName());
+            return ResponseEntity.status(401)
+                    .body(ApiResponse.error("Unable to verify your session. Please try again."));
+        }
+
+        if (user == null) {
+            return ResponseEntity.status(401)
+                    .body(ApiResponse.error("Unable to verify your session. Please try again."));
+        }
+
+        String gstin = request != null ? request.get("gstin") : null;
+        if (gstin == null || gstin.trim().isEmpty()) {
+            return ResponseEntity.badRequest()
+                    .body(ApiResponse.error(com.btctech.mailapp.service.MastersIndiaGstService.MSG_INVALID_GSTIN, "INVALID_GSTIN"));
+        }
 
         try {
-            String token = authHeader.substring(7);
-            String email = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmail(email);
-
-            if (user == null) {
-                return ResponseEntity.status(401).body(ApiResponse.error("User not found from token"));
-            }
-
-            String gstin = request.get("gstin");
-            if (gstin == null || gstin.trim().isEmpty()) {
-                return ResponseEntity.badRequest().body(ApiResponse.error("GSTIN is required"));
-            }
-
             boolean success = verificationService.verifyGstAndFinalize(user.getId(), emailId, gstin);
 
             if (success) {
                 return ResponseEntity.ok(ApiResponse.success("Success", "GSTIN verified successfully. Email is now primary."));
             } else {
-                return ResponseEntity.badRequest().body(ApiResponse.error("GSTIN Verification failed."));
+                return ResponseEntity.badRequest()
+                        .body(ApiResponse.error(com.btctech.mailapp.service.MastersIndiaGstService.MSG_INVALID_GSTIN, "INVALID_GSTIN"));
             }
+        } catch (com.btctech.mailapp.exception.GstVerificationException ex) {
+            log.warn("GSTIN verification rejected (emailId={}, status={}, code={}): {}",
+                    emailId, ex.getStatus().value(), ex.getErrorCode(), ex.getMessage());
+            return ResponseEntity.status(ex.getStatus())
+                    .body(ApiResponse.error(ex.getMessage(), ex.getErrorCode()));
+        } catch (com.btctech.mailapp.exception.MailException ex) {
+            log.warn("GSTIN verification mailbox check failed (emailId={}): {}", emailId, ex.getMessage());
+            return ResponseEntity.badRequest().body(ApiResponse.error(ex.getMessage()));
         } catch (Exception e) {
-            log.error("Failed to verify GSTIN: {}", e.getMessage(), e);
-            return ResponseEntity.badRequest().body(ApiResponse.error(e.getMessage()));
+            log.error("Unexpected error during GSTIN verification for emailId {}: {}", emailId, e.getClass().getSimpleName());
+            return ResponseEntity.status(org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(ApiResponse.error(
+                            com.btctech.mailapp.service.MastersIndiaGstService.MSG_SERVICE_UNAVAILABLE,
+                            "GST_VERIFICATION_ERROR"));
         }
     }
 
@@ -146,22 +210,29 @@ public class VerificationController {
     }
     @GetMapping("/fetch-gstins")
     public ResponseEntity<ApiResponse<java.util.List<com.btctech.mailapp.dto.cashfree.GstinData>>> fetchGstins(
-            @RequestParam String pan,
-            @RequestHeader("Authorization") String authHeader) {
+            @RequestParam(required = false) String pan,
+            @RequestHeader(value = "Authorization", required = false) String authHeader) {
+
+        User user = resolveAuthenticatedUser(authHeader, "/api/verification/fetch-gstins");
+        if (user == null) {
+            return ResponseEntity.status(401)
+                    .body(ApiResponse.error("Unable to verify your session. Please try again."));
+        }
+
         try {
-            String token = authHeader.substring(7);
-            String email = jwtUtil.extractEmail(token);
-            User user = userService.getUserByEmail(email);
-
-            if (user == null) {
-                return ResponseEntity.status(401).body(ApiResponse.error("User not found from token"));
-            }
-
             java.util.List<com.btctech.mailapp.dto.cashfree.GstinData> activeGstins = verificationService.fetchActiveGstins(pan);
             return ResponseEntity.ok(ApiResponse.success(activeGstins, "Success"));
+        } catch (com.btctech.mailapp.exception.GstVerificationException ex) {
+            log.warn("Fetch GSTINs by PAN failed (status={}, code={}): {}",
+                    ex.getStatus().value(), ex.getErrorCode(), ex.getMessage());
+            return ResponseEntity.status(ex.getStatus())
+                    .body(ApiResponse.error(ex.getMessage(), ex.getErrorCode()));
         } catch (Exception e) {
-            log.error("Failed to fetch GSTINs: {}", e.getMessage(), e);
-            return ResponseEntity.badRequest().body(ApiResponse.error(e.getMessage()));
+            log.error("Unexpected error fetching GSTINs by PAN: {}", e.getClass().getSimpleName());
+            return ResponseEntity.status(org.springframework.http.HttpStatus.INTERNAL_SERVER_ERROR)
+                    .body(ApiResponse.error(
+                            com.btctech.mailapp.service.CashfreeService.MSG_PAN_GST_UNAVAILABLE,
+                            "VERIFICATION_SERVICE_UNAVAILABLE"));
         }
     }
 }

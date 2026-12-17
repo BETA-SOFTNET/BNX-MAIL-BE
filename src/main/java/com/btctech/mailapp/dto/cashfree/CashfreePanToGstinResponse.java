@@ -27,4 +27,13 @@ public class CashfreePanToGstinResponse {
 
     @JsonProperty("gstin_list")
     private List<GstinData> gstinList;
+
+    @JsonProperty("type")
+    private String type;
+
+    @JsonProperty("code")
+    private String code;
+
+    @JsonProperty("message")
+    private String message;
 }
