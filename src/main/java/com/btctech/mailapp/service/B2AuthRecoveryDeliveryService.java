@@ -86,6 +86,34 @@ public class B2AuthRecoveryDeliveryService {
         sendViaLocalPostfixRelay(cleanRecipient, otp, fromAddress);
     }
 
+    /**
+     * Send a B2Auth OTP/verification email to the target recipient using dedicated
+     * B2AUTH_SMTP_* credentials when configured, or the local Postfix relay otherwise.
+     */
+    public void sendCustomOtpEmail(
+            String recipient,
+            String subject,
+            String body,
+            String preferredFrom,
+            String failureMessage) {
+        if (isBlank(recipient)) {
+            throw new MailException("Recipient email address is required");
+        }
+        String cleanRecipient = recipient.trim();
+        String fromAddress = resolveFromAddress(preferredFrom);
+        String resolvedSubject = isBlank(subject) ? "BNX Mail Verification Code" : subject.trim();
+        String resolvedBody = body != null ? body : "";
+        String resolvedFailure = isBlank(failureMessage)
+                ? "Failed to send verification code email. Please try again later."
+                : failureMessage;
+
+        if (hasDedicatedSmtpConfig()) {
+            dispatchViaDedicatedSmtp(cleanRecipient, resolvedSubject, resolvedBody, fromAddress, resolvedFailure);
+            return;
+        }
+        dispatchViaLocalPostfixRelay(cleanRecipient, resolvedSubject, resolvedBody, fromAddress, resolvedFailure);
+    }
+
     public String resolvePrimaryRecoverySmsTemplate(String dedicatedForgotTemplate, String workingSmsTemplate) {
         if (!isBlank(b2AuthSmsForgotPasswordTemplateId)) {
             return b2AuthSmsForgotPasswordTemplateId.trim();
@@ -113,9 +141,23 @@ public class B2AuthRecoveryDeliveryService {
     }
 
     protected void sendViaDedicatedSmtp(String recipient, String otp, String fromAddress) {
+        dispatchViaDedicatedSmtp(
+                recipient,
+                "Your BNX Mail Password Reset OTP",
+                buildOtpEmailBody(otp),
+                fromAddress,
+                "Failed to send verification code email. Please try again later.");
+    }
+
+    private void dispatchViaDedicatedSmtp(
+            String recipient,
+            String subject,
+            String body,
+            String fromAddress,
+            String failureMessage) {
         if (b2AuthSmtpAuth && (isBlank(b2AuthSmtpUsername) || isBlank(b2AuthSmtpPassword))) {
-            log.error("B2Auth recovery SMTP credentials are missing for configured host {}", b2AuthSmtpHost);
-            throw new MailException("Failed to send verification code email. Please try again later.");
+            log.error("B2Auth OTP SMTP credentials are missing for configured host {}", b2AuthSmtpHost);
+            throw new MailException(failureMessage);
         }
 
         try {
@@ -141,19 +183,33 @@ public class B2AuthRecoveryDeliveryService {
             SimpleMailMessage message = new SimpleMailMessage();
             message.setFrom(fromAddress);
             message.setTo(recipient);
-            message.setSubject("Your BNX Mail Password Reset OTP");
-            message.setText(buildOtpEmailBody(otp));
+            message.setSubject(subject);
+            message.setText(body);
 
             sender.send(message);
-            log.info("Sent B2Auth recovery OTP email via dedicated SMTP to masked recipient: {}", maskEmail(recipient));
+            log.info("Sent B2Auth OTP email via dedicated SMTP to masked recipient: {}", maskEmail(recipient));
         } catch (org.springframework.mail.MailException ex) {
-            log.error("Failed to send B2Auth recovery OTP email via dedicated SMTP to {}: {}",
+            log.error("Failed to send B2Auth OTP email via dedicated SMTP to {}: {}",
                     maskEmail(recipient), ex.getMessage());
-            throw new MailException("Failed to send verification code email. Please try again later.");
+            throw new MailException(failureMessage);
         }
     }
 
     protected void sendViaLocalPostfixRelay(String recipient, String otp, String fromAddress) {
+        dispatchViaLocalPostfixRelay(
+                recipient,
+                "Your BNX Mail Password Reset OTP",
+                buildOtpEmailBody(otp),
+                fromAddress,
+                "Failed to send verification code email. Please try again later.");
+    }
+
+    private void dispatchViaLocalPostfixRelay(
+            String recipient,
+            String subject,
+            String body,
+            String fromAddress,
+            String failureMessage) {
         String host = isBlank(localSmtpHost) ? "localhost" : localSmtpHost.trim();
         int port = localSmtpPort > 0 ? localSmtpPort : 25;
         String domain = isBlank(mailDomain) ? "bnxmail.com" : mailDomain.trim();
@@ -173,16 +229,16 @@ public class B2AuthRecoveryDeliveryService {
             MimeMessage message = new MimeMessage(session);
             message.setFrom(new InternetAddress(fromAddress));
             message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(recipient));
-            message.setSubject("Your BNX Mail Password Reset OTP", "UTF-8");
-            message.setText(buildOtpEmailBody(otp), "UTF-8");
+            message.setSubject(subject, "UTF-8");
+            message.setText(body, "UTF-8");
 
             dispatchMimeMessage(session, message);
-            log.info("Sent B2Auth recovery OTP email via local MTA ({}:{}) to masked recipient: {}",
+            log.info("Sent B2Auth OTP email via local MTA ({}:{}) to masked recipient: {}",
                     host, port, maskEmail(recipient));
         } catch (MessagingException ex) {
-            log.error("Failed to send B2Auth recovery OTP email via local MTA ({}:{}) to {}: {}",
+            log.error("Failed to send B2Auth OTP email via local MTA ({}:{}) to {}: {}",
                     host, port, maskEmail(recipient), ex.getMessage());
-            throw new MailException("Failed to send verification code email. Please try again later.");
+            throw new MailException(failureMessage);
         }
     }
 

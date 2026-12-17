@@ -42,9 +42,27 @@ public class PersonalRegistrationStrategy implements RegistrationStrategy {
                 user.setAccountType(AccountType.CHILD);
                 user.setRole("CHILD_USER");
                 user.setApproved(true); // Frictionless MVP: Auto-approve for now
-                // Link to parent if email provided
-                if (request.getParentEmail() != null) {
-                    userRepository.findByEmail(request.getParentEmail()).ifPresent(user::setParent);
+                // Link to eligible non-child parent if email provided
+                if (request.getParentEmail() != null && !request.getParentEmail().trim().isEmpty()) {
+                    String normalizedParentEmail = request.getParentEmail().trim().toLowerCase(java.util.Locale.ROOT);
+                    java.util.List<User> mailOwners = userRepository.findAllByMailAccountEmailIgnoreCase(normalizedParentEmail);
+                    User eligibleParent = null;
+                    if (mailOwners != null) {
+                        eligibleParent = mailOwners.stream()
+                                .filter(u -> u != null && Boolean.TRUE.equals(u.getActive())
+                                        && u.getAccountType() != AccountType.CHILD)
+                                .findFirst()
+                                .orElse(null);
+                    }
+                    if (eligibleParent == null) {
+                        eligibleParent = userRepository.findFirstByEmailIgnoreCase(normalizedParentEmail)
+                                .filter(u -> Boolean.TRUE.equals(u.getActive())
+                                        && u.getAccountType() != AccountType.CHILD)
+                                .orElse(null);
+                    }
+                    if (eligibleParent != null) {
+                        user.setParent(eligibleParent);
+                    }
                 }
             } else {
                 user.setAccountType(AccountType.PUBLIC);

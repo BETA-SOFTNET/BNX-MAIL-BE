@@ -772,24 +772,35 @@ public class AuthController {
     }
 
     @PostMapping("/child/send-parent-otp")
-    public ResponseEntity<ApiResponse<Void>> sendParentOtp(@RequestBody java.util.Map<String, String> request) {
-        String parentEmail = request.get("parentEmail");
+    public ResponseEntity<ApiResponse<Void>> sendParentOtp(
+            @RequestBody(required = false) java.util.Map<String, Object> request) {
+        String parentEmail = extractStringField(request, "parentEmail");
         if (parentEmail == null || parentEmail.trim().isEmpty()) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Parent email is required"));
         }
-        authService.sendParentOtp(parentEmail);
+        String parentName = extractStringField(request, "parentName");
+        String parentPhone = extractStringField(request, "parentPhone");
+        authService.sendParentOtp(parentEmail, parentName, parentPhone);
         return ResponseEntity.ok(ApiResponse.success(null, "OTP sent to parent email"));
     }
 
     @PostMapping("/child/verify-parent-otp")
-    public ResponseEntity<ApiResponse<Void>> verifyParentOtp(@RequestBody java.util.Map<String, String> request) {
-        String parentEmail = request.get("parentEmail");
-        String otp = request.get("otp");
+    public ResponseEntity<ApiResponse<Void>> verifyParentOtp(
+            @RequestBody(required = false) java.util.Map<String, Object> request) {
+        String parentEmail = extractStringField(request, "parentEmail");
+        String otp = extractStringField(request, "otp");
         if (parentEmail == null || parentEmail.trim().isEmpty() || otp == null || otp.trim().isEmpty()) {
             return ResponseEntity.badRequest().body(ApiResponse.error("Parent email and OTP are required"));
         }
         authService.verifyParentOtp(parentEmail, otp);
         return ResponseEntity.ok(ApiResponse.success(null, "OTP verified successfully"));
+    }
+
+    private String extractStringField(java.util.Map<String, Object> request, String key) {
+        if (request == null || !request.containsKey(key) || request.get(key) == null) {
+            return null;
+        }
+        return String.valueOf(request.get(key)).trim();
     }
 
     @PostMapping("/send-mobile-otp")
