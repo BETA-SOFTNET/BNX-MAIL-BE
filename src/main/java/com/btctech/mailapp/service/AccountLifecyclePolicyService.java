@@ -24,6 +24,9 @@ public class AccountLifecyclePolicyService {
     private static final List<String> RESERVED_PREFIXES = List.of(
             "support", "admin", "security", "billing", "bnx", "cliks", "gov", "bank");
 
+    private static final Set<String> SPECIAL_ADMIN_HANDLES = Set.of(
+            "beta", "admin", "sales", "support", "test", "test1", "test2", "test3", "balajiravi", "mrb");
+
     private final Set<String> deletedHandles = ConcurrentHashMap.newKeySet();
 
     public void markHandleDeleted(String username) {
@@ -38,6 +41,11 @@ public class AccountLifecyclePolicyService {
             throw new MailException(
                     "This @bnxmail.com ID was previously deleted and cannot be recycled.",
                     ERR_DELETED_HANDLE_NOT_RECYCLABLE);
+        }
+        if (SPECIAL_ADMIN_HANDLES.contains(handle)) {
+            throw new MailException(
+                    "This special ID is reserved and cannot be allocated to users.",
+                    ERR_RESERVED_HANDLE);
         }
         if (accountType == AccountType.PUBLIC && isReservedPublicHandle(handle)) {
             throw new MailException(
