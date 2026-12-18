@@ -17,7 +17,6 @@ import jakarta.activation.FileDataSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Async;
 import jakarta.mail.*;
-import jakarta.mail.internet.AddressException;
 import jakarta.mail.internet.InternetAddress;
 import jakarta.mail.internet.MimeMessage;
 import jakarta.mail.internet.MimeBodyPart;
@@ -40,6 +39,8 @@ import java.util.Map;
 import java.util.Objects;
 import java.util.Properties;
 import java.util.UUID;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 @Slf4j
 @Service
@@ -235,6 +236,11 @@ public class MailSendService {
         }
     }
 
+    private static final Pattern ANGLE_BRACKET_EMAIL_PATTERN = Pattern.compile("^(.*)<([^<>]+)>\\s*$");
+    private static final Pattern VALID_LOCAL_PART_PATTERN = Pattern.compile("^(?!\\.)(?!.*\\.\\.)[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]+(?<!\\.)$");
+    private static final Pattern VALID_DOMAIN_LABEL_PATTERN = Pattern.compile("^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$");
+    private static final Pattern VALID_TLD_PATTERN = Pattern.compile("^(?:[A-Za-z]{2,}|xn--[A-Za-z0-9-]{2,})$");
+
     public void validateOutboundRecipients(SendMailRequest request) {
         if (request == null) {
             throw new MailException("Mail request cannot be null");
@@ -249,34 +255,212 @@ public class MailSendService {
     }
 
     InternetAddress[] parseRecipientAddresses(String rawRecipients, boolean required) {
-        if (rawRecipients == null || rawRecipients.trim().isEmpty()) {
+        String normalizedInput = normalizeRawRecipientInput(rawRecipients);
+        if (normalizedInput.isEmpty()) {
             if (required) {
                 throw new MailException("Recipient email address is required");
             }
             return new InternetAddress[0];
         }
-        try {
-            InternetAddress[] parsed = InternetAddress.parse(rawRecipients, false);
-            List<InternetAddress> valid = new ArrayList<>();
-            for (InternetAddress candidate : parsed) {
-                if (candidate == null || candidate.getAddress() == null) {
-                    continue;
-                }
-                String trimmed = candidate.getAddress().trim();
-                if (trimmed.isEmpty()) {
-                    continue;
-                }
-                candidate.setAddress(trimmed);
-                candidate.validate();
-                valid.add(candidate);
+
+        List<String> rawTokens = splitRecipientTokens(normalizedInput);
+        List<InternetAddress> valid = new ArrayList<>();
+
+        for (int i = 0; i < rawTokens.size(); i++) {
+            String token = rawTokens.get(i).trim();
+            if (token.isEmpty()) {
+                continue;
             }
-            if (required && valid.isEmpty()) {
+
+            // Recombine unquoted "Last, First <email>" fragments cleanly when split across ','
+            if (!token.contains("@") && !token.contains("<") && !token.contains(">") && i + 1 < rawTokens.size()) {
+                String nextToken = rawTokens.get(i + 1).trim();
+                if (nextToken.contains("<") && nextToken.contains(">") && nextToken.contains("@")) {
+                    token = token + ", " + nextToken;
+                    i++;
+                }
+            }
+
+            valid.add(parseSingleRecipientToken(token));
+        }
+
+        if (valid.isEmpty()) {
+            if (required) {
                 throw new MailException("At least one valid recipient email address is required");
             }
-            return valid.toArray(new InternetAddress[0]);
-        } catch (AddressException e) {
+            return new InternetAddress[0];
+        }
+
+        return valid.toArray(new InternetAddress[0]);
+    }
+
+    private String normalizeRawRecipientInput(String rawRecipients) {
+        if (rawRecipients == null) {
+            return "";
+        }
+        String trimmed = rawRecipients.trim();
+        if (trimmed.isEmpty()
+                || "null".equalsIgnoreCase(trimmed)
+                || "undefined".equalsIgnoreCase(trimmed)
+                || "[]".equals(trimmed)
+                || "\"\"".equals(trimmed)
+                || "<>".equals(trimmed)) {
+            return "";
+        }
+        if (trimmed.startsWith("[") && trimmed.endsWith("]") && objectMapper != null) {
+            try {
+                com.fasterxml.jackson.databind.JsonNode node = objectMapper.readTree(trimmed);
+                if (node != null && node.isArray()) {
+                    List<String> items = new ArrayList<>();
+                    for (com.fasterxml.jackson.databind.JsonNode item : node) {
+                        if (item == null || item.isNull()) continue;
+                        if (item.isTextual()) {
+                            items.add(item.asText());
+                        } else if (item.isObject()) {
+                            String addr = item.hasNonNull("email") ? item.get("email").asText()
+                                    : (item.hasNonNull("address") ? item.get("address").asText()
+                                    : (item.hasNonNull("value") ? item.get("value").asText() : null));
+                            String name = item.hasNonNull("name") ? item.get("name").asText() : null;
+                            if (addr != null && !addr.trim().isEmpty()) {
+                                if (name != null && !name.trim().isEmpty() && !addr.contains("<")) {
+                                    items.add("\"" + name.trim().replace("\"", "") + "\" <" + addr.trim() + ">");
+                                } else {
+                                    items.add(addr.trim());
+                                }
+                            }
+                        }
+                    }
+                    return String.join(", ", items).trim();
+                }
+            } catch (Exception ignored) {
+                // Fall back to standard recipient string tokenization
+            }
+        }
+        return trimmed;
+    }
+
+    private List<String> splitRecipientTokens(String input) {
+        List<String> tokens = new ArrayList<>();
+        StringBuilder current = new StringBuilder();
+        boolean inQuotes = false;
+        int angleDepth = 0;
+
+        for (int i = 0; i < input.length(); i++) {
+            char ch = input.charAt(i);
+            if (ch == '"' && (i == 0 || input.charAt(i - 1) != '\\')) {
+                inQuotes = !inQuotes;
+                current.append(ch);
+            } else if (!inQuotes && ch == '<') {
+                angleDepth++;
+                current.append(ch);
+            } else if (!inQuotes && ch == '>' && angleDepth > 0) {
+                angleDepth--;
+                current.append(ch);
+            } else if (!inQuotes && angleDepth == 0 && (ch == ',' || ch == ';' || ch == '\r' || ch == '\n')) {
+                String segment = current.toString().trim();
+                if (!segment.isEmpty()) {
+                    tokens.add(segment);
+                }
+                current.setLength(0);
+            } else {
+                current.append(ch);
+            }
+        }
+        String tail = current.toString().trim();
+        if (!tail.isEmpty()) {
+            tokens.add(tail);
+        }
+        return tokens;
+    }
+
+    private InternetAddress parseSingleRecipientToken(String rawToken) {
+        String token = rawToken.trim();
+        String personalName = null;
+        String emailPart;
+
+        Matcher angleMatcher = ANGLE_BRACKET_EMAIL_PATTERN.matcher(token);
+        if (angleMatcher.matches()) {
+            String rawPersonal = angleMatcher.group(1) != null ? angleMatcher.group(1).trim() : "";
+            personalName = stripMatchingOuterQuotes(rawPersonal);
+            emailPart = angleMatcher.group(2) != null ? angleMatcher.group(2).trim() : "";
+        } else {
+            emailPart = stripMatchingOuterQuotes(token);
+        }
+        emailPart = stripMatchingOuterQuotes(emailPart);
+        if (emailPart != null && emailPart.toLowerCase(Locale.ROOT).startsWith("mailto:")) {
+            emailPart = emailPart.substring("mailto:".length()).trim();
+        }
+        if (emailPart != null && emailPart.startsWith("<") && emailPart.endsWith(">")) {
+            emailPart = emailPart.substring(1, emailPart.length() - 1).trim();
+        }
+
+        if (!isValidEmailSyntax(emailPart)) {
+            throw new MailException("Invalid recipient email address: " + rawToken);
+        }
+
+        try {
+            if (personalName != null && !personalName.isEmpty() && !personalName.equalsIgnoreCase(emailPart)) {
+                InternetAddress address = new InternetAddress(emailPart, personalName, "UTF-8");
+                address.validate();
+                return address;
+            }
+            InternetAddress address = new InternetAddress(emailPart, true);
+            address.validate();
+            return address;
+        } catch (Exception e) {
             throw new MailException("Invalid recipient email address: " + e.getMessage());
         }
+    }
+
+    private String stripMatchingOuterQuotes(String value) {
+        if (value == null) return null;
+        String trimmed = value.trim();
+        if (trimmed.length() >= 2) {
+            char first = trimmed.charAt(0);
+            char last = trimmed.charAt(trimmed.length() - 1);
+            if ((first == '"' && last == '"') || (first == '\'' && last == '\'')) {
+                return trimmed.substring(1, trimmed.length() - 1).trim();
+            }
+        }
+        return trimmed;
+    }
+
+    private boolean isValidEmailSyntax(String email) {
+        if (email == null) return false;
+        String clean = email.trim();
+        if (clean.isEmpty() || clean.length() > 254) {
+            return false;
+        }
+        for (int i = 0; i < clean.length(); i++) {
+            if (Character.isWhitespace(clean.charAt(i)) || Character.isISOControl(clean.charAt(i))) {
+                return false;
+            }
+        }
+        int atIdx = clean.indexOf('@');
+        if (atIdx <= 0 || atIdx != clean.lastIndexOf('@') || atIdx == clean.length() - 1) {
+            return false;
+        }
+
+        String local = clean.substring(0, atIdx);
+        String domain = clean.substring(atIdx + 1);
+
+        if (local.length() > 64 || domain.length() > 253) {
+            return false;
+        }
+        if (!VALID_LOCAL_PART_PATTERN.matcher(local).matches()) {
+            return false;
+        }
+
+        String[] domainLabels = domain.split("\\.", -1);
+        if (domainLabels.length < 2) {
+            return false;
+        }
+        for (String label : domainLabels) {
+            if (!VALID_DOMAIN_LABEL_PATTERN.matcher(label).matches()) {
+                return false;
+            }
+        }
+        return VALID_TLD_PATTERN.matcher(domainLabels[domainLabels.length - 1]).matches();
     }
 
     Session createSmtpSession(String host) {
