@@ -91,9 +91,34 @@ public class AuthService {
     @Value("${sms.provider.senderId:${SMS_PROVIDER_SENDERID:${SMS_SENDER_ID:${MSG91_SENDER_ID:${sms.sender.id:${sms_sender_id:BNXML}}}}}}")
     private String smsSenderId;
 
+    public static final String ERR_PARENT_BUSINESS_BLOCKED =
+            "This is a Business Account. You cannot create a Child Account using this account.";
+    public static final String ERR_PARENT_CHILD_BLOCKED =
+            "A child account cannot be used as a parent email address.";
+    public static final String ERR_PARENT_INELIGIBLE =
+            "Only eligible Personal Accounts can create a Child Account.";
+    public static final String ERR_PARENT_OTP_DELIVERY =
+            "Unable to send the verification code. Please try again later.";
+
     private final java.util.Map<String, ParentOtpData> parentOtpCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<String, VerifiedParentConsent> verifiedParentConsentCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Set<String> parentOtpInFlightEmails = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final java.util.Map<String, MobileOtpData> mobileOtpCache = new java.util.concurrent.ConcurrentHashMap<>();
     private final java.util.Map<String, RecoveryContactOtpData> recoveryContactOtpCache = new java.util.concurrent.ConcurrentHashMap<>();
+
+    private static class VerifiedParentConsent {
+        private final Long parentUserId;
+        private final java.time.Instant expiryTime;
+
+        private VerifiedParentConsent(Long parentUserId, int minutesToLive) {
+            this.parentUserId = parentUserId;
+            this.expiryTime = java.time.Instant.now().plus(java.time.Duration.ofMinutes(minutesToLive));
+        }
+
+        private boolean isExpired() {
+            return java.time.Instant.now().isAfter(expiryTime);
+        }
+    }
 
     private static class RecoveryContactOtpData {
         private final Long userId;
@@ -172,40 +197,81 @@ public class AuthService {
             }
         }
 
-        validateParentAccountEligibility(normalizedEmail);
+        validateAndResolveEligibleParent(normalizedEmail);
 
-        // Enforce 60-second cooldown per normalized parent email after a successful dispatch
-        ParentOtpData existing = parentOtpCache.get(normalizedEmail);
-        if (existing != null && !existing.isExpired()) {
-            long secondsPassed = java.time.Duration.between(existing.createdAt, java.time.Instant.now()).getSeconds();
-            if (secondsPassed < 60) {
-                long waitTime = 60 - secondsPassed;
-                throw new MailException(
-                        "Please wait " + waitTime + " seconds before requesting a new verification code.",
-                        OtpRateLimitService.ERR_OTP_COOLDOWN);
-            }
+        if (!parentOtpInFlightEmails.add(normalizedEmail)) {
+            throw new MailException("A verification code request is already in progress. Please wait a moment.");
         }
 
-        java.security.SecureRandom random = new java.security.SecureRandom();
-        int otpValue = 100000 + random.nextInt(900000);
-        String otp = String.valueOf(otpValue);
+        try {
+            // Enforce 60-second cooldown per normalized parent email after a successful dispatch
+            ParentOtpData existing = parentOtpCache.get(normalizedEmail);
+            if (existing != null && !existing.isExpired()) {
+                long secondsPassed = java.time.Duration.between(existing.createdAt, java.time.Instant.now()).getSeconds();
+                if (secondsPassed < 60) {
+                    long waitTime = 60 - secondsPassed;
+                    throw new MailException(
+                            "Please wait " + waitTime + " seconds before requesting a new verification code.",
+                            OtpRateLimitService.ERR_OTP_COOLDOWN);
+                }
+            }
 
-        // Dispatch strictly to the entered parentEmail BEFORE caching OTP so failed sends never lock out retries
-        sendParentOtpEmail(normalizedEmail, otp, parentName);
-        parentOtpCache.put(normalizedEmail, new ParentOtpData(otp, 15));
-        log.info("✓ Parent signup OTP sent to masked recipient: {}", maskEmail(normalizedEmail));
+            java.security.SecureRandom random = new java.security.SecureRandom();
+            int otpValue = 100000 + random.nextInt(900000);
+            String otp = String.valueOf(otpValue);
+
+            // Dispatch strictly to the entered parentEmail BEFORE caching OTP so failed sends never lock out retries
+            sendParentOtpEmail(normalizedEmail, otp, parentName);
+            verifiedParentConsentCache.remove(normalizedEmail);
+            parentOtpCache.put(normalizedEmail, new ParentOtpData(otp, 15));
+            log.info("✓ Parent signup OTP sent to masked recipient: {}", maskEmail(normalizedEmail));
+        } finally {
+            parentOtpInFlightEmails.remove(normalizedEmail);
+        }
     }
 
-    private void validateParentAccountEligibility(String normalizedEmail) {
-        if (userRepository == null) {
-            return;
+    public static User resolveEligiblePersonalParent(java.util.List<User> matchedUsers) {
+        if (matchedUsers == null || matchedUsers.isEmpty()) {
+            throw new MailException(ERR_PARENT_INELIGIBLE);
         }
+
+        User eligiblePersonal = matchedUsers.stream()
+                .filter(u -> u != null
+                        && Boolean.TRUE.equals(u.getActive())
+                        && u.getAccountType() == com.btctech.mailapp.entity.AccountType.PUBLIC
+                        && !Boolean.TRUE.equals(u.getIsSubId()))
+                .findFirst()
+                .orElse(null);
+        if (eligiblePersonal != null) {
+            return eligiblePersonal;
+        }
+
+        boolean hasBusinessMatch = matchedUsers.stream()
+                .anyMatch(u -> u != null && u.getAccountType() == com.btctech.mailapp.entity.AccountType.BUSINESS);
+        if (hasBusinessMatch) {
+            throw new MailException(ERR_PARENT_BUSINESS_BLOCKED);
+        }
+
+        boolean hasChildMatch = matchedUsers.stream()
+                .anyMatch(u -> u != null && u.getAccountType() == com.btctech.mailapp.entity.AccountType.CHILD);
+        if (hasChildMatch) {
+            throw new MailException(ERR_PARENT_CHILD_BLOCKED);
+        }
+
+        throw new MailException(ERR_PARENT_INELIGIBLE);
+    }
+
+    public User validateAndResolveEligibleParent(String normalizedEmail) {
+        if (userRepository == null || normalizedEmail == null || normalizedEmail.trim().isEmpty()) {
+            throw new MailException(ERR_PARENT_INELIGIBLE);
+        }
+        String cleanEmail = normalizedEmail.trim().toLowerCase(java.util.Locale.ROOT);
         java.util.List<User> matchedUsers = new java.util.ArrayList<>();
-        java.util.List<User> mailOwners = userRepository.findAllByMailAccountEmailIgnoreCase(normalizedEmail);
+        java.util.List<User> mailOwners = userRepository.findAllByMailAccountEmailIgnoreCase(cleanEmail);
         if (mailOwners != null) {
             matchedUsers.addAll(mailOwners);
         }
-        userRepository.findFirstByEmailIgnoreCase(normalizedEmail).ifPresent(directUser -> {
+        userRepository.findFirstByEmailIgnoreCase(cleanEmail).ifPresent(directUser -> {
             boolean alreadyIncluded = matchedUsers.stream()
                     .anyMatch(u -> u != null && u.getId() != null && u.getId().equals(directUser.getId()));
             if (!alreadyIncluded) {
@@ -213,23 +279,42 @@ public class AuthService {
             }
         });
 
-        if (matchedUsers.isEmpty()) {
-            return;
+        boolean hasInactiveMailbox = false;
+        if (mailAccountRepository != null) {
+            java.util.List<MailAccount> mailboxes = new java.util.ArrayList<>();
+            mailAccountRepository.findByEmail(cleanEmail).ifPresent(mailboxes::add);
+            java.util.List<MailAccount> ignoreCaseBoxes = mailAccountRepository.findAllByEmailIgnoreCase(cleanEmail);
+            if (ignoreCaseBoxes != null) {
+                for (MailAccount box : ignoreCaseBoxes) {
+                    if (box != null && mailboxes.stream().noneMatch(m -> java.util.Objects.equals(m.getId(), box.getId()))) {
+                        mailboxes.add(box);
+                    }
+                }
+            }
+            if (!mailboxes.isEmpty()) {
+                boolean anyActiveBox = mailboxes.stream().anyMatch(box -> !Boolean.FALSE.equals(box.getActive()));
+                if (!anyActiveBox) {
+                    hasInactiveMailbox = true;
+                }
+                for (MailAccount box : mailboxes) {
+                    if (box != null && box.getUserId() != null) {
+                        userRepository.findById(box.getUserId()).ifPresent(boxOwner -> {
+                            boolean alreadyIncluded = matchedUsers.stream()
+                                    .anyMatch(u -> u != null && u.getId() != null && u.getId().equals(boxOwner.getId()));
+                            if (!alreadyIncluded) {
+                                matchedUsers.add(boxOwner);
+                            }
+                        });
+                    }
+                }
+            }
         }
 
-        boolean hasEligibleParent = matchedUsers.stream().anyMatch(u ->
-                u != null && Boolean.TRUE.equals(u.getActive())
-                        && u.getAccountType() != com.btctech.mailapp.entity.AccountType.CHILD);
-        if (hasEligibleParent) {
-            return;
+        if (hasInactiveMailbox && matchedUsers.stream().allMatch(u -> u == null || u.getAccountType() == com.btctech.mailapp.entity.AccountType.PUBLIC)) {
+            throw new MailException(ERR_PARENT_INELIGIBLE);
         }
 
-        boolean hasChildMatch = matchedUsers.stream()
-                .anyMatch(u -> u != null && u.getAccountType() == com.btctech.mailapp.entity.AccountType.CHILD);
-        if (hasChildMatch) {
-            throw new MailException("A child account cannot be used as a parent email address.");
-        }
-        throw new MailException("The entered parent account is inactive and cannot approve child registration.");
+        return resolveEligiblePersonalParent(matchedUsers);
     }
 
     private void sendParentOtpEmail(String toAddress, String otp, String parentName) {
@@ -243,7 +328,7 @@ public class AuthService {
         String body = greeting
                 + "Your verification code is: " + otp
                 + "\nUse this code to verify your contact details and approve your child's BNX Mail account registration.\nThis code will expire in 15 minutes.";
-        String failureMessage = "Failed to send verification email to parent. Please try again later.";
+        String failureMessage = ERR_PARENT_OTP_DELIVERY;
 
         if (b2AuthRecoveryDeliveryService != null
                 && (b2AuthRecoveryDeliveryService.hasDedicatedSmtpConfig() || isSmtpConfigMissing())) {
@@ -258,17 +343,45 @@ public class AuthService {
             message.setSubject(subject);
             message.setText(body);
             javaMailSender.send(message);
-            log.info("Sent parent OTP verification email to masked recipient: {}", maskEmail(recipient));
+            log.info("Sent parent OTP verification email via primary JavaMailSender to masked recipient: {}",
+                    maskEmail(recipient));
         } catch (Exception e) {
-            log.warn("Primary JavaMailSender failed for parent verification email to {}: {}",
-                    maskEmail(recipient), e.getMessage());
+            log.warn("Primary JavaMailSender failed for parent verification email (host={}, from={}) to {}: {}",
+                    smtpHost, maskEmail(fromAddress), maskEmail(recipient), describeMailErrorChain(e));
             if (b2AuthRecoveryDeliveryService != null) {
                 b2AuthRecoveryDeliveryService.sendCustomOtpEmail(recipient, subject, body, fromAddress, failureMessage);
                 return;
             }
-            log.error("Failed to send parent verification email: {}", e.getMessage());
-            throw new MailException(failureMessage);
+            log.error("Failed to send parent verification email to {}: {}",
+                    maskEmail(recipient), describeMailErrorChain(e));
+            throw new MailException(failureMessage, "EMAIL_DELIVERY_UNAVAILABLE",
+                    org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE);
         }
+    }
+
+    private String describeMailErrorChain(Throwable throwable) {
+        if (throwable == null) {
+            return "unknown error";
+        }
+        StringBuilder sb = new StringBuilder();
+        Throwable current = throwable;
+        int depth = 0;
+        while (current != null && depth < 5) {
+            if (depth > 0) {
+                sb.append(" <- ");
+            }
+            sb.append(current.getClass().getSimpleName());
+            if (current.getMessage() != null && !current.getMessage().isBlank()) {
+                sb.append(": ").append(current.getMessage());
+            }
+            if (current instanceof jakarta.mail.MessagingException me && me.getNextException() != null) {
+                current = me.getNextException();
+            } else {
+                current = current.getCause();
+            }
+            depth++;
+        }
+        return sb.toString();
     }
 
     public boolean verifyParentOtp(String parentEmail, String otp) {
@@ -276,6 +389,8 @@ public class AuthService {
             throw new MailException("Parent email and OTP are required");
         }
         String key = parentEmail.trim().toLowerCase(java.util.Locale.ROOT);
+        User eligibleParent = validateAndResolveEligibleParent(key);
+
         String cleanOtp = otp.trim();
         ParentOtpData data = parentOtpCache.get(key);
         if (data == null) {
@@ -294,7 +409,34 @@ public class AuthService {
             throw new MailException("Invalid OTP code");
         }
         parentOtpCache.remove(key);
+        verifiedParentConsentCache.put(key, new VerifiedParentConsent(eligibleParent.getId(), 30));
         return true;
+    }
+
+    public void assertVerifiedParentConsentForChildRegistration(String parentEmail) {
+        if (parentEmail == null || parentEmail.trim().isEmpty()) {
+            throw new MailException("Verified parent email is required to create a Child Account.");
+        }
+        String key = parentEmail.trim().toLowerCase(java.util.Locale.ROOT);
+        VerifiedParentConsent consent = verifiedParentConsentCache.get(key);
+        if (consent == null) {
+            throw new MailException("Please verify your parent email with OTP before creating a Child Account.");
+        }
+        if (consent.isExpired()) {
+            verifiedParentConsentCache.remove(key);
+            throw new MailException("Parent email verification has expired. Please request and verify a new OTP.");
+        }
+        User eligibleParent = validateAndResolveEligibleParent(key);
+        if (consent.parentUserId != null && !consent.parentUserId.equals(eligibleParent.getId())) {
+            throw new MailException("Verified parent account does not match the submitted parent email.");
+        }
+    }
+
+    public void consumeVerifiedParentConsent(String parentEmail) {
+        if (parentEmail == null || parentEmail.trim().isEmpty()) {
+            return;
+        }
+        verifiedParentConsentCache.remove(parentEmail.trim().toLowerCase(java.util.Locale.ROOT));
     }
 
     private void sendSmsViaMsg91(String cleanMobile, String otp) {

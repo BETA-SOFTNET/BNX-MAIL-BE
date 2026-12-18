@@ -31,15 +31,16 @@ public class GlobalExceptionHandler {
     }
 
     /**
-     * Handle MailException -> 400 Bad Request
+     * Handle MailException -> mapped HttpStatus (default 400 Bad Request, or 503 for mail delivery unavailability)
      */
     @ExceptionHandler(MailException.class)
     public ResponseEntity<ApiResponse<Object>> handleMailException(MailException ex) {
-        log.warn("MailException: {}", ex.getMessage());
+        log.warn("MailException ({}): {}", ex.getHttpStatus(), ex.getMessage());
         ApiResponse<Object> body = ex.getErrorCode() != null
                 ? ApiResponse.error(ex.getMessage(), ex.getErrorCode())
                 : ApiResponse.error(ex.getMessage());
-        return ResponseEntity.status(HttpStatus.BAD_REQUEST).body(body);
+        HttpStatus status = ex.getHttpStatus() != null ? ex.getHttpStatus() : HttpStatus.BAD_REQUEST;
+        return ResponseEntity.status(status).body(body);
     }
 
     /**

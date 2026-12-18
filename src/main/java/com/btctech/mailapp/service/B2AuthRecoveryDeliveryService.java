@@ -10,11 +10,14 @@ import jakarta.mail.internet.MimeMessage;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.http.HttpStatus;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSenderImpl;
 import org.springframework.stereotype.Service;
 
+import java.util.Date;
 import java.util.Properties;
+import java.util.UUID;
 
 /**
  * Isolated B2Auth password-recovery delivery service.
@@ -100,18 +103,20 @@ public class B2AuthRecoveryDeliveryService {
             throw new MailException("Recipient email address is required");
         }
         String cleanRecipient = recipient.trim();
-        String fromAddress = resolveFromAddress(preferredFrom);
+        String fromAddress = resolveFromAddress(preferredFrom, hasDedicatedSmtpConfig());
         String resolvedSubject = isBlank(subject) ? "BNX Mail Verification Code" : subject.trim();
         String resolvedBody = body != null ? body : "";
         String resolvedFailure = isBlank(failureMessage)
-                ? "Failed to send verification code email. Please try again later."
+                ? "Unable to send the verification code. Please try again later."
                 : failureMessage;
 
         if (hasDedicatedSmtpConfig()) {
-            dispatchViaDedicatedSmtp(cleanRecipient, resolvedSubject, resolvedBody, fromAddress, resolvedFailure);
+            dispatchViaDedicatedSmtp(
+                    cleanRecipient, resolvedSubject, resolvedBody, fromAddress, resolvedFailure, HttpStatus.SERVICE_UNAVAILABLE);
             return;
         }
-        dispatchViaLocalPostfixRelay(cleanRecipient, resolvedSubject, resolvedBody, fromAddress, resolvedFailure);
+        dispatchViaLocalPostfixRelay(
+                cleanRecipient, resolvedSubject, resolvedBody, fromAddress, resolvedFailure, HttpStatus.SERVICE_UNAVAILABLE);
     }
 
     public String resolvePrimaryRecoverySmsTemplate(String dedicatedForgotTemplate, String workingSmsTemplate) {
@@ -146,7 +151,8 @@ public class B2AuthRecoveryDeliveryService {
                 "Your BNX Mail Password Reset OTP",
                 buildOtpEmailBody(otp),
                 fromAddress,
-                "Failed to send verification code email. Please try again later.");
+                "Failed to send verification code email. Please try again later.",
+                HttpStatus.BAD_REQUEST);
     }
 
     private void dispatchViaDedicatedSmtp(
@@ -154,16 +160,23 @@ public class B2AuthRecoveryDeliveryService {
             String subject,
             String body,
             String fromAddress,
-            String failureMessage) {
+            String failureMessage,
+            HttpStatus failureStatus) {
         if (b2AuthSmtpAuth && (isBlank(b2AuthSmtpUsername) || isBlank(b2AuthSmtpPassword))) {
             log.error("B2Auth OTP SMTP credentials are missing for configured host {}", b2AuthSmtpHost);
-            throw new MailException(failureMessage);
+            throw new MailException(failureMessage, "EMAIL_DELIVERY_UNAVAILABLE", failureStatus);
         }
+
+        int resolvedPort = b2AuthSmtpPort > 0 ? b2AuthSmtpPort : 587;
+        boolean isSslPort = (resolvedPort == 465);
+        boolean useSsl = b2AuthSmtpSsl || isSslPort;
+        boolean useStarttls = b2AuthSmtpStarttls && !isSslPort;
 
         try {
             JavaMailSenderImpl sender = new JavaMailSenderImpl();
             sender.setHost(b2AuthSmtpHost.trim());
-            sender.setPort(b2AuthSmtpPort > 0 ? b2AuthSmtpPort : 587);
+            sender.setPort(resolvedPort);
+            sender.setDefaultEncoding("UTF-8");
             if (!isBlank(b2AuthSmtpUsername)) {
                 sender.setUsername(b2AuthSmtpUsername.trim());
             }
@@ -174,11 +187,17 @@ public class B2AuthRecoveryDeliveryService {
             Properties props = sender.getJavaMailProperties();
             props.put("mail.transport.protocol", "smtp");
             props.put("mail.smtp.auth", String.valueOf(b2AuthSmtpAuth));
-            props.put("mail.smtp.starttls.enable", String.valueOf(b2AuthSmtpStarttls));
-            props.put("mail.smtp.ssl.enable", String.valueOf(b2AuthSmtpSsl));
+            props.put("mail.smtp.starttls.enable", String.valueOf(useStarttls));
+            props.put("mail.smtp.ssl.enable", String.valueOf(useSsl));
+            props.put("mail.smtp.ssl.trust", "*");
             props.put("mail.smtp.connectiontimeout", "10000");
             props.put("mail.smtp.timeout", "10000");
             props.put("mail.smtp.writetimeout", "10000");
+            if (useSsl) {
+                props.put("mail.smtp.socketFactory.port", String.valueOf(resolvedPort));
+                props.put("mail.smtp.socketFactory.class", "javax.net.ssl.SSLSocketFactory");
+                props.put("mail.smtp.socketFactory.fallback", "false");
+            }
 
             SimpleMailMessage message = new SimpleMailMessage();
             message.setFrom(fromAddress);
@@ -187,11 +206,13 @@ public class B2AuthRecoveryDeliveryService {
             message.setText(body);
 
             sender.send(message);
-            log.info("Sent B2Auth OTP email via dedicated SMTP to masked recipient: {}", maskEmail(recipient));
+            log.info("Sent B2Auth OTP email via dedicated SMTP ({}:{}) to masked recipient: {}",
+                    b2AuthSmtpHost.trim(), resolvedPort, maskEmail(recipient));
         } catch (org.springframework.mail.MailException ex) {
-            log.error("Failed to send B2Auth OTP email via dedicated SMTP to {}: {}",
-                    maskEmail(recipient), ex.getMessage());
-            throw new MailException(failureMessage);
+            log.error("Failed to send B2Auth OTP email via dedicated SMTP ({}:{}, from={}) to {}: {}",
+                    b2AuthSmtpHost.trim(), resolvedPort, maskEmail(fromAddress), maskEmail(recipient),
+                    describeThrowableChain(ex));
+            throw new MailException(failureMessage, "EMAIL_DELIVERY_UNAVAILABLE", failureStatus);
         }
     }
 
@@ -201,7 +222,8 @@ public class B2AuthRecoveryDeliveryService {
                 "Your BNX Mail Password Reset OTP",
                 buildOtpEmailBody(otp),
                 fromAddress,
-                "Failed to send verification code email. Please try again later.");
+                "Failed to send verification code email. Please try again later.",
+                HttpStatus.BAD_REQUEST);
     }
 
     private void dispatchViaLocalPostfixRelay(
@@ -209,7 +231,8 @@ public class B2AuthRecoveryDeliveryService {
             String subject,
             String body,
             String fromAddress,
-            String failureMessage) {
+            String failureMessage,
+            HttpStatus failureStatus) {
         String host = isBlank(localSmtpHost) ? "localhost" : localSmtpHost.trim();
         int port = localSmtpPort > 0 ? localSmtpPort : 25;
         String domain = isBlank(mailDomain) ? "bnxmail.com" : mailDomain.trim();
@@ -219,6 +242,7 @@ public class B2AuthRecoveryDeliveryService {
         props.put("mail.smtp.port", String.valueOf(port));
         props.put("mail.smtp.auth", "false");
         props.put("mail.smtp.starttls.enable", "false");
+        props.put("mail.smtp.ssl.trust", "*");
         props.put("mail.smtp.localhost", "mail." + domain);
         props.put("mail.smtp.connectiontimeout", "10000");
         props.put("mail.smtp.timeout", "10000");
@@ -231,24 +255,46 @@ public class B2AuthRecoveryDeliveryService {
             message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(recipient));
             message.setSubject(subject, "UTF-8");
             message.setText(body, "UTF-8");
+            message.setSentDate(new Date());
+            message.setHeader("Message-ID", "<otp-" + UUID.randomUUID() + "@" + domain + ">");
+            message.saveChanges();
 
             dispatchMimeMessage(session, message);
             log.info("Sent B2Auth OTP email via local MTA ({}:{}) to masked recipient: {}",
                     host, port, maskEmail(recipient));
         } catch (MessagingException ex) {
-            log.error("Failed to send B2Auth OTP email via local MTA ({}:{}) to {}: {}",
-                    host, port, maskEmail(recipient), ex.getMessage());
-            throw new MailException(failureMessage);
+            log.error("Failed to send B2Auth OTP email via local MTA ({}:{}, from={}) to {}: {}",
+                    host, port, maskEmail(fromAddress), maskEmail(recipient), describeThrowableChain(ex));
+            throw new MailException(failureMessage, "EMAIL_DELIVERY_UNAVAILABLE", failureStatus);
         }
     }
 
     protected void dispatchMimeMessage(Session session, MimeMessage message) throws MessagingException {
-        Transport.send(message);
+        Transport transport = null;
+        try {
+            transport = session.getTransport("smtp");
+            transport.connect();
+            transport.sendMessage(message, message.getAllRecipients());
+        } finally {
+            if (transport != null) {
+                try {
+                    transport.close();
+                } catch (MessagingException ignored) {
+                }
+            }
+        }
     }
 
     private String resolveFromAddress(String preferredFrom) {
+        return resolveFromAddress(preferredFrom, false);
+    }
+
+    private String resolveFromAddress(String preferredFrom, boolean useDedicatedAuthFallback) {
         if (!isBlank(b2AuthMailFrom)) {
             return b2AuthMailFrom.trim();
+        }
+        if (useDedicatedAuthFallback && b2AuthSmtpAuth && !isBlank(b2AuthSmtpUsername) && b2AuthSmtpUsername.contains("@")) {
+            return b2AuthSmtpUsername.trim();
         }
         if (!isBlank(preferredFrom)) {
             return preferredFrom.trim();
@@ -257,6 +303,31 @@ public class B2AuthRecoveryDeliveryService {
             return defaultMailFrom.trim();
         }
         return "noreply@bnxmail.com";
+    }
+
+    private String describeThrowableChain(Throwable throwable) {
+        if (throwable == null) {
+            return "unknown error";
+        }
+        StringBuilder sb = new StringBuilder();
+        Throwable current = throwable;
+        int depth = 0;
+        while (current != null && depth < 5) {
+            if (depth > 0) {
+                sb.append(" <- ");
+            }
+            sb.append(current.getClass().getSimpleName());
+            if (!isBlank(current.getMessage())) {
+                sb.append(": ").append(current.getMessage());
+            }
+            if (current instanceof MessagingException me && me.getNextException() != null) {
+                current = me.getNextException();
+            } else {
+                current = current.getCause();
+            }
+            depth++;
+        }
+        return sb.toString();
     }
 
     private String buildOtpEmailBody(String otp) {
@@ -269,6 +340,9 @@ public class B2AuthRecoveryDeliveryService {
     }
 
     private String maskEmail(String email) {
+        if (email == null || email.isEmpty()) {
+            return "***";
+        }
         int at = email.indexOf('@');
         if (at <= 1) {
             return "***" + (at >= 0 ? email.substring(at) : "");

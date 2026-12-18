@@ -1,9 +1,12 @@
 package com.btctech.mailapp.service;
 
 import com.btctech.mailapp.config.JwtUtil;
+import com.btctech.mailapp.dto.ApiResponse;
 import com.btctech.mailapp.dto.RegisterRequest;
 import com.btctech.mailapp.entity.AccountType;
+import com.btctech.mailapp.entity.MailAccount;
 import com.btctech.mailapp.entity.User;
+import com.btctech.mailapp.exception.GlobalExceptionHandler;
 import com.btctech.mailapp.exception.MailException;
 import com.btctech.mailapp.repository.*;
 import com.btctech.mailapp.strategy.PersonalRegistrationStrategy;
@@ -14,6 +17,8 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.DisplayName;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.http.HttpStatus;
+import org.springframework.http.ResponseEntity;
 import org.springframework.mail.MailSendException;
 import org.springframework.mail.SimpleMailMessage;
 import org.springframework.mail.javamail.JavaMailSender;
@@ -37,17 +42,23 @@ class ParentOtpServiceTest {
 
     private AuthService authService;
     private UserRepository userRepository;
+    private MailAccountRepository mailAccountRepository;
     private JavaMailSender javaMailSender;
 
     @BeforeEach
     void setUp() {
         userRepository = mock(UserRepository.class);
+        mailAccountRepository = mock(MailAccountRepository.class);
         javaMailSender = mock(JavaMailSender.class);
 
         when(userRepository.findAllByMailAccountEmailIgnoreCase(anyString()))
                 .thenReturn(Collections.emptyList());
         when(userRepository.findFirstByEmailIgnoreCase(anyString()))
                 .thenReturn(Optional.empty());
+        when(mailAccountRepository.findByEmail(anyString()))
+                .thenReturn(Optional.empty());
+        when(mailAccountRepository.findAllByEmailIgnoreCase(anyString()))
+                .thenReturn(Collections.emptyList());
 
         authService = new AuthService(
                 mock(RefreshTokenRepository.class),
@@ -57,7 +68,7 @@ class ParentOtpServiceTest {
                 mock(SessionService.class),
                 mock(UserService.class),
                 userRepository,
-                mock(MailAccountRepository.class),
+                mailAccountRepository,
                 mock(PasswordResetTokenRepository.class),
                 javaMailSender,
                 mock(BusinessProfileRepository.class),
@@ -67,16 +78,28 @@ class ParentOtpServiceTest {
         ReflectionTestUtils.setField(authService, "mailFrom", "noreply@bnxmail.com");
     }
 
+    private User personalUser(Long id, String email, boolean active, Boolean isPrimary) {
+        User u = new User();
+        u.setId(id);
+        u.setEmail(email);
+        u.setUsername(email.contains("@") ? email.substring(0, email.indexOf('@')) : email);
+        u.setAccountType(AccountType.PUBLIC);
+        u.setActive(active);
+        u.setIsPrimary(isPrimary);
+        u.setIsSubId(false);
+        return u;
+    }
+
     @Test
-    @DisplayName("Parent OTP sends via local Postfix relay when global SMTP is missing and targets exact entered parent email")
-    void testSendParentOtpUsesLocalPostfixRelayWhenSmtpMissing() throws Exception {
-        User personalParent = new User();
-        personalParent.setId(10L);
-        personalParent.setEmail("other.parent@bnxmail.com");
-        personalParent.setAccountType(AccountType.PUBLIC);
-        personalParent.setActive(true);
+    @DisplayName("Active PUBLIC accounts (with isPrimary true or false) send OTP via Postfix fallback and verify strictly by parent email")
+    void testSendAndVerifyParentOtpForPersonalPrimaryAndNonPrimaryAccounts() throws Exception {
+        User nonPrimaryPersonal = personalUser(10L, "other.parent@bnxmail.com", true, false);
         when(userRepository.findAllByMailAccountEmailIgnoreCase("other.parent@bnxmail.com"))
-                .thenReturn(List.of(personalParent));
+                .thenReturn(List.of(nonPrimaryPersonal));
+
+        User primaryPersonal = personalUser(11L, "primary.parent@bnxmail.com", true, true);
+        when(userRepository.findFirstByEmailIgnoreCase("primary.parent@bnxmail.com"))
+                .thenReturn(Optional.of(primaryPersonal));
 
         List<MimeMessage> dispatched = new ArrayList<>();
         B2AuthRecoveryDeliveryService deliveryService = new B2AuthRecoveryDeliveryService() {
@@ -95,32 +118,46 @@ class ParentOtpServiceTest {
         ReflectionTestUtils.setField(authService, "b2AuthRecoveryDeliveryService", deliveryService);
 
         authService.sendParentOtp("  Other.Parent@BNXMAIL.COM ", "Ravi Kumar", "+919876543210");
+        authService.sendParentOtp("Primary.Parent@BNXMAIL.COM", "Meera Devi", "9876543211");
 
-        assertEquals(1, dispatched.size());
-        MimeMessage sent = dispatched.get(0);
-        assertEquals("other.parent@bnxmail.com", sent.getRecipients(Message.RecipientType.TO)[0].toString());
-        assertEquals("BNX Mail Parent Consent Verification", sent.getSubject());
-        String body = (String) sent.getContent();
-        assertTrue(body.contains("Hello Ravi Kumar,"));
-        String otp = extractOtp(body);
+        assertEquals(2, dispatched.size());
+        assertEquals("other.parent@bnxmail.com", dispatched.get(0).getRecipients(Message.RecipientType.TO)[0].toString());
+        assertEquals("primary.parent@bnxmail.com", dispatched.get(1).getRecipients(Message.RecipientType.TO)[0].toString());
+        String body0 = (String) dispatched.get(0).getContent();
+        assertTrue(body0.contains("Hello Ravi Kumar,"));
+        String otp0 = extractOtp(body0);
+        String otp1 = extractOtp((String) dispatched.get(1).getContent());
 
-        assertTrue(authService.verifyParentOtp("OTHER.PARENT@bnxmail.com", " " + otp + " "));
+        // Incorrect OTP is rejected without granting verified consent
+        assertThrows(MailException.class, () -> authService.verifyParentOtp("other.parent@bnxmail.com", "000000"));
+        assertThrows(MailException.class,
+                () -> authService.assertVerifiedParentConsentForChildRegistration("other.parent@bnxmail.com"));
+
+        // Valid OTP verifies strictly for that parent email
+        assertTrue(authService.verifyParentOtp("OTHER.PARENT@bnxmail.com", " " + otp0 + " "));
+        assertTrue(authService.verifyParentOtp("primary.parent@bnxmail.com", otp1));
         verifyNoInteractions(javaMailSender);
 
-        // Single-use OTP should not verify a second time
-        assertThrows(MailException.class, () -> authService.verifyParentOtp("other.parent@bnxmail.com", otp));
+        assertDoesNotThrow(() -> authService.assertVerifiedParentConsentForChildRegistration("other.parent@bnxmail.com"));
+        // Mismatched email does not inherit another parent's verification
+        assertThrows(MailException.class,
+                () -> authService.assertVerifiedParentConsentForChildRegistration("someone.else@bnxmail.com"));
+
+        // Single-use OTP cannot verify twice
+        assertThrows(MailException.class, () -> authService.verifyParentOtp("other.parent@bnxmail.com", otp0));
+
+        // Consuming verified consent prevents replay
+        authService.consumeVerifiedParentConsent("other.parent@bnxmail.com");
+        assertThrows(MailException.class,
+                () -> authService.assertVerifiedParentConsentForChildRegistration("other.parent@bnxmail.com"));
     }
 
     @Test
-    @DisplayName("Parent OTP falls back to B2AuthRecoveryDeliveryService when primary JavaMailSender fails for external or business parent")
-    void testSendParentOtpFallsBackWhenJavaMailSenderFails() throws Exception {
-        User businessParent = new User();
-        businessParent.setId(22L);
-        businessParent.setEmail("owner@acmecorp.com");
-        businessParent.setAccountType(AccountType.BUSINESS);
-        businessParent.setActive(true);
-        when(userRepository.findFirstByEmailIgnoreCase("owner@acmecorp.com"))
-                .thenReturn(Optional.of(businessParent));
+    @DisplayName("Primary JavaMailSender falls back to local relay for eligible Personal account and returns 503 when all transports fail")
+    void testSendParentOtpFallbackAnd503OnFailure() throws Exception {
+        User personalParent = personalUser(22L, "eligible.personal@bnxmail.com", true, false);
+        when(userRepository.findFirstByEmailIgnoreCase("eligible.personal@bnxmail.com"))
+                .thenReturn(Optional.of(personalParent));
 
         doThrow(new MailSendException("554 Relay access denied")).when(javaMailSender).send(any(SimpleMailMessage.class));
 
@@ -142,46 +179,55 @@ class ParentOtpServiceTest {
         ReflectionTestUtils.setField(authService, "smtpPassword", "pass");
         ReflectionTestUtils.setField(authService, "b2AuthRecoveryDeliveryService", deliveryService);
 
-        authService.sendParentOtp("owner@acmecorp.com", "Acme Owner", "9876543210");
+        authService.sendParentOtp("eligible.personal@bnxmail.com", "Alex Roy", "9876543210");
 
         assertEquals(1, fallbackDispatched.size());
-        assertEquals("owner@acmecorp.com",
+        assertEquals("eligible.personal@bnxmail.com",
                 fallbackDispatched.get(0).getRecipients(Message.RecipientType.TO)[0].toString());
         String otp = extractOtp((String) fallbackDispatched.get(0).getContent());
-        assertTrue(authService.verifyParentOtp("owner@acmecorp.com", otp));
-    }
+        assertTrue(authService.verifyParentOtp("eligible.personal@bnxmail.com", otp));
 
-    @Test
-    @DisplayName("Supports external parent emails and enforces 60s cooldown only after successful send")
-    void testExternalParentEmailAndCooldownBehavior() {
-        ReflectionTestUtils.setField(authService, "smtpHost", "smtp.example.com");
-        ReflectionTestUtils.setField(authService, "smtpAuth", true);
-        ReflectionTestUtils.setField(authService, "smtpUsername", "user");
-        ReflectionTestUtils.setField(authService, "smtpPassword", "pass");
+        // Now test complete SMTP outage -> HTTP 503 SERVICE_UNAVAILABLE and no cooldown lock
+        User anotherPersonal = personalUser(23L, "retry.personal@bnxmail.com", true, true);
+        when(userRepository.findFirstByEmailIgnoreCase("retry.personal@bnxmail.com"))
+                .thenReturn(Optional.of(anotherPersonal));
+        ReflectionTestUtils.setField(authService, "b2AuthRecoveryDeliveryService", null);
 
-        // First attempt fails at transport level -> should throw exact message and NOT trigger cooldown
-        doThrow(new MailSendException("Temporary failure")).when(javaMailSender).send(any(SimpleMailMessage.class));
         MailException failedSend = assertThrows(MailException.class,
-                () -> authService.sendParentOtp("external.parent@gmail.com"));
-        assertEquals("Failed to send verification email to parent. Please try again later.", failedSend.getMessage());
+                () -> authService.sendParentOtp("retry.personal@bnxmail.com"));
+        assertEquals(AuthService.ERR_PARENT_OTP_DELIVERY, failedSend.getMessage());
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, failedSend.getHttpStatus());
 
-        // Immediate retry should succeed cleanly instead of hitting false cooldown
+        GlobalExceptionHandler advice = new GlobalExceptionHandler();
+        ResponseEntity<ApiResponse<Object>> httpResponse = advice.handleMailException(failedSend);
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, httpResponse.getStatusCode());
+        assertEquals(AuthService.ERR_PARENT_OTP_DELIVERY, httpResponse.getBody().getMessage());
+
+        // Subsequent working send succeeds cleanly and enforces 60s cooldown
         doNothing().when(javaMailSender).send(any(SimpleMailMessage.class));
-        assertDoesNotThrow(() -> authService.sendParentOtp("external.parent@gmail.com"));
+        assertDoesNotThrow(() -> authService.sendParentOtp("retry.personal@bnxmail.com"));
 
-        ArgumentCaptor<SimpleMailMessage> captor = ArgumentCaptor.forClass(SimpleMailMessage.class);
-        verify(javaMailSender, times(2)).send(captor.capture());
-        assertEquals("external.parent@gmail.com", captor.getAllValues().get(1).getTo()[0]);
-
-        // Second consecutive request within 60s after success MUST hit cooldown
         MailException cooldownEx = assertThrows(MailException.class,
-                () -> authService.sendParentOtp("external.parent@gmail.com"));
+                () -> authService.sendParentOtp("retry.personal@bnxmail.com"));
         assertEquals(OtpRateLimitService.ERR_OTP_COOLDOWN, cooldownEx.getErrorCode());
     }
 
     @Test
-    @DisplayName("Rejects CHILD accounts, inactive accounts, and invalid emails before attempting mail delivery")
-    void testRejectsIneligibleAndInvalidParentEmails() {
+    @DisplayName("Rejects BUSINESS, CHILD, Sub-ID, inactive, unregistered/external, and invalid parent emails")
+    void testRejectsBusinessChildInactiveSubIdUnregisteredAndInvalidParentEmails() {
+        User businessParent = new User();
+        businessParent.setId(55L);
+        businessParent.setEmail("owner@acmecorp.com");
+        businessParent.setAccountType(AccountType.BUSINESS);
+        businessParent.setActive(true);
+        when(userRepository.findFirstByEmailIgnoreCase("owner@acmecorp.com"))
+                .thenReturn(Optional.of(businessParent));
+
+        MailException bizEx = assertThrows(MailException.class,
+                () -> authService.sendParentOtp("owner@acmecorp.com"));
+        assertEquals(AuthService.ERR_PARENT_BUSINESS_BLOCKED, bizEx.getMessage());
+        assertEquals(HttpStatus.BAD_REQUEST, bizEx.getHttpStatus());
+
         User childAccount = new User();
         childAccount.setId(99L);
         childAccount.setEmail("minor@bnxmail.com");
@@ -192,52 +238,95 @@ class ParentOtpServiceTest {
 
         MailException childEx = assertThrows(MailException.class,
                 () -> authService.sendParentOtp("minor@bnxmail.com"));
-        assertTrue(childEx.getMessage().contains("child account cannot be used"));
+        assertEquals(AuthService.ERR_PARENT_CHILD_BLOCKED, childEx.getMessage());
 
-        User inactiveAccount = new User();
-        inactiveAccount.setId(100L);
-        inactiveAccount.setEmail("inactive@bnxmail.com");
-        inactiveAccount.setAccountType(AccountType.PUBLIC);
-        inactiveAccount.setActive(false);
+        User subIdAccount = personalUser(98L, "sub.user@bnxmail.com", true, false);
+        subIdAccount.setIsSubId(true);
+        when(userRepository.findFirstByEmailIgnoreCase("sub.user@bnxmail.com"))
+                .thenReturn(Optional.of(subIdAccount));
+
+        MailException subIdEx = assertThrows(MailException.class,
+                () -> authService.sendParentOtp("sub.user@bnxmail.com"));
+        assertEquals(AuthService.ERR_PARENT_INELIGIBLE, subIdEx.getMessage());
+
+        User inactiveAccount = personalUser(100L, "inactive@bnxmail.com", false, false);
         when(userRepository.findFirstByEmailIgnoreCase("inactive@bnxmail.com"))
                 .thenReturn(Optional.of(inactiveAccount));
 
         MailException inactiveEx = assertThrows(MailException.class,
                 () -> authService.sendParentOtp("inactive@bnxmail.com"));
-        assertTrue(inactiveEx.getMessage().contains("inactive"));
+        assertEquals(AuthService.ERR_PARENT_INELIGIBLE, inactiveEx.getMessage());
+
+        MailAccount disabledMailbox = new MailAccount();
+        disabledMailbox.setId(300L);
+        disabledMailbox.setUserId(101L);
+        disabledMailbox.setEmail("disabled.box@bnxmail.com");
+        disabledMailbox.setActive(false);
+        User ownerWithDisabledBox = personalUser(101L, "disabled.box@bnxmail.com", true, false);
+        when(mailAccountRepository.findByEmail("disabled.box@bnxmail.com"))
+                .thenReturn(Optional.of(disabledMailbox));
+        when(userRepository.findById(101L)).thenReturn(Optional.of(ownerWithDisabledBox));
+        assertThrows(MailException.class, () -> authService.sendParentOtp("disabled.box@bnxmail.com"));
+
+        // Unregistered or external email must be blocked cleanly
+        assertThrows(MailException.class, () -> authService.sendParentOtp("external.parent@gmail.com"));
 
         assertThrows(MailException.class, () -> authService.sendParentOtp("not-an-email"));
         verifyNoInteractions(javaMailSender);
     }
 
     @Test
-    @DisplayName("PersonalRegistrationStrategy links eligible parent case-insensitively regardless of email source")
-    void testPersonalRegistrationLinksEligibleParentCaseInsensitively() {
+    @DisplayName("PersonalRegistrationStrategy allows active PUBLIC parent and blocks Business, Child, Inactive, and Unregistered parents")
+    void testPersonalRegistrationEnforcesPersonalParentEligibility() {
         PasswordEncoder passwordEncoder = mock(PasswordEncoder.class);
         when(passwordEncoder.encode("Secret@123")).thenReturn("hashed");
         when(userRepository.save(any(User.class))).thenAnswer(inv -> inv.getArgument(0));
 
-        User businessParent = new User();
-        businessParent.setId(55L);
-        businessParent.setEmail("parent.biz@company.com");
-        businessParent.setAccountType(AccountType.BUSINESS);
-        businessParent.setActive(true);
-        when(userRepository.findAllByMailAccountEmailIgnoreCase("parent.biz@company.com"))
+        User personalParent = personalUser(56L, "parent.personal@bnxmail.com", true, false);
+        when(userRepository.findAllByMailAccountEmailIgnoreCase("parent.personal@bnxmail.com"))
                 .thenReturn(Collections.emptyList());
-        when(userRepository.findFirstByEmailIgnoreCase("parent.biz@company.com"))
-                .thenReturn(Optional.of(businessParent));
+        when(userRepository.findFirstByEmailIgnoreCase("parent.personal@bnxmail.com"))
+                .thenReturn(Optional.of(personalParent));
 
         PersonalRegistrationStrategy strategy = new PersonalRegistrationStrategy(userRepository, passwordEncoder);
         RegisterRequest req = new RegisterRequest();
         req.setUsername("childuser123");
         req.setPassword("Secret@123");
         req.setDob(LocalDate.now().minusYears(12));
-        req.setParentEmail("  Parent.Biz@COMPANY.COM ");
+        req.setParentEmail("  Parent.Personal@BNXMAIL.COM ");
 
         User created = strategy.register(req);
         assertEquals(AccountType.CHILD, created.getAccountType());
         assertNotNull(created.getParent());
-        assertEquals(55L, created.getParent().getId());
+        assertEquals(56L, created.getParent().getId());
+
+        // Business parent blocked even during direct registration strategy invocation
+        User businessParent = new User();
+        businessParent.setId(55L);
+        businessParent.setEmail("parent.biz@company.com");
+        businessParent.setAccountType(AccountType.BUSINESS);
+        businessParent.setActive(true);
+        when(userRepository.findFirstByEmailIgnoreCase("parent.biz@company.com"))
+                .thenReturn(Optional.of(businessParent));
+
+        RegisterRequest bizParentChildReq = new RegisterRequest();
+        bizParentChildReq.setUsername("childuser456");
+        bizParentChildReq.setPassword("Secret@123");
+        bizParentChildReq.setDob(LocalDate.now().minusYears(12));
+        bizParentChildReq.setParentEmail("parent.biz@company.com");
+
+        MailException bizBlock = assertThrows(MailException.class, () -> strategy.register(bizParentChildReq));
+        assertEquals(AuthService.ERR_PARENT_BUSINESS_BLOCKED, bizBlock.getMessage());
+
+        // Missing or unregistered parent blocked
+        RegisterRequest noParentReq = new RegisterRequest();
+        noParentReq.setUsername("childuser789");
+        noParentReq.setPassword("Secret@123");
+        noParentReq.setDob(LocalDate.now().minusYears(12));
+        assertThrows(MailException.class, () -> strategy.register(noParentReq));
+
+        noParentReq.setParentEmail("unregistered@gmail.com");
+        assertThrows(MailException.class, () -> strategy.register(noParentReq));
     }
 
     private String extractOtp(String body) {

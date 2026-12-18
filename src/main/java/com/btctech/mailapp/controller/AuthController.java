@@ -154,8 +154,20 @@ public class AuthController {
             }
         }
 
+        boolean isChildSignup = "CHILD".equalsIgnoreCase(request.getMode())
+                || ("PERSONAL".equalsIgnoreCase(request.getMode())
+                        && request.getDob() != null
+                        && java.time.Period.between(request.getDob(), java.time.LocalDate.now()).getYears() < 18);
+        if (isChildSignup) {
+            authService.assertVerifiedParentConsentForChildRegistration(request.getParentEmail());
+        }
+
         // Create user
         User user = userService.createUser(request);
+
+        if (isChildSignup) {
+            authService.consumeVerifiedParentConsent(request.getParentEmail());
+        }
 
         // Generate temporary token (valid for email creation)
         String tempToken = jwtUtil.generateToken("temp_" + user.getUsername());

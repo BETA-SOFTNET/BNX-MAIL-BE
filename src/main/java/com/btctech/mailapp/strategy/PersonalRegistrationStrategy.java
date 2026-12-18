@@ -42,28 +42,25 @@ public class PersonalRegistrationStrategy implements RegistrationStrategy {
                 user.setAccountType(AccountType.CHILD);
                 user.setRole("CHILD_USER");
                 user.setApproved(true); // Frictionless MVP: Auto-approve for now
-                // Link to eligible non-child parent if email provided
-                if (request.getParentEmail() != null && !request.getParentEmail().trim().isEmpty()) {
-                    String normalizedParentEmail = request.getParentEmail().trim().toLowerCase(java.util.Locale.ROOT);
-                    java.util.List<User> mailOwners = userRepository.findAllByMailAccountEmailIgnoreCase(normalizedParentEmail);
-                    User eligibleParent = null;
-                    if (mailOwners != null) {
-                        eligibleParent = mailOwners.stream()
-                                .filter(u -> u != null && Boolean.TRUE.equals(u.getActive())
-                                        && u.getAccountType() != AccountType.CHILD)
-                                .findFirst()
-                                .orElse(null);
-                    }
-                    if (eligibleParent == null) {
-                        eligibleParent = userRepository.findFirstByEmailIgnoreCase(normalizedParentEmail)
-                                .filter(u -> Boolean.TRUE.equals(u.getActive())
-                                        && u.getAccountType() != AccountType.CHILD)
-                                .orElse(null);
-                    }
-                    if (eligibleParent != null) {
-                        user.setParent(eligibleParent);
-                    }
+                if (request.getParentEmail() == null || request.getParentEmail().trim().isEmpty()) {
+                    throw new com.btctech.mailapp.exception.MailException(
+                            "Verified parent email is required to create a Child Account.");
                 }
+                String normalizedParentEmail = request.getParentEmail().trim().toLowerCase(java.util.Locale.ROOT);
+                java.util.List<User> matchedParents = new java.util.ArrayList<>();
+                java.util.List<User> mailOwners = userRepository.findAllByMailAccountEmailIgnoreCase(normalizedParentEmail);
+                if (mailOwners != null) {
+                    matchedParents.addAll(mailOwners);
+                }
+                userRepository.findFirstByEmailIgnoreCase(normalizedParentEmail).ifPresent(directParent -> {
+                    boolean alreadyIncluded = matchedParents.stream()
+                            .anyMatch(u -> u != null && u.getId() != null && u.getId().equals(directParent.getId()));
+                    if (!alreadyIncluded) {
+                        matchedParents.add(directParent);
+                    }
+                });
+                User eligibleParent = com.btctech.mailapp.service.AuthService.resolveEligiblePersonalParent(matchedParents);
+                user.setParent(eligibleParent);
             } else {
                 user.setAccountType(AccountType.PUBLIC);
                 user.setRole("PUBLIC_USER");
