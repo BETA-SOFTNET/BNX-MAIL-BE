@@ -56,16 +56,16 @@ public class B2AuthRecoveryDeliveryService {
     @Value("${b2auth.mail.smtp.ssl.enable:${B2AUTH_SMTP_SSL:false}}")
     private boolean b2AuthSmtpSsl;
 
-    @Value("${mail.smtp.host:localhost}")
+    @Value("${mail.smtp.host:${MAIL_SMTP_HOST:localhost}}")
     private String localSmtpHost;
 
-    @Value("${mail.smtp.port:25}")
+    @Value("${mail.smtp.port:${MAIL_SMTP_PORT:25}}")
     private int localSmtpPort;
 
     @Value("${mail.domain:bnxmail.com}")
     private String mailDomain;
 
-    @Value("${spring.mail.from:${SPRING_MAIL_FROM:${mail.from:${MAIL_FROM:noreply@bnxmail.com}}}}")
+    @Value("${spring.mail.from:${SPRING_MAIL_FROM:${mail.from:${MAIL_FROM:${spring.mail.username:${SPRING_MAIL_USERNAME:noreply@bnxmail.com}}}}}}")
     private String defaultMailFrom;
 
     @Value("${b2auth.sms.forgotPasswordTemplateId:${B2AUTH_SMS_FORGOT_PASSWORD_TEMPLATE_ID:}}")
@@ -237,6 +237,51 @@ public class B2AuthRecoveryDeliveryService {
         int port = localSmtpPort > 0 ? localSmtpPort : 25;
         String domain = isBlank(mailDomain) ? "bnxmail.com" : mailDomain.trim();
 
+        try {
+            sendViaRelayHostAndSender(host, port, domain, recipient, subject, body, fromAddress);
+            log.info("Sent B2Auth OTP email via local MTA ({}:{}) to masked recipient: {}",
+                    host, port, maskEmail(recipient));
+        } catch (MessagingException primaryEx) {
+            MessagingException latestEx = primaryEx;
+            String effectiveHost = host;
+            // On Linux/Docker hosts where 'localhost' resolves to ::1 while Postfix binds 127.0.0.1
+            if ("localhost".equalsIgnoreCase(host) && isConnectFailure(primaryEx)) {
+                effectiveHost = "127.0.0.1";
+                try {
+                    sendViaRelayHostAndSender(effectiveHost, port, domain, recipient, subject, body, fromAddress);
+                    log.info("Sent B2Auth OTP email via IPv4 local MTA (127.0.0.1:{}) to masked recipient: {}",
+                            port, maskEmail(recipient));
+                    return;
+                } catch (MessagingException ipv4Ex) {
+                    latestEx = ipv4Ex;
+                }
+            }
+            // Retry once with provisioned admin@domain if Postfix rejects unlisted noreply sender
+            String fallbackAdminFrom = "admin@" + domain;
+            if (isSenderRejectedError(latestEx) && !fallbackAdminFrom.equalsIgnoreCase(fromAddress)) {
+                try {
+                    sendViaRelayHostAndSender(effectiveHost, port, domain, recipient, subject, body, fallbackAdminFrom);
+                    log.info("Sent B2Auth OTP email via local MTA ({}:{}) using fallback sender to masked recipient: {}",
+                            effectiveHost, port, maskEmail(recipient));
+                    return;
+                } catch (MessagingException senderFallbackEx) {
+                    latestEx = senderFallbackEx;
+                }
+            }
+            log.error("Failed to send B2Auth OTP email via local MTA ({}:{}, from={}) to {}: {}",
+                    effectiveHost, port, maskEmail(fromAddress), maskEmail(recipient), describeThrowableChain(latestEx));
+            throw new MailException(failureMessage, "EMAIL_DELIVERY_UNAVAILABLE", failureStatus);
+        }
+    }
+
+    private void sendViaRelayHostAndSender(
+            String host,
+            int port,
+            String domain,
+            String recipient,
+            String subject,
+            String body,
+            String fromAddress) throws MessagingException {
         Properties props = new Properties();
         props.put("mail.smtp.host", host);
         props.put("mail.smtp.port", String.valueOf(port));
@@ -248,25 +293,44 @@ public class B2AuthRecoveryDeliveryService {
         props.put("mail.smtp.timeout", "10000");
         props.put("mail.smtp.writetimeout", "10000");
 
-        try {
-            Session session = Session.getInstance(props);
-            MimeMessage message = new MimeMessage(session);
-            message.setFrom(new InternetAddress(fromAddress));
-            message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(recipient));
-            message.setSubject(subject, "UTF-8");
-            message.setText(body, "UTF-8");
-            message.setSentDate(new Date());
-            message.setHeader("Message-ID", "<otp-" + UUID.randomUUID() + "@" + domain + ">");
-            message.saveChanges();
+        Session session = Session.getInstance(props);
+        MimeMessage message = new MimeMessage(session);
+        message.setFrom(new InternetAddress(fromAddress));
+        message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(recipient));
+        message.setSubject(subject, "UTF-8");
+        message.setText(body, "UTF-8");
+        message.setSentDate(new Date());
+        message.setHeader("Message-ID", "<otp-" + UUID.randomUUID() + "@" + domain + ">");
+        message.saveChanges();
 
-            dispatchMimeMessage(session, message);
-            log.info("Sent B2Auth OTP email via local MTA ({}:{}) to masked recipient: {}",
-                    host, port, maskEmail(recipient));
-        } catch (MessagingException ex) {
-            log.error("Failed to send B2Auth OTP email via local MTA ({}:{}, from={}) to {}: {}",
-                    host, port, maskEmail(fromAddress), maskEmail(recipient), describeThrowableChain(ex));
-            throw new MailException(failureMessage, "EMAIL_DELIVERY_UNAVAILABLE", failureStatus);
+        dispatchMimeMessage(session, message);
+    }
+
+    private boolean isConnectFailure(Throwable throwable) {
+        Throwable current = throwable;
+        int depth = 0;
+        while (current != null && depth < 6) {
+            String name = current.getClass().getSimpleName();
+            String msg = current.getMessage() != null ? current.getMessage().toLowerCase() : "";
+            if (current instanceof java.net.ConnectException
+                    || name.contains("ConnectException")
+                    || msg.contains("couldn't connect")
+                    || msg.contains("connection refused")) {
+                return true;
+            }
+            if (current instanceof MessagingException me && me.getNextException() != null) {
+                current = me.getNextException();
+            } else {
+                current = current.getCause();
+            }
+            depth++;
         }
+        return false;
+    }
+
+    private boolean isSenderRejectedError(Throwable throwable) {
+        String chain = describeThrowableChain(throwable).toLowerCase();
+        return chain.contains("sender") && (chain.contains("550") || chain.contains("553") || chain.contains("reject") || chain.contains("not owned"));
     }
 
     protected void dispatchMimeMessage(Session session, MimeMessage message) throws MessagingException {

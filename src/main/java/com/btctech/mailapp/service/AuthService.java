@@ -317,6 +317,19 @@ public class AuthService {
         return resolveEligiblePersonalParent(matchedUsers);
     }
 
+    private boolean hasConfiguredParentJavaMailTransport() {
+        if (smtpHost == null || smtpHost.trim().isEmpty()) {
+            return false;
+        }
+        String trimmedHost = smtpHost.trim();
+        boolean hasCredentials = smtpUsername != null && !smtpUsername.trim().isEmpty()
+                && smtpPassword != null && !smtpPassword.trim().isEmpty();
+        if (("localhost".equalsIgnoreCase(trimmedHost) || "127.0.0.1".equals(trimmedHost)) && !hasCredentials) {
+            return false;
+        }
+        return !smtpAuth || hasCredentials;
+    }
+
     private void sendParentOtpEmail(String toAddress, String otp, String parentName) {
         String recipient = toAddress.trim().toLowerCase(java.util.Locale.ROOT);
         String fromAddress = (mailFrom != null && !mailFrom.trim().isEmpty()) ? mailFrom.trim()
@@ -331,7 +344,7 @@ public class AuthService {
         String failureMessage = ERR_PARENT_OTP_DELIVERY;
 
         if (b2AuthRecoveryDeliveryService != null
-                && (b2AuthRecoveryDeliveryService.hasDedicatedSmtpConfig() || isSmtpConfigMissing())) {
+                && (b2AuthRecoveryDeliveryService.hasDedicatedSmtpConfig() || !hasConfiguredParentJavaMailTransport())) {
             b2AuthRecoveryDeliveryService.sendCustomOtpEmail(recipient, subject, body, fromAddress, failureMessage);
             return;
         }
@@ -345,15 +358,33 @@ public class AuthService {
             javaMailSender.send(message);
             log.info("Sent parent OTP verification email via primary JavaMailSender to masked recipient: {}",
                     maskEmail(recipient));
-        } catch (Exception e) {
+        } catch (Exception primaryEx) {
+            // If configured SMTP username is an email different from MAIL_FROM (e.g. noreply@bnxmail.com), retry with smtpUsername
+            if (smtpUsername != null && !smtpUsername.trim().isEmpty() && smtpUsername.contains("@")
+                    && !smtpUsername.trim().equalsIgnoreCase(fromAddress)) {
+                String authFrom = smtpUsername.trim();
+                try {
+                    SimpleMailMessage retryMsg = new SimpleMailMessage();
+                    retryMsg.setFrom(authFrom);
+                    retryMsg.setTo(recipient);
+                    retryMsg.setSubject(subject);
+                    retryMsg.setText(body);
+                    javaMailSender.send(retryMsg);
+                    log.info("Sent parent OTP verification email via primary JavaMailSender (auth sender) to masked recipient: {}",
+                            maskEmail(recipient));
+                    return;
+                } catch (Exception authSenderEx) {
+                    primaryEx = authSenderEx;
+                }
+            }
             log.warn("Primary JavaMailSender failed for parent verification email (host={}, from={}) to {}: {}",
-                    smtpHost, maskEmail(fromAddress), maskEmail(recipient), describeMailErrorChain(e));
+                    smtpHost, maskEmail(fromAddress), maskEmail(recipient), describeMailErrorChain(primaryEx));
             if (b2AuthRecoveryDeliveryService != null) {
                 b2AuthRecoveryDeliveryService.sendCustomOtpEmail(recipient, subject, body, fromAddress, failureMessage);
                 return;
             }
             log.error("Failed to send parent verification email to {}: {}",
-                    maskEmail(recipient), describeMailErrorChain(e));
+                    maskEmail(recipient), describeMailErrorChain(primaryEx));
             throw new MailException(failureMessage, "EMAIL_DELIVERY_UNAVAILABLE",
                     org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE);
         }

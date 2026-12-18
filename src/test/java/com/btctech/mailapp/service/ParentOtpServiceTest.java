@@ -329,6 +329,91 @@ class ParentOtpServiceTest {
         assertThrows(MailException.class, () -> strategy.register(noParentReq));
     }
 
+    @Test
+    @DisplayName("Parent OTP uses authenticated localhost JavaMailSender and retries with smtpUsername when MAIL_FROM is rejected")
+    void testParentOtpRetriesAuthenticatedSenderOnLocalhostJavaMailSender() {
+        User personalParent = personalUser(77L, "parent.smtp@bnxmail.com", true, false);
+        when(userRepository.findFirstByEmailIgnoreCase("parent.smtp@bnxmail.com"))
+                .thenReturn(Optional.of(personalParent));
+
+        ReflectionTestUtils.setField(authService, "smtpHost", "localhost");
+        ReflectionTestUtils.setField(authService, "smtpAuth", true);
+        ReflectionTestUtils.setField(authService, "smtpUsername", "mailer@bnxmail.com");
+        ReflectionTestUtils.setField(authService, "smtpPassword", "secret");
+        ReflectionTestUtils.setField(authService, "mailFrom", "noreply@bnxmail.com");
+
+        B2AuthRecoveryDeliveryService unusedRelay = mock(B2AuthRecoveryDeliveryService.class);
+        when(unusedRelay.hasDedicatedSmtpConfig()).thenReturn(false);
+        ReflectionTestUtils.setField(authService, "b2AuthRecoveryDeliveryService", unusedRelay);
+
+        List<SimpleMailMessage> sentMessages = new ArrayList<>();
+        doAnswer(inv -> {
+            SimpleMailMessage msg = inv.getArgument(0);
+            sentMessages.add(msg);
+            if ("noreply@bnxmail.com".equalsIgnoreCase(msg.getFrom())) {
+                throw new MailSendException("553 5.7.1 <noreply@bnxmail.com>: Sender address rejected");
+            }
+            return null;
+        }).when(javaMailSender).send(any(SimpleMailMessage.class));
+
+        authService.sendParentOtp("parent.smtp@bnxmail.com", "Parent User", "9876543210");
+
+        assertEquals(2, sentMessages.size());
+        assertEquals("noreply@bnxmail.com", sentMessages.get(0).getFrom());
+        assertEquals("mailer@bnxmail.com", sentMessages.get(1).getFrom());
+        assertEquals("parent.smtp@bnxmail.com", sentMessages.get(1).getTo()[0]);
+        verify(unusedRelay, never()).sendCustomOtpEmail(any(), any(), any(), any(), any());
+
+        String otp = extractOtp(sentMessages.get(1).getText());
+        assertTrue(authService.verifyParentOtp("parent.smtp@bnxmail.com", otp));
+    }
+
+    @Test
+    @DisplayName("Local Postfix relay recovers from localhost ConnectException via 127.0.0.1 and from 550 unlisted sender via admin@domain")
+    void testLocalPostfixRelayRecoversFromIpv6ConnectAndUnlistedSender() throws Exception {
+        User personalParent = personalUser(78L, "parent.postfix@bnxmail.com", true, true);
+        when(userRepository.findFirstByEmailIgnoreCase("parent.postfix@bnxmail.com"))
+                .thenReturn(Optional.of(personalParent));
+
+        List<String> attempts = new ArrayList<>();
+        List<MimeMessage> delivered = new ArrayList<>();
+        B2AuthRecoveryDeliveryService deliveryService = new B2AuthRecoveryDeliveryService() {
+            @Override
+            protected void dispatchMimeMessage(Session session, MimeMessage message) throws jakarta.mail.MessagingException {
+                String host = session.getProperty("mail.smtp.host");
+                String from = message.getFrom()[0].toString();
+                attempts.add(host + "|" + from);
+                if ("localhost".equals(host)) {
+                    throw new jakarta.mail.MessagingException("Couldn't connect",
+                            new java.net.ConnectException("Connection refused"));
+                }
+                if ("noreply@bnxmail.com".equals(from)) {
+                    throw new jakarta.mail.MessagingException("550 5.1.0 <noreply@bnxmail.com>: Sender address rejected");
+                }
+                delivered.add(message);
+            }
+        };
+        ReflectionTestUtils.setField(deliveryService, "b2AuthSmtpHost", "");
+        ReflectionTestUtils.setField(deliveryService, "localSmtpHost", "localhost");
+        ReflectionTestUtils.setField(deliveryService, "localSmtpPort", 25);
+        ReflectionTestUtils.setField(deliveryService, "mailDomain", "bnxmail.com");
+        ReflectionTestUtils.setField(deliveryService, "defaultMailFrom", "noreply@bnxmail.com");
+
+        ReflectionTestUtils.setField(authService, "smtpHost", "");
+        ReflectionTestUtils.setField(authService, "b2AuthRecoveryDeliveryService", deliveryService);
+
+        authService.sendParentOtp("parent.postfix@bnxmail.com", "Postfix Parent", "9876543210");
+
+        assertTrue(attempts.contains("localhost|noreply@bnxmail.com"));
+        assertTrue(attempts.contains("127.0.0.1|noreply@bnxmail.com"));
+        assertTrue(attempts.contains("127.0.0.1|admin@bnxmail.com"));
+        assertEquals(1, delivered.size());
+        assertEquals("parent.postfix@bnxmail.com", delivered.get(0).getRecipients(Message.RecipientType.TO)[0].toString());
+
+        String otp = extractOtp((String) delivered.get(0).getContent());
+        assertTrue(authService.verifyParentOtp("parent.postfix@bnxmail.com", otp));
+    }
+
     private String extractOtp(String body) {
         Matcher m = Pattern.compile("(\\d{6})").matcher(body);
         assertTrue(m.find(), "Expected 6-digit OTP in email body");
