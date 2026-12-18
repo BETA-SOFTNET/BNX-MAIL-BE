@@ -22,6 +22,9 @@ public class BusinessService {
     private final com.btctech.mailapp.repository.UserRepository userRepository;
     private final org.springframework.security.crypto.password.PasswordEncoder passwordEncoder;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private MailboxService mailboxService;
+
     /**
      * Initialize domain verification
      * Generates a token and returns DNS record instructions
@@ -159,6 +162,11 @@ public class BusinessService {
         user.setActive(true);
 
         user = userRepository.save(user);
+
+        if (mailboxService != null) {
+            String orgDomain = invite.getOrganization() != null ? invite.getOrganization().getDomain() : null;
+            mailboxService.provisionPrimaryMailboxForUser(user, request.getPassword(), orgDomain, true);
+        }
 
         // 3. Mark Invite as Accepted
         invite.setAccepted(true);

@@ -87,7 +87,7 @@ public class EmailManagementController {
 
             // Determine domain to use
             String overrideDomain = null;
-            if (user.getAccountType().equals(com.btctech.mailapp.entity.AccountType.BUSINESS)) {
+            if (com.btctech.mailapp.entity.AccountType.BUSINESS.equals(user.getAccountType())) {
                 // 10/10 Polish: Allow Business Owner to create mailbox immediately for MVP
                 // (Verification check removed from onboarding flow)
                 if (user.getOrganization() != null) {
@@ -95,8 +95,10 @@ public class EmailManagementController {
                 }
             }
 
-            // ✅ FIX: Pass overrideDomain to createCustomEmail
-            MailAccount mailAccount = mailboxService.createCustomEmail(user, request, plainPassword, overrideDomain);
+            // During Step 2 onboarding (tempToken), allow idempotent completion if registration already provisioned this mailbox
+            MailAccount mailAccount = tokenSubject.startsWith("temp_")
+                    ? mailboxService.createOrEnsureOnboardingMailbox(user, request, plainPassword, overrideDomain)
+                    : mailboxService.createCustomEmail(user, request, plainPassword, overrideDomain);
 
             if (Boolean.TRUE.equals(request.getIsPrimary())) {
                 mailboxService.setPrimaryEmail(user.getId(), mailAccount.getId());

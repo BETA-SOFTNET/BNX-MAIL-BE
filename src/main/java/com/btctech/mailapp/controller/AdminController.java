@@ -155,6 +155,9 @@ public class AdminController {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.btctech.mailapp.repository.UserRepository userRepository;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.btctech.mailapp.service.MailboxService mailboxService;
+
     @PutMapping("/system/settings")
     public ResponseEntity<ApiResponse<String>> updateSystemSettings(@RequestBody Map<String, String> payload) {
         String adminUsername = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication().getName();
@@ -194,5 +197,26 @@ public class AdminController {
     public ResponseEntity<ApiResponse<String>> rejectDeletionRequest(@PathVariable String id) {
         accountLifecyclePolicyService.updateDeletionRequestStatus(id, "REJECTED");
         return ResponseEntity.ok(ApiResponse.success("REJECTED", "Deletion request rejected."));
+    }
+
+    @PostMapping("/mailboxes/reconcile")
+    public ResponseEntity<ApiResponse<com.btctech.mailapp.service.MailboxService.ReconciliationResult>> reconcileMailboxes() {
+        var auth = org.springframework.security.core.context.SecurityContextHolder.getContext().getAuthentication();
+        boolean isAdmin = auth != null && auth.getAuthorities() != null
+                && auth.getAuthorities().stream().anyMatch(a -> "ROLE_ADMIN".equalsIgnoreCase(a.getAuthority()) || "ADMIN".equalsIgnoreCase(a.getAuthority()));
+        if (!isAdmin && userRepository != null && auth != null && auth.getName() != null) {
+            isAdmin = userRepository.findByUsername(auth.getName())
+                    .or(() -> userRepository.findByEmail(auth.getName()))
+                    .map(u -> "ADMIN".equalsIgnoreCase(u.getRole()))
+                    .orElse(false);
+        }
+        if (!isAdmin) {
+            return ResponseEntity.status(403).body(ApiResponse.error("Admin privileges required"));
+        }
+        if (mailboxService == null) {
+            return ResponseEntity.status(503).body(ApiResponse.error("MailboxService unavailable"));
+        }
+        var result = mailboxService.reconcileUnprovisionedAccounts();
+        return ResponseEntity.ok(ApiResponse.success(result, "Mailbox reconciliation completed"));
     }
 }

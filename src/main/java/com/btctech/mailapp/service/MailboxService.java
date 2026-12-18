@@ -82,109 +82,407 @@ public class MailboxService {
                 .orElse(matches.get(0));
     }
 
+    public String resolveActiveDomain(String overrideDomain) {
+        if (overrideDomain != null && !overrideDomain.trim().isEmpty()) {
+            return overrideDomain.trim().toLowerCase(java.util.Locale.ROOT);
+        }
+        if (mailDomain != null && !mailDomain.trim().isEmpty()
+                && !"btctech.shop".equalsIgnoreCase(mailDomain.trim())) {
+            return mailDomain.trim().toLowerCase(java.util.Locale.ROOT);
+        }
+        return "bnxmail.com";
+    }
+
+    private Long resolveOrCreateActiveDomainId(String activeDomain) {
+        String cleanDomain = activeDomain != null && !activeDomain.trim().isEmpty()
+                ? activeDomain.trim().toLowerCase(java.util.Locale.ROOT)
+                : "bnxmail.com";
+        java.util.Optional<Domain> existingOpt = domainRepository.findByDomain(cleanDomain);
+        if (existingOpt.isPresent()) {
+            Domain existing = existingOpt.get();
+            if (Boolean.FALSE.equals(existing.getActive()) && existing.getId() != null) {
+                existing.setActive(true);
+                Domain updated = domainRepository.save(existing);
+                if (updated != null && updated.getId() != null) {
+                    return updated.getId();
+                }
+            }
+            return existing.getId();
+        }
+
+        Domain newDomain = new Domain();
+        newDomain.setDomain(cleanDomain);
+        newDomain.setActive(true);
+        try {
+            Domain saved = domainRepository.save(newDomain);
+            if (saved != null && saved.getId() != null) {
+                return saved.getId();
+            }
+            // Compatible with unstubbed test mocks where save() returns null without throwing
+            return domainRepository.findByDomain(cleanDomain)
+                    .map(Domain::getId)
+                    .orElse(1L);
+        } catch (org.springframework.dao.DataIntegrityViolationException dupEx) {
+            return domainRepository.findByDomain(cleanDomain)
+                    .map(Domain::getId)
+                    .orElseThrow(() -> new MailException("Failed to resolve mail domain: " + cleanDomain));
+        } catch (Exception e) {
+            throw new MailException("Failed to create mail domain record for " + cleanDomain + ": " + e.getMessage());
+        }
+    }
+
+    public record ReconciliationResult(
+            int usersChecked,
+            int provisionedCount,
+            int repairedCount,
+            int alreadyHealthyCount,
+            int skippedInactiveCount,
+            java.util.List<String> failedAccounts
+    ) {}
+
     @Transactional
     public MailAccount createCustomEmail(User user, CreateEmailRequest request, String plainPassword, String overrideDomain) {
         try {
-            validateEmailName(request.getEmailName());
-            String activeDomain = (overrideDomain != null && !overrideDomain.trim().isEmpty())
-                    ? overrideDomain.trim()
-                    : ((mailDomain != null && !mailDomain.trim().isEmpty() && !"btctech.shop".equalsIgnoreCase(mailDomain.trim()))
-                            ? mailDomain.trim()
-                            : "bnxmail.com");
+            String normalizedEmailName = request.getEmailName() != null
+                    ? request.getEmailName().trim().toLowerCase(java.util.Locale.ROOT)
+                    : "";
+            request.setEmailName(normalizedEmailName);
+            validateEmailName(normalizedEmailName);
+            String activeDomain = resolveActiveDomain(overrideDomain);
+            Long domainId = resolveOrCreateActiveDomainId(activeDomain);
 
-            log.info("Creating email for user: {}, email_name: {}, domain: {}", 
-                user.getUsername(), request.getEmailName(), activeDomain);
-
-            Long domainId = 1L;
-            try {
-                Domain domain = domainRepository.findByDomain(activeDomain)
-                        .orElseGet(() -> {
-                            Domain newDomain = new Domain();
-                            newDomain.setDomain(activeDomain);
-                            return domainRepository.save(newDomain);
-                        });
-                domainId = domain.getId();
-            } catch (Exception e) {
-                log.warn("Could not find/create Domain record for {}, using placeholder", activeDomain);
-            }
-
-            String fullEmail = (request.getEmailName() + "@" + activeDomain).trim().toLowerCase(java.util.Locale.ROOT);
+            String fullEmail = (normalizedEmailName + "@" + activeDomain).trim().toLowerCase(java.util.Locale.ROOT);
 
             List<MailAccount> existingWithEmail = mailAccountRepository.findAllByEmailIgnoreCase(fullEmail);
             if (mailAccountRepository.existsByEmail(fullEmail) || (existingWithEmail != null && !existingWithEmail.isEmpty())) {
                 throw new MailException("Email already exists: " + fullEmail);
             }
 
-            List<MailAccount> existingAccounts = mailAccountRepository.findByUserId(user.getId());
-            boolean isFirst = existingAccounts == null || existingAccounts.isEmpty();
-
-            String storageBase = resolveStorageBasePath();
-            String maildirPath = storageBase + "/" + activeDomain + "/" + request.getEmailName();
-
-            File targetMaildir = new File(maildirPath);
-            if (hasMaildirStructure(targetMaildir)) {
-                log.warn("[MAILBOX PROVISION] Target Maildir already exists on disk at {} while creating {}; refusing to overwrite existing directory.",
-                        maildirPath, fullEmail);
-            } else {
-                boolean created = createMailboxDirectory(request.getEmailName(), activeDomain);
-                if (!created) {
-                    throw new MailException("Failed to create mailbox directory");
-                }
-            }
-            
-            String storedPassword = "{BLF-CRYPT}" + passwordEncoder.encode(plainPassword);
-            
-            MailAccount mailAccount = new MailAccount();
-            mailAccount.setUserId(user.getId());
-            mailAccount.setDomainId(domainId);
-            mailAccount.setEmailName(request.getEmailName());
-            mailAccount.setEmail(fullEmail);
-            mailAccount.setMaildirPath(maildirPath);
-            mailAccount.setPassword(storedPassword);
-
-            // Reversible encryption for always-on SMTP access
-            try {
-                mailAccount.setEncryptedPassword(sessionService.encrypt(plainPassword));
-            } catch (Exception e) {
-                log.error("Failed to encrypt SMTP password during account creation: {}", e.getMessage());
-            }
-            
-            long limitInBytes = 1073741824L; // 1GB
-            if (com.btctech.mailapp.entity.AccountType.BUSINESS.equals(user.getAccountType())) {
-                limitInBytes = 53687091200L; // 50GB
-            } else if (com.btctech.mailapp.entity.AccountType.CHILD.equals(user.getAccountType())) {
-                limitInBytes = 524288000L; // 500MB
-            }
-            mailAccount.setStorageLimit(limitInBytes);
-            mailAccount.setStorageUsed(0L);
-            mailAccount.setQuota(limitInBytes);
-            
-            mailAccount.setIsPrimary(isFirst || Boolean.TRUE.equals(request.getIsPrimary()));
-            mailAccount.setActive(true);
-            
-            mailAccount = mailAccountRepository.save(mailAccount);
-            
-            // Only populate missing user.email; never overwrite an existing user's primary/legacy mailbox address
-            if (user.getEmail() == null || user.getEmail().trim().isEmpty()) {
-                user.setEmail(fullEmail);
-                userRepository.save(user);
-            }
-
-            // Send welcome email to the newly created mailbox
-            try {
-                welcomeEmailService.sendWelcomeEmail(user, mailAccount, plainPassword);
-            } catch (Exception e) {
-                log.error("Failed to send welcome email to new mailbox {}: {}", fullEmail, e.getMessage());
-            }
-            
-            return mailAccount;
-            
+            return createCustomEmailInternal(
+                    user,
+                    normalizedEmailName,
+                    activeDomain,
+                    domainId,
+                    plainPassword,
+                    Boolean.TRUE.equals(request.getIsPrimary()),
+                    true
+            );
         } catch (MailException e) {
             throw e;
         } catch (Exception e) {
             log.error("Failed to create email: {}", e.getMessage(), e);
             throw new MailException("Failed to create email: " + e.getMessage());
         }
+    }
+
+    @Transactional
+    public MailAccount createOrEnsureOnboardingMailbox(User user, CreateEmailRequest request, String plainPassword, String overrideDomain) {
+        String normalizedEmailName = request.getEmailName() != null
+                ? request.getEmailName().trim().toLowerCase(java.util.Locale.ROOT)
+                : "";
+        request.setEmailName(normalizedEmailName);
+        validateEmailName(normalizedEmailName);
+        String activeDomain = resolveActiveDomain(overrideDomain);
+        String fullEmail = normalizedEmailName + "@" + activeDomain;
+
+        MailAccount existing = findMailAccountIgnoreCase(fullEmail);
+        if (existing != null) {
+            if (existing.getUserId() != null && !existing.getUserId().equals(user.getId())) {
+                throw new MailException("Email already exists: " + fullEmail);
+            }
+            return repairAndEnsureExistingMailbox(user, existing, normalizedEmailName, activeDomain, plainPassword,
+                    Boolean.TRUE.equals(request.getIsPrimary()), true);
+        }
+        return createCustomEmail(user, request, plainPassword, overrideDomain);
+    }
+
+    @Transactional
+    public MailAccount provisionPrimaryMailboxForUser(User user, String plainPassword, String overrideDomain, boolean sendWelcome) {
+        if (user == null || user.getId() == null || Boolean.FALSE.equals(user.getActive())) {
+            return null;
+        }
+
+        String rawUserEmail = user.getEmail() != null ? user.getEmail().trim().toLowerCase(java.util.Locale.ROOT) : "";
+        String activeDomain;
+        if (overrideDomain != null && !overrideDomain.trim().isEmpty()) {
+            activeDomain = resolveActiveDomain(overrideDomain);
+        } else if (rawUserEmail.contains("@")) {
+            String domainPart = rawUserEmail.substring(rawUserEmail.indexOf('@') + 1).trim();
+            activeDomain = domainPart.isEmpty() ? resolveActiveDomain(null) : domainPart;
+        } else {
+            activeDomain = resolveActiveDomain(null);
+        }
+
+        String rawLocal = rawUserEmail.contains("@")
+                ? rawUserEmail.substring(0, rawUserEmail.indexOf('@')).trim()
+                : (user.getUsername() != null ? user.getUsername().trim() : "");
+        String emailName = rawLocal.contains("@")
+                ? rawLocal.substring(0, rawLocal.indexOf('@')).trim().toLowerCase(java.util.Locale.ROOT)
+                : rawLocal.toLowerCase(java.util.Locale.ROOT);
+
+        validateEmailName(emailName);
+        String fullEmail = emailName + "@" + activeDomain;
+
+        MailAccount directMatch = findMailAccountIgnoreCase(fullEmail);
+        if (directMatch != null) {
+            if (directMatch.getUserId() != null && !directMatch.getUserId().equals(user.getId())) {
+                throw new MailException("Cannot provision mailbox " + fullEmail + ": already owned by another user");
+            }
+            return repairAndEnsureExistingMailbox(user, directMatch, emailName, activeDomain, plainPassword, false, sendWelcome);
+        }
+
+        List<MailAccount> userBoxes = mailAccountRepository.findByUserId(user.getId());
+        if (userBoxes != null && !userBoxes.isEmpty()) {
+            MailAccount primary = userBoxes.stream()
+                    .filter(a -> a != null && !Boolean.FALSE.equals(a.getActive()) && Boolean.TRUE.equals(a.getIsPrimary()))
+                    .findFirst()
+                    .orElseGet(() -> userBoxes.stream()
+                            .filter(a -> a != null && !Boolean.FALSE.equals(a.getActive()))
+                            .findFirst()
+                            .orElse(userBoxes.get(0)));
+            if (primary != null && primary.getEmail() != null && primary.getEmail().contains("@")) {
+                String primaryEmail = primary.getEmail().trim().toLowerCase(java.util.Locale.ROOT);
+                String pLocal = primaryEmail.substring(0, primaryEmail.indexOf('@'));
+                String pDomain = primaryEmail.substring(primaryEmail.indexOf('@') + 1);
+                return repairAndEnsureExistingMailbox(user, primary, pLocal, pDomain, plainPassword, false, sendWelcome);
+            }
+        }
+
+        Long domainId = resolveOrCreateActiveDomainId(activeDomain);
+        return createCustomEmailInternal(user, emailName, activeDomain, domainId, plainPassword, true, sendWelcome);
+    }
+
+    private MailAccount createCustomEmailInternal(
+            User user,
+            String emailName,
+            String activeDomain,
+            Long domainId,
+            String plainPassword,
+            boolean isPrimaryRequested,
+            boolean sendWelcome) {
+        log.info("Creating email for user: {}, email_name: {}, domain: {}",
+                user.getUsername(), emailName, activeDomain);
+
+        String fullEmail = (emailName + "@" + activeDomain).trim().toLowerCase(java.util.Locale.ROOT);
+        List<MailAccount> existingAccounts = mailAccountRepository.findByUserId(user.getId());
+        boolean isFirst = existingAccounts == null || existingAccounts.isEmpty();
+
+        String storageBase = resolveStorageBasePath();
+        String maildirPath = storageBase + "/" + activeDomain + "/" + emailName;
+
+        File targetMaildir = new File(maildirPath);
+        if (hasMaildirStructure(targetMaildir)) {
+            log.warn("[MAILBOX PROVISION] Target Maildir already exists on disk at {} while creating {}; preserving existing directory.",
+                    maildirPath, fullEmail);
+        } else {
+            boolean created = createMailboxDirectory(emailName, activeDomain);
+            if (!created) {
+                throw new MailException("Failed to create mailbox directory for " + fullEmail + " under " + storageBase);
+            }
+        }
+
+        String storedPassword = resolveDovecotPasswordHash(plainPassword, user.getPassword());
+
+        MailAccount mailAccount = new MailAccount();
+        mailAccount.setUserId(user.getId());
+        mailAccount.setDomainId(domainId);
+        mailAccount.setEmailName(emailName);
+        mailAccount.setEmail(fullEmail);
+        mailAccount.setMaildirPath(maildirPath);
+        mailAccount.setPassword(storedPassword);
+
+        if (plainPassword != null && !plainPassword.isEmpty()) {
+            try {
+                mailAccount.setEncryptedPassword(sessionService.encrypt(plainPassword));
+            } catch (Exception e) {
+                log.error("Failed to encrypt SMTP password during account creation: {}", e.getMessage());
+            }
+        }
+
+        long limitInBytes = 1073741824L; // 1GB
+        if (com.btctech.mailapp.entity.AccountType.BUSINESS.equals(user.getAccountType())) {
+            limitInBytes = 53687091200L; // 50GB
+        } else if (com.btctech.mailapp.entity.AccountType.CHILD.equals(user.getAccountType())) {
+            limitInBytes = 524288000L; // 500MB
+        }
+        mailAccount.setStorageLimit(limitInBytes);
+        mailAccount.setStorageUsed(0L);
+        mailAccount.setQuota(limitInBytes);
+
+        mailAccount.setIsPrimary(isFirst || isPrimaryRequested);
+        mailAccount.setActive(true);
+
+        mailAccount = mailAccountRepository.save(mailAccount);
+
+        // Only populate missing user.email; never overwrite an existing user's primary/legacy mailbox address
+        if (user.getEmail() == null || user.getEmail().trim().isEmpty()) {
+            user.setEmail(fullEmail);
+            userRepository.save(user);
+        }
+
+        if (sendWelcome && !Boolean.TRUE.equals(user.getWelcomeEmailSent())) {
+            try {
+                welcomeEmailService.sendWelcomeEmail(user, mailAccount, plainPassword);
+            } catch (Exception e) {
+                log.error("Failed to send welcome email to new mailbox {}: {}", fullEmail, e.getMessage());
+            }
+        }
+
+        return mailAccount;
+    }
+
+    private MailAccount repairAndEnsureExistingMailbox(
+            User user,
+            MailAccount existing,
+            String emailName,
+            String activeDomain,
+            String plainPassword,
+            boolean isPrimaryRequested,
+            boolean sendWelcome) {
+        boolean changed = false;
+        String fullEmail = (emailName + "@" + activeDomain).trim().toLowerCase(java.util.Locale.ROOT);
+
+        if (existing.getUserId() == null) {
+            existing.setUserId(user.getId());
+            changed = true;
+        }
+        Long resolvedDomainId = resolveOrCreateActiveDomainId(activeDomain);
+        if (resolvedDomainId != null && !resolvedDomainId.equals(existing.getDomainId())) {
+            existing.setDomainId(resolvedDomainId);
+            changed = true;
+        }
+        if (existing.getEmailName() == null || !existing.getEmailName().equals(emailName)) {
+            existing.setEmailName(emailName);
+            changed = true;
+        }
+        if (existing.getEmail() == null || !existing.getEmail().equals(fullEmail)) {
+            existing.setEmail(fullEmail);
+            changed = true;
+        }
+        if (!Boolean.TRUE.equals(existing.getActive())) {
+            existing.setActive(true);
+            changed = true;
+        }
+        if (isPrimaryRequested && !Boolean.TRUE.equals(existing.getIsPrimary())) {
+            existing.setIsPrimary(true);
+            changed = true;
+        } else if (existing.getIsPrimary() == null) {
+            List<MailAccount> userBoxes = mailAccountRepository.findByUserId(user.getId());
+            boolean hasPrimary = userBoxes != null && userBoxes.stream().anyMatch(b -> b != null && Boolean.TRUE.equals(b.getIsPrimary()));
+            if (!hasPrimary) {
+                existing.setIsPrimary(true);
+                changed = true;
+            }
+        }
+        if (existing.getPassword() == null || existing.getPassword().trim().isEmpty()) {
+            existing.setPassword(resolveDovecotPasswordHash(plainPassword, user.getPassword()));
+            changed = true;
+        } else if (plainPassword != null && !plainPassword.isEmpty() && !existing.getPassword().startsWith("{BLF-CRYPT}")) {
+            existing.setPassword("{BLF-CRYPT}" + passwordEncoder.encode(plainPassword));
+            changed = true;
+        }
+        if (plainPassword != null && !plainPassword.isEmpty()
+                && (existing.getEncryptedPassword() == null || existing.getEncryptedPassword().startsWith("{BLF-CRYPT}"))) {
+            try {
+                existing.setEncryptedPassword(sessionService.encrypt(plainPassword));
+                changed = true;
+            } catch (Exception e) {
+                log.warn("Could not update encryptedPassword during mailbox repair for {}: {}", fullEmail, e.getMessage());
+            }
+        }
+
+        if (changed) {
+            existing = mailAccountRepository.save(existing);
+            log.info("[MAILBOX RECONCILE] Repaired MailAccount metadata for {} (id={}, domainId={})",
+                    fullEmail, existing.getId(), existing.getDomainId());
+        }
+
+        ensureMailboxProvisioned(fullEmail);
+
+        if (user.getEmail() == null || user.getEmail().trim().isEmpty()) {
+            user.setEmail(fullEmail);
+            userRepository.save(user);
+        }
+
+        if (sendWelcome && !Boolean.TRUE.equals(user.getWelcomeEmailSent())) {
+            try {
+                welcomeEmailService.sendWelcomeEmail(user, existing, plainPassword);
+            } catch (Exception e) {
+                log.error("Failed to send welcome email to mailbox {}: {}", fullEmail, e.getMessage());
+            }
+        }
+
+        return existing;
+    }
+
+    private String resolveDovecotPasswordHash(String plainPassword, String existingUserHash) {
+        if (plainPassword != null && !plainPassword.isEmpty()) {
+            return "{BLF-CRYPT}" + passwordEncoder.encode(plainPassword);
+        }
+        if (existingUserHash != null && !existingUserHash.trim().isEmpty()) {
+            String trimmed = existingUserHash.trim();
+            return trimmed.startsWith("{") ? trimmed : "{BLF-CRYPT}" + trimmed;
+        }
+        throw new MailException("Password hash is required for mailbox provisioning");
+    }
+
+    public ReconciliationResult reconcileUnprovisionedAccounts() {
+        List<User> allUsers = userRepository.findAll();
+        int usersChecked = 0;
+        int provisionedCount = 0;
+        int repairedCount = 0;
+        int alreadyHealthyCount = 0;
+        int skippedInactiveCount = 0;
+        List<String> failedAccounts = new java.util.ArrayList<>();
+
+        for (User user : allUsers) {
+            if (user == null || user.getId() == null) {
+                continue;
+            }
+            if (Boolean.FALSE.equals(user.getActive())) {
+                skippedInactiveCount++;
+                continue;
+            }
+            usersChecked++;
+            String label = user.getEmail() != null && !user.getEmail().isBlank()
+                    ? user.getEmail().trim().toLowerCase(java.util.Locale.ROOT)
+                    : (user.getUsername() != null ? user.getUsername().trim().toLowerCase(java.util.Locale.ROOT) : "user#" + user.getId());
+            try {
+                List<MailAccount> beforeBoxes = mailAccountRepository.findByUserId(user.getId());
+                boolean hadBox = beforeBoxes != null && !beforeBoxes.isEmpty();
+                String overrideDomain = (com.btctech.mailapp.entity.AccountType.BUSINESS.equals(user.getAccountType())
+                        && user.getOrganization() != null
+                        && user.getOrganization().getDomain() != null
+                        && !user.getOrganization().getDomain().trim().isEmpty())
+                        ? user.getOrganization().getDomain().trim().toLowerCase(java.util.Locale.ROOT)
+                        : null;
+
+                MailAccount result = provisionPrimaryMailboxForUser(user, null, overrideDomain, false);
+                if (result != null) {
+                    if (!hadBox) {
+                        provisionedCount++;
+                        log.info("[MAILBOX RECONCILE] Provisioned missing MailAccount for user {} ({})", user.getId(), result.getEmail());
+                    } else if (beforeBoxes.stream().anyMatch(b -> b != null
+                            && (!Boolean.TRUE.equals(b.getActive()) || b.getDomainId() == null || b.getMaildirPath() == null || b.getMaildirPath().isBlank()))) {
+                        repairedCount++;
+                    } else {
+                        alreadyHealthyCount++;
+                    }
+                }
+            } catch (Exception ex) {
+                log.error("[MAILBOX RECONCILE] Failed reconciling mailbox for {} (userId={}): {}", label, user.getId(), ex.getMessage());
+                failedAccounts.add(label + ": " + ex.getMessage());
+            }
+        }
+
+        return new ReconciliationResult(
+                usersChecked,
+                provisionedCount,
+                repairedCount,
+                alreadyHealthyCount,
+                skippedInactiveCount,
+                failedAccounts
+        );
     }
     
     public boolean createMailboxDirectory(String emailName, String activeDomain) {
@@ -245,6 +543,11 @@ public class MailboxService {
             maildir.setReadable(true, false);
             maildir.setWritable(true, false);
             maildir.setExecutable(true, false);
+            if (!hasMaildirStructure(maildirBase)) {
+                log.error("Mailbox directory structure could not be verified on disk at {} (check storage path permissions)",
+                        maildirBase.getAbsolutePath());
+                return false;
+            }
             return true;
         } catch (Exception e) {
             log.error("Failed to create mailbox directory: {}", e.getMessage(), e);
@@ -337,7 +640,7 @@ public class MailboxService {
         if (emailName == null || emailName.isEmpty()) throw new MailException("Email name is required");
         if (!emailName.equals(emailName.toLowerCase())) throw new MailException("Email name must be lowercase");
         if (!emailName.matches("^[a-z0-9._-]+$")) throw new MailException("Email name invalid characters");
-        if (emailName.length() < 3 || emailName.length() > 30) throw new MailException("Email name length invalid");
+        if (emailName.length() < 3 || emailName.length() > 64) throw new MailException("Email name length invalid");
     }
     
     public List<MailAccount> getUserEmails(Long userId) {

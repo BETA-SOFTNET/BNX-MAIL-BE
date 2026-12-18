@@ -122,7 +122,7 @@ public class AuthController {
      * STEP 1: Register user (username + password)
      */
     @PostMapping("/register")
-    @Transactional
+    @Transactional(rollbackFor = Exception.class)
     public ResponseEntity<ApiResponse<Map<String, Object>>> register(
             @Valid @RequestBody RegisterRequest request) {
 
@@ -165,17 +165,45 @@ public class AuthController {
         // Create user
         User user = userService.createUser(request);
 
+        String overrideDomain = (com.btctech.mailapp.entity.AccountType.BUSINESS.equals(user.getAccountType())
+                && user.getOrganization() != null
+                && user.getOrganization().getDomain() != null
+                && !user.getOrganization().getDomain().trim().isEmpty())
+                ? user.getOrganization().getDomain().trim().toLowerCase(java.util.Locale.ROOT)
+                : null;
+
+        com.btctech.mailapp.entity.MailAccount provisionedBox;
+        try {
+            provisionedBox = mailboxService.provisionPrimaryMailboxForUser(
+                    user, request.getPassword(), overrideDomain, true);
+        } catch (Exception ex) {
+            if (!org.springframework.transaction.support.TransactionSynchronizationManager.isActualTransactionActive()
+                    && user != null && user.getId() != null) {
+                try {
+                    userRepository.delete(user);
+                } catch (Exception ignored) {
+                }
+            }
+            if (ex instanceof com.btctech.mailapp.exception.MailException mailEx) {
+                throw mailEx;
+            }
+            throw new com.btctech.mailapp.exception.MailException(
+                    "Registration could not provision mailbox: " + ex.getMessage());
+        }
+
         if (isChildSignup) {
             authService.consumeVerifiedParentConsent(request.getParentEmail());
         }
 
-        // Generate temporary token (valid for email creation)
+        // Generate temporary token (valid for email creation / onboarding completion)
         String tempToken = jwtUtil.generateToken("temp_" + user.getUsername());
 
         // Prepare response
         Map<String, Object> data = new HashMap<>();
         data.put("userId", user.getId());
         data.put("username", user.getUsername());
+        data.put("email", provisionedBox != null ? provisionedBox.getEmail() : user.getEmail());
+        data.put("mailboxProvisioned", provisionedBox != null);
         data.put("accountType", user.getAccountType());
         data.put("organizationId", user.getOrganization() != null ? user.getOrganization().getId() : null);
         data.put("tempToken", tempToken);
@@ -444,45 +472,8 @@ public class AuthController {
             return ResponseEntity.ok(ApiResponse.success(challengeData, "Two-factor authentication required"));
         }
 
-        // 4. Resolve primary mailbox account safely
-        List<MailAccount> userMailboxes = mailboxService.getUserEmails(user.getId());
-        MailAccount mailAccount = userMailboxes != null ? userMailboxes.stream()
-                .filter(a -> Boolean.TRUE.equals(a.getIsPrimary()))
-                .findFirst()
-                .orElseGet(() -> !userMailboxes.isEmpty() ? userMailboxes.get(0) : null) : null;
-        if (mailAccount == null) {
-            try {
-                mailAccount = mailboxService.getMailAccountByEmail(request.getEmail().trim().toLowerCase());
-            } catch (Exception ignored) {
-            }
-        }
-        if (mailAccount == null && (userMailboxes == null || userMailboxes.isEmpty())) {
-            try {
-                String rawUsername = user.getUsername() != null ? user.getUsername().trim() : "";
-                String fallbackEmailName = !rawUsername.isEmpty()
-                        ? (rawUsername.contains("@")
-                                ? rawUsername.substring(0, rawUsername.indexOf('@')).trim().toLowerCase(java.util.Locale.ROOT)
-                                : rawUsername.toLowerCase(java.util.Locale.ROOT))
-                        : (user.getEmail() != null && user.getEmail().contains("@")
-                                ? user.getEmail().substring(0, user.getEmail().indexOf('@')).trim().toLowerCase(java.util.Locale.ROOT)
-                                : null);
-                if (fallbackEmailName != null && !fallbackEmailName.isEmpty()) {
-                    CreateEmailRequest autoCreateReq = new CreateEmailRequest();
-                    autoCreateReq.setEmailName(fallbackEmailName);
-                    autoCreateReq.setIsPrimary(true);
-                    String overrideDomain = (com.btctech.mailapp.entity.AccountType.BUSINESS.equals(user.getAccountType())
-                            && user.getOrganization() != null
-                            && user.getOrganization().getDomain() != null
-                            && !user.getOrganization().getDomain().trim().isEmpty())
-                            ? user.getOrganization().getDomain().trim().toLowerCase(java.util.Locale.ROOT)
-                            : null;
-                    mailAccount = mailboxService.createCustomEmail(user, autoCreateReq, request.getPassword(), overrideDomain);
-                    log.info("[AUTH DIAGNOSTIC] Auto-provisioned missing MailAccount {} for user {}", mailAccount.getEmail(), user.getUsername());
-                }
-            } catch (Exception ex) {
-                log.warn("[AUTH DIAGNOSTIC] Could not auto-provision missing MailAccount for user {}: {}", user.getUsername(), ex.getMessage());
-            }
-        }
+        // 4. Resolve or provision primary active mailbox account safely
+        MailAccount mailAccount = resolveOrProvisionLoginMailbox(user, request.getEmail(), request.getPassword());
 
         String identifier = (mailAccount != null && mailAccount.getEmail() != null)
                 ? mailAccount.getEmail().trim().toLowerCase()
@@ -589,18 +580,20 @@ public class AuthController {
             }
             String userAgent = httpRequest.getHeader("User-Agent");
 
-            // Safely resolve primary mailbox account
-            List<MailAccount> userMailboxes = mailboxService.getUserEmails(user.getId());
-            MailAccount mailAccount = userMailboxes != null ? userMailboxes.stream()
-                    .filter(a -> Boolean.TRUE.equals(a.getIsPrimary()))
-                    .findFirst()
-                    .orElseGet(() -> !userMailboxes.isEmpty() ? userMailboxes.get(0) : null) : null;
-            if (mailAccount == null) {
-                try {
-                    mailAccount = mailboxService.getMailAccountByEmail(email.trim().toLowerCase());
-                } catch (Exception ignored) {
+            // Recover password from tempToken if available so mailbox provisioning/session can use it
+            String recoveredPassword = null;
+            try {
+                io.jsonwebtoken.Claims claims = jwtUtil.extractAllClaims(tempToken);
+                String encryptedPassword = claims.get("ep", String.class);
+                if (encryptedPassword != null) {
+                    recoveredPassword = sessionService.decrypt(encryptedPassword);
                 }
+            } catch (Exception e) {
+                log.error("Failed to recover password from 2FA token: {}", e.getMessage());
             }
+
+            // Safely resolve or provision active primary mailbox account
+            MailAccount mailAccount = resolveOrProvisionLoginMailbox(user, email, recoveredPassword);
 
             String identifier = (mailAccount != null && mailAccount.getEmail() != null)
                     ? mailAccount.getEmail().trim().toLowerCase()
@@ -611,28 +604,18 @@ public class AuthController {
             String accessToken = jwtUtil.generateTokenForUser(user, identifier);
             String refreshToken = authService.createRefreshToken(user, ipAddress, userAgent);
 
-            try {
-                // Recover the password from the tempToken claims
-                io.jsonwebtoken.Claims claims = jwtUtil.extractAllClaims(tempToken);
-                String encryptedPassword = claims.get("ep", String.class);
-                if (encryptedPassword != null) {
-                    String password = sessionService.decrypt(encryptedPassword);
-                    if (mailAccount != null) {
-                        sessionService.createSession(user.getId(), mailAccount.getId(), password, accessToken);
+            if (recoveredPassword != null && mailAccount != null) {
+                sessionService.createSession(user.getId(), mailAccount.getId(), recoveredPassword, accessToken);
 
-                        // Backfill encrypted password if needed
-                        if (mailAccount.getEncryptedPassword() == null
-                                || mailAccount.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
-                            try {
-                                mailAccount.setEncryptedPassword(sessionService.encrypt(password));
-                                mailboxService.saveMailAccount(mailAccount);
-                            } catch (Exception ignored) {
-                            }
-                        }
+                // Backfill encrypted password if needed
+                if (mailAccount.getEncryptedPassword() == null
+                        || mailAccount.getEncryptedPassword().startsWith("{BLF-CRYPT}")) {
+                    try {
+                        mailAccount.setEncryptedPassword(sessionService.encrypt(recoveredPassword));
+                        mailboxService.saveMailAccount(mailAccount);
+                    } catch (Exception ignored) {
                     }
                 }
-            } catch (Exception e) {
-                log.error("Failed to recover password from 2FA token: {}", e.getMessage());
             }
 
             com.btctech.mailapp.dto.LoginResponseData data = authService.buildLoginResponse(user, false, accessToken,
@@ -1042,18 +1025,8 @@ public class AuthController {
                 return ResponseEntity.status(403).body(ApiResponse.error("Account suspended or unavailable"));
             }
 
-            // Safely resolve primary mailbox account
-            List<MailAccount> userMailboxes = mailboxService.getUserEmails(user.getId());
-            MailAccount mailAccount = userMailboxes != null ? userMailboxes.stream()
-                    .filter(a -> Boolean.TRUE.equals(a.getIsPrimary()))
-                    .findFirst()
-                    .orElseGet(() -> !userMailboxes.isEmpty() ? userMailboxes.get(0) : null) : null;
-            if (mailAccount == null) {
-                try {
-                    mailAccount = mailboxService.getMailAccountByEmail(email.trim().toLowerCase());
-                } catch (Exception ignored) {
-                }
-            }
+            // Safely resolve or provision active primary mailbox account
+            MailAccount mailAccount = resolveOrProvisionLoginMailbox(user, email, null);
 
             String identifier = (mailAccount != null && mailAccount.getEmail() != null)
                     ? mailAccount.getEmail().trim().toLowerCase()
@@ -1095,5 +1068,46 @@ public class AuthController {
             log.error("2FA OTP verification failed: {}", e.getMessage());
             return ResponseEntity.badRequest().body(ApiResponse.error("Verification failed: " + e.getMessage()));
         }
+    }
+
+    private MailAccount resolveOrProvisionLoginMailbox(User user, String loginIdentifier, String plainPassword) {
+        List<MailAccount> userMailboxes = mailboxService.getUserEmails(user.getId());
+        MailAccount mailAccount = userMailboxes != null ? userMailboxes.stream()
+                .filter(a -> a != null && !Boolean.FALSE.equals(a.getActive()) && Boolean.TRUE.equals(a.getIsPrimary()))
+                .findFirst()
+                .orElseGet(() -> userMailboxes.stream()
+                        .filter(a -> a != null && !Boolean.FALSE.equals(a.getActive()))
+                        .findFirst()
+                        .orElseGet(() -> !userMailboxes.isEmpty() ? userMailboxes.get(0) : null)) : null;
+
+        if (mailAccount == null && loginIdentifier != null && !loginIdentifier.isBlank()) {
+            try {
+                MailAccount byEmail = mailboxService.getMailAccountByEmail(loginIdentifier.trim().toLowerCase(java.util.Locale.ROOT));
+                if (byEmail != null && (byEmail.getUserId() == null || byEmail.getUserId().equals(user.getId()))) {
+                    mailAccount = byEmail;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+
+        boolean needsProvisionOrRepair = mailAccount == null
+                || !Boolean.TRUE.equals(mailAccount.getActive())
+                || mailAccount.getDomainId() == null
+                || mailAccount.getMaildirPath() == null
+                || mailAccount.getMaildirPath().isBlank();
+
+        if (needsProvisionOrRepair) {
+            String overrideDomain = (com.btctech.mailapp.entity.AccountType.BUSINESS.equals(user.getAccountType())
+                    && user.getOrganization() != null
+                    && user.getOrganization().getDomain() != null
+                    && !user.getOrganization().getDomain().trim().isEmpty())
+                    ? user.getOrganization().getDomain().trim().toLowerCase(java.util.Locale.ROOT)
+                    : null;
+            MailAccount provisioned = mailboxService.provisionPrimaryMailboxForUser(user, plainPassword, overrideDomain, false);
+            if (provisioned != null) {
+                mailAccount = provisioned;
+            }
+        }
+        return mailAccount;
     }
 }
