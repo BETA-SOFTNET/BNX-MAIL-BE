@@ -12,6 +12,7 @@ import com.btctech.mailapp.repository.StarredEmailRepository;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.mail.Address;
 import jakarta.mail.MessagingException;
+import jakarta.mail.SendFailedException;
 import jakarta.mail.Session;
 import jakarta.mail.Transport;
 import jakarta.mail.internet.InternetAddress;
@@ -251,5 +252,54 @@ class MailSendServiceResilienceTest {
         assertNotNull(badResp.getBody());
         assertFalse(badResp.getBody().isSuccess());
         verify(pendingEmailService, times(1)).queuePendingEmail(any(), any(), any(), any(), any(), anyInt());
+    }
+
+    @Test
+    void describeSmtpFailureUnwrapsSendFailedAndNestedSmtpReturnCode() throws Exception {
+        class StubSmtpAddressFailedException extends MessagingException {
+            StubSmtpAddressFailedException() {
+                super("550 5.1.1 <missing@bnxmail.com>: Recipient address rejected: User unknown in virtual mailbox table");
+            }
+            public int getReturnCode() { return 550; }
+            public String getCommand() { return "RCPT TO:<missing@bnxmail.com>"; }
+            public String getAddress() { return "missing@bnxmail.com"; }
+        }
+
+        SendFailedException sfe = new SendFailedException(
+                "Invalid Addresses",
+                new StubSmtpAddressFailedException(),
+                new Address[]{new InternetAddress("accepted@bnxmail.com")},
+                new Address[0],
+                new Address[]{new InternetAddress("missing@bnxmail.com")}
+        );
+
+        String described = mailSendService.describeSmtpFailure(sfe);
+        assertTrue(described.contains("Invalid Addresses"));
+        assertTrue(described.contains("invalid=missing@bnxmail.com"));
+        assertTrue(described.contains("validSent=accepted@bnxmail.com"));
+        assertTrue(described.contains("SMTP 550"));
+        assertTrue(described.contains("cmd=RCPT TO:<missing@bnxmail.com>"));
+        assertTrue(described.contains("User unknown in virtual mailbox table"));
+    }
+
+    @Test
+    void dispatchWithLocalIpv4FallbackDoesNotRetryOnSendFailedException() throws Exception {
+        List<String> attemptedHosts = new ArrayList<>();
+        doAnswer(invocation -> {
+            Session s = invocation.getArgument(0);
+            attemptedHosts.add(s.getProperty("mail.smtp.host"));
+            throw new SendFailedException("Invalid Addresses");
+        }).when(mailSendService).sendViaTransport(any(Session.class), any(MimeMessage.class));
+
+        Session primarySession = mailSendService.createSmtpSession("localhost", "sender@bnxmail.com");
+        assertEquals("sender@bnxmail.com", primarySession.getProperty("mail.smtp.from"));
+        assertEquals("sender@bnxmail.com", mailSendService.normalizeEnvelopeSender("  \"Sender\" <sender@bnxmail.com> "));
+
+        MimeMessage msg = new MimeMessage(primarySession);
+        msg.setRecipients(MimeMessage.RecipientType.TO, InternetAddress.parse("alice@bnxmail.com"));
+
+        assertThrows(SendFailedException.class, () ->
+                mailSendService.dispatchWithLocalIpv4Fallback(primarySession, "localhost", "sender@bnxmail.com", msg));
+        assertEquals(List.of("localhost"), attemptedHosts);
     }
 }

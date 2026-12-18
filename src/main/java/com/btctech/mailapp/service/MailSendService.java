@@ -134,33 +134,34 @@ public class MailSendService {
         try {
             validateOutboundRecipients(request);
 
+            String normalizedFrom = normalizeEnvelopeSender(fromEmail);
             String primaryHost = (smtpHost != null && !smtpHost.trim().isEmpty()) ? smtpHost.trim() : "localhost";
-            log.debug("SMTP Config: host={}, port={}", primaryHost, smtpPort);
+            log.debug("SMTP Config: host={}, port={}, envelopeFrom={}", primaryHost, smtpPort, normalizedFrom);
 
-            Session session = createSmtpSession(primaryHost);
-            List<AttachmentInfo> resolvedAttachments = resolveSendAttachments(fromEmail, request);
-            MimeMessage message = buildOutboundMimeMessage(session, fromEmail, request, resolvedAttachments);
+            Session session = createSmtpSession(primaryHost, normalizedFrom);
+            List<AttachmentInfo> resolvedAttachments = resolveSendAttachments(normalizedFrom, request);
+            MimeMessage message = buildOutboundMimeMessage(session, normalizedFrom, request, resolvedAttachments);
 
             log.info("Sending email to SMTP server (attachments={})...", resolvedAttachments.size());
             String messageId = message.getHeader("Message-ID", null);
 
             log.info("Message-ID generated: {}", messageId);
-            dispatchWithLocalIpv4Fallback(session, primaryHost, message);
+            dispatchWithLocalIpv4Fallback(session, primaryHost, normalizedFrom, message);
             
             try {
-                smartImportanceService.recordEmailSentOrReplied(fromEmail, request.getTo(), request.getSubject());
+                smartImportanceService.recordEmailSentOrReplied(normalizedFrom, request.getTo(), request.getSubject());
                 if (request.getCc() != null && !request.getCc().trim().isEmpty()) {
-                    smartImportanceService.recordEmailSentOrReplied(fromEmail, request.getCc(), request.getSubject());
+                    smartImportanceService.recordEmailSentOrReplied(normalizedFrom, request.getCc(), request.getSubject());
                 }
             } catch (Exception actEx) {
                 log.debug("Could not record sent/reply activity: {}", actEx.getMessage());
             }
 
-            log.info("✓ Email sent successfully from {} to {}", fromEmail, request.getTo());
+            log.info("✓ Email sent successfully from {} to {}", normalizedFrom, request.getTo());
             
             String sentUid = null;
             if (password != null && !password.isEmpty()) {
-                sentUid = saveCopyToSent(fromEmail, password, message, isStarred, draftUid, messageId);
+                sentUid = saveCopyToSent(normalizedFrom, password, message, isStarred, draftUid, messageId);
             } else {
                 log.info("Skipping Sent folder IMAP archival (no password provided / public send)");
             }
@@ -178,8 +179,10 @@ public class MailSendService {
         } catch (MailException e) {
             throw e;
         } catch (MessagingException e) {
-            log.error("Failed to send email from {} to {}: {}", fromEmail, request.getTo(), e.getMessage());
-            throw new MailException("Failed to send email: " + e.getMessage());
+            String smtpDetail = describeSmtpFailure(e);
+            log.error("Failed to send email via SMTP ({}:{}) from {} to {} (cc={}, bcc={}): {}",
+                    smtpHost, smtpPort, fromEmail, request.getTo(), request.getCc(), request.getBcc(), smtpDetail);
+            throw new MailException("Failed to send email: " + smtpDetail);
         } catch (Exception e) {
             log.error("Unexpected error sending email: {}", e.getMessage());
             throw new MailException("Unexpected error: " + e.getMessage());
@@ -197,13 +200,14 @@ public class MailSendService {
         }
 
         try {
+            String normalizedFrom = normalizeEnvelopeSender(fromEmail);
             String primaryHost = (smtpHost != null && !smtpHost.trim().isEmpty()) ? smtpHost.trim() : "localhost";
-            Session session = createSmtpSession(primaryHost);
+            Session session = createSmtpSession(primaryHost, normalizedFrom);
 
             for (String recipient : request.getRecipients()) {
                 try {
                     MimeMessage message = new MimeMessage(session);
-                    message.setFrom(new InternetAddress(fromEmail));
+                    message.setFrom(new InternetAddress(normalizedFrom));
                     message.setRecipients(Message.RecipientType.TO, parseRecipientAddresses(recipient, true));
                     message.setSubject(request.getSubject() != null ? request.getSubject() : "", "UTF-8");
 
@@ -221,7 +225,7 @@ public class MailSendService {
                         "Message-ID generated: {}",
                         message.getHeader("Message-ID", null)
                     );
-                    dispatchWithLocalIpv4Fallback(session, primaryHost, message);
+                    dispatchWithLocalIpv4Fallback(session, primaryHost, normalizedFrom, message);
                     log.info("✓ Bulk item sent to {}", recipient);
 
                 
@@ -464,6 +468,10 @@ public class MailSendService {
     }
 
     Session createSmtpSession(String host) {
+        return createSmtpSession(host, null);
+    }
+
+    Session createSmtpSession(String host, String envelopeFrom) {
         Properties props = new Properties();
         props.put("mail.smtp.host", host);
         props.put("mail.smtp.localhost", "mail.bnxmail.com");
@@ -474,19 +482,150 @@ public class MailSendService {
         props.put("mail.smtp.timeout", "10000");
         props.put("mail.smtp.connectiontimeout", "10000");
         props.put("mail.smtp.writetimeout", "10000");
+        if (envelopeFrom != null && !envelopeFrom.trim().isEmpty()) {
+            props.put("mail.smtp.from", envelopeFrom.trim());
+        }
         return Session.getInstance(props);
     }
 
+    String normalizeEnvelopeSender(String rawFromEmail) {
+        if (rawFromEmail == null) {
+            return null;
+        }
+        String clean = rawFromEmail.trim();
+        Matcher angleMatcher = ANGLE_BRACKET_EMAIL_PATTERN.matcher(clean);
+        if (angleMatcher.matches() && angleMatcher.group(2) != null) {
+            clean = angleMatcher.group(2).trim();
+        }
+        clean = stripMatchingOuterQuotes(clean);
+        if (clean != null && clean.startsWith("<") && clean.endsWith(">")) {
+            clean = clean.substring(1, clean.length() - 1).trim();
+        }
+        return clean;
+    }
+
     void dispatchWithLocalIpv4Fallback(Session primarySession, String primaryHost, MimeMessage message) throws MessagingException {
+        dispatchWithLocalIpv4Fallback(primarySession, primaryHost, null, message);
+    }
+
+    void dispatchWithLocalIpv4Fallback(Session primarySession, String primaryHost, String envelopeFrom, MimeMessage message) throws MessagingException {
         try {
             sendViaTransport(primarySession, message);
         } catch (MessagingException primaryEx) {
-            if (!"localhost".equalsIgnoreCase(primaryHost) || !isLocalhostConnectFailure(primaryEx)) {
+            // Never retry after an active SMTP session already evaluated recipients or accepted part of a message.
+            if (primaryEx instanceof SendFailedException
+                    || !"localhost".equalsIgnoreCase(primaryHost)
+                    || !isLocalhostConnectFailure(primaryEx)) {
                 throw primaryEx;
             }
             log.warn("SMTP connection to localhost:{} failed ({}); retrying with 127.0.0.1", smtpPort, primaryEx.getMessage());
-            Session fallbackSession = createSmtpSession("127.0.0.1");
+            Session fallbackSession = createSmtpSession("127.0.0.1", envelopeFrom);
             sendViaTransport(fallbackSession, message);
+        }
+    }
+
+    String describeSmtpFailure(MessagingException root) {
+        if (root == null) {
+            return "Unknown SMTP error";
+        }
+        StringBuilder sb = new StringBuilder();
+        if (root.getMessage() != null && !root.getMessage().isBlank()) {
+            sb.append(root.getMessage().trim());
+        } else {
+            sb.append(root.getClass().getSimpleName());
+        }
+
+        if (root instanceof SendFailedException sfe) {
+            appendAddressSummary(sb, "invalid", sfe.getInvalidAddresses());
+            appendAddressSummary(sb, "validUnsent", sfe.getValidUnsentAddresses());
+            appendAddressSummary(sb, "validSent", sfe.getValidSentAddresses());
+        }
+
+        List<String> nestedDetails = new ArrayList<>();
+        Throwable cursor = (root.getNextException() != null) ? root.getNextException() : root.getCause();
+        int depth = 0;
+        while (cursor != null && depth < 10) {
+            String detail = formatSingleSmtpThrowable(cursor);
+            if (!detail.isEmpty() && !nestedDetails.contains(detail)) {
+                nestedDetails.add(detail);
+            }
+            if (cursor instanceof MessagingException me && me.getNextException() != null && me.getNextException() != cursor) {
+                cursor = me.getNextException();
+            } else if (cursor.getCause() != null && cursor.getCause() != cursor) {
+                cursor = cursor.getCause();
+            } else {
+                cursor = null;
+            }
+            depth++;
+        }
+
+        if (!nestedDetails.isEmpty()) {
+            sb.append(" [").append(String.join(" -> ", nestedDetails)).append("]");
+        }
+        return sb.toString();
+    }
+
+    private void appendAddressSummary(StringBuilder sb, String label, Address[] addresses) {
+        if (addresses == null || addresses.length == 0) {
+            return;
+        }
+        List<String> list = new ArrayList<>(addresses.length);
+        for (Address addr : addresses) {
+            if (addr != null) {
+                list.add(addr.toString());
+            }
+        }
+        if (!list.isEmpty()) {
+            sb.append(" | ").append(label).append("=").append(String.join(", ", list));
+        }
+    }
+
+    private String formatSingleSmtpThrowable(Throwable throwable) {
+        StringBuilder part = new StringBuilder();
+        Integer returnCode = invokeIntGetter(throwable, "getReturnCode");
+        String command = invokeStringGetter(throwable, "getCommand");
+        Object failedAddress = invokeObjectGetter(throwable, "getAddress");
+
+        if (returnCode != null && returnCode > 0) {
+            part.append("SMTP ").append(returnCode);
+        } else {
+            part.append(throwable.getClass().getSimpleName());
+        }
+        if (command != null && !command.isBlank()) {
+            part.append(" cmd=").append(command.replace("\r", "").replace("\n", "").trim());
+        }
+        if (failedAddress != null) {
+            part.append(" addr=").append(failedAddress);
+        }
+        if (throwable.getMessage() != null && !throwable.getMessage().isBlank()) {
+            part.append(": ").append(throwable.getMessage().replace("\r", " ").replace("\n", " ").trim());
+        }
+        return part.toString();
+    }
+
+    private Integer invokeIntGetter(Object target, String methodName) {
+        try {
+            Object res = target.getClass().getMethod(methodName).invoke(target);
+            return (res instanceof Number n) ? n.intValue() : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private String invokeStringGetter(Object target, String methodName) {
+        try {
+            Object res = target.getClass().getMethod(methodName).invoke(target);
+            return res != null ? String.valueOf(res) : null;
+        } catch (Exception ignored) {
+            return null;
+        }
+    }
+
+    private Object invokeObjectGetter(Object target, String methodName) {
+        try {
+            return target.getClass().getMethod(methodName).invoke(target);
+        } catch (Exception ignored) {
+            return null;
         }
     }
 
@@ -514,11 +653,26 @@ public class MailSendService {
 
     private boolean isLocalhostConnectFailure(Throwable throwable) {
         Throwable cursor = throwable;
-        while (cursor != null) {
-            if (cursor instanceof ConnectException || cursor instanceof UnknownHostException) {
+        int depth = 0;
+        while (cursor != null && depth < 8) {
+            if (cursor instanceof SendFailedException) {
+                return false;
+            }
+            String className = cursor.getClass().getSimpleName();
+            String msg = cursor.getMessage() != null ? cursor.getMessage().toLowerCase(Locale.ROOT) : "";
+            if (cursor instanceof ConnectException
+                    || cursor instanceof UnknownHostException
+                    || className.contains("MailConnectException")
+                    || msg.contains("couldn't connect")
+                    || msg.contains("connection refused")) {
                 return true;
             }
-            cursor = cursor.getCause();
+            if (cursor instanceof MessagingException me && me.getNextException() != null && me.getNextException() != cursor) {
+                cursor = me.getNextException();
+            } else {
+                cursor = cursor.getCause();
+            }
+            depth++;
         }
         return false;
     }
@@ -530,11 +684,12 @@ public class MailSendService {
             List<AttachmentInfo> resolvedAttachments) throws Exception {
         MimeMessage message = new MimeMessage(session);
 
+        String cleanFrom = normalizeEnvelopeSender(fromEmail);
         InternetAddress fromAddress;
         if (request.getFromName() != null && !request.getFromName().isEmpty()) {
-            fromAddress = new InternetAddress(fromEmail, request.getFromName(), "UTF-8");
+            fromAddress = new InternetAddress(cleanFrom, request.getFromName(), "UTF-8");
         } else {
-            fromAddress = new InternetAddress(fromEmail);
+            fromAddress = new InternetAddress(cleanFrom);
         }
         message.setFrom(fromAddress);
 
