@@ -207,7 +207,7 @@ class MastersIndiaGstVerificationTest {
 
         // Network outage during auth call
         RestTemplate failingTemplate = mock(RestTemplate.class);
-        when(failingTemplate.postForEntity(anyString(), any(), eq(com.btctech.mailapp.dto.mastersindia.MastersIndiaAuthResponse.class)))
+        when(failingTemplate.postForEntity(anyString(), any(), eq(String.class)))
                 .thenThrow(new ResourceAccessException("Connection timed out"));
         MastersIndiaGstService outageService = new MastersIndiaGstService(
                 failingTemplate, BASE_URL, "cid", "csec", "usr", "pwd");
@@ -314,5 +314,61 @@ class MastersIndiaGstVerificationTest {
         assertNull(personalUser.getGstin());
         verify(userRepository, never()).save(any());
         verify(mailboxService, never()).setPrimaryEmail(any(), any());
+    }
+
+    @Test
+    @DisplayName("Cancelled/Inactive GSTIN and non-boolean error or text/plain responses reject as 400 without upgrading account")
+    void cancelledInactiveAndNonBooleanErrorResponsesHandledCleanly() {
+        User businessUser = new User();
+        businessUser.setId(53L);
+        businessUser.setEmail("owner@acme.com");
+        businessUser.setAccountType(AccountType.BUSINESS);
+
+        when(jwtUtil.extractEmail("biz-jwt")).thenReturn("owner@acme.com");
+        when(jwtUtil.extractUserId("biz-jwt")).thenReturn(53L);
+        when(userService.resolveUserFromClaims(53L, "owner@acme.com")).thenReturn(businessUser);
+        when(userRepository.findById(53L)).thenReturn(Optional.of(businessUser));
+        when(userRepository.findByGstin(anyString())).thenReturn(Optional.empty());
+
+        // 1. Auth succeeds, searchgstin returns Cancelled status -> HTTP 400 without upgrading
+        mockServer.expect(once(), requestTo(BASE_URL + "/oauth/access_token"))
+                .andRespond(withSuccess("{\"access_token\":\"mi-tok\",\"expires_in\":14400}", MediaType.APPLICATION_JSON));
+        mockServer.expect(once(), requestTo(BASE_URL + "/commonapis/searchgstin?gstin=22AAAAA0000A1Z5"))
+                .andRespond(withSuccess(
+                        "{\"error\":false,\"data\":{\"gstin\":\"22AAAAA0000A1Z5\",\"lgnm\":\"Old Co\",\"sts\":\"Cancelled\"}}",
+                        MediaType.APPLICATION_JSON));
+
+        ResponseEntity<ApiResponse<String>> cancelledResp = verificationController.verifyGstAndPromote(
+                53L, Map.of("gstin", "22AAAAA0000A1Z5"), "Bearer biz-jwt");
+        assertEquals(HttpStatus.BAD_REQUEST, cancelledResp.getStatusCode());
+        assertNull(businessUser.getGstin());
+        verify(businessProfileRepository, never()).save(any());
+        verify(mailboxService, never()).setPrimaryEmail(any(), any());
+        mockServer.verify();
+        mockServer.reset();
+
+        // 2. Cached token reused, searchgstin returns text/plain with string "error" and empty data -> HTTP 400 INVALID_GSTIN (not 503 parse crash)
+        mockServer.expect(once(), requestTo(BASE_URL + "/commonapis/searchgstin?gstin=27BBBBB0000B1Z6"))
+                .andRespond(withSuccess(
+                        "{\"error\":\"GSTIN not found\",\"data\":[]}",
+                        MediaType.TEXT_PLAIN));
+
+        ResponseEntity<ApiResponse<String>> notFoundResp = verificationController.verifyGstAndPromote(
+                53L, Map.of("gstin", "27BBBBB0000B1Z6"), "Bearer biz-jwt");
+        assertEquals(HttpStatus.BAD_REQUEST, notFoundResp.getStatusCode());
+        assertEquals("INVALID_GSTIN", notFoundResp.getBody().getErrorCode());
+        assertEquals(MastersIndiaGstService.MSG_INVALID_GSTIN, notFoundResp.getBody().getMessage());
+        mockServer.verify();
+    }
+
+    @Test
+    @DisplayName("Log sanitizer redacts tokens and secrets from raw provider responses")
+    void sanitizerRedactsSensitiveFields() {
+        String raw = "{\"access_token\":\"secret-tok-123\",\"client_secret\":\"top-secret\",\"error\":\"Authorization Bearer abc.def.ghi\"}";
+        String sanitized = MastersIndiaGstService.sanitizeResponseBodyForLog(raw);
+        assertFalse(sanitized.contains("secret-tok-123"));
+        assertFalse(sanitized.contains("top-secret"));
+        assertFalse(sanitized.contains("abc.def.ghi"));
+        assertTrue(sanitized.contains("[REDACTED]"));
     }
 }

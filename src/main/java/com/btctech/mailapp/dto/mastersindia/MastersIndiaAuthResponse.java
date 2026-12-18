@@ -69,7 +69,13 @@ public class MastersIndiaAuthResponse {
         if (error instanceof Boolean b) {
             return Boolean.TRUE.equals(b);
         }
-        if (error instanceof String s && !s.isBlank() && !"false".equalsIgnoreCase(s.trim())) {
+        if (error instanceof Number n) {
+            return n.longValue() != 0L;
+        }
+        if (error instanceof String s && !s.isBlank() && !"false".equalsIgnoreCase(s.trim()) && !"0".equals(s.trim())) {
+            return true;
+        }
+        if (error != null && !(error instanceof Boolean) && !(error instanceof String)) {
             return true;
         }
         if (status instanceof Boolean b && Boolean.FALSE.equals(b)) {
@@ -77,8 +83,8 @@ public class MastersIndiaAuthResponse {
         }
         if (status instanceof String s) {
             String clean = s.trim();
-            if ("false".equalsIgnoreCase(clean) || "error".equalsIgnoreCase(clean) || "failed".equalsIgnoreCase(clean)
-                    || "failure".equalsIgnoreCase(clean)) {
+            if ("false".equalsIgnoreCase(clean) || "0".equals(clean) || "error".equalsIgnoreCase(clean)
+                    || "failed".equalsIgnoreCase(clean) || "failure".equalsIgnoreCase(clean)) {
                 return true;
             }
         }
@@ -94,6 +100,12 @@ public class MastersIndiaAuthResponse {
         }
         if (error instanceof String s && !s.isBlank()) {
             return s.trim();
+        }
+        if (error instanceof java.util.Map<?, ?> map && !map.isEmpty()) {
+            Object msg = map.get("message") != null ? map.get("message") : map.get("error_description");
+            if (msg != null && !String.valueOf(msg).isBlank()) {
+                return String.valueOf(msg).trim();
+            }
         }
         return null;
     }
