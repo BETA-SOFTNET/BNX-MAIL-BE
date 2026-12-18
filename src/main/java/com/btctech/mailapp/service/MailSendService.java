@@ -17,6 +17,7 @@ import jakarta.activation.FileDataSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.scheduling.annotation.Async;
 import jakarta.mail.*;
+import jakarta.mail.internet.AddressException;
 import jakarta.mail.internet.InternetAddress;
 import jakarta.mail.internet.MimeMessage;
 import jakarta.mail.internet.MimeBodyPart;
@@ -29,6 +30,8 @@ import org.springframework.stereotype.Service;
 
 import java.io.File;
 import java.io.IOException;
+import java.net.ConnectException;
+import java.net.UnknownHostException;
 import java.nio.file.Files;
 import java.util.ArrayList;
 import java.util.List;
@@ -128,19 +131,12 @@ public class MailSendService {
         }
         
         try {
-            Properties props = new Properties();
-            props.put("mail.smtp.host", smtpHost);
-            props.put("mail.smtp.localhost", "mail.bnxmail.com");
-            props.put("mail.smtp.port", String.valueOf(smtpPort));
-            props.put("mail.smtp.auth", "false"); 
-            props.put("mail.smtp.starttls.enable", "false"); 
-            props.put("mail.smtp.ssl.trust", "*");
-            props.put("mail.smtp.timeout", "10000"); 
-            props.put("mail.smtp.connectiontimeout", "10000");
-            
-            log.debug("SMTP Config: host={}, port={}", smtpHost, smtpPort);
-            
-            Session session = Session.getInstance(props);
+            validateOutboundRecipients(request);
+
+            String primaryHost = (smtpHost != null && !smtpHost.trim().isEmpty()) ? smtpHost.trim() : "localhost";
+            log.debug("SMTP Config: host={}, port={}", primaryHost, smtpPort);
+
+            Session session = createSmtpSession(primaryHost);
             List<AttachmentInfo> resolvedAttachments = resolveSendAttachments(fromEmail, request);
             MimeMessage message = buildOutboundMimeMessage(session, fromEmail, request, resolvedAttachments);
 
@@ -148,11 +144,7 @@ public class MailSendService {
             String messageId = message.getHeader("Message-ID", null);
 
             log.info("Message-ID generated: {}", messageId);
-            // Transport.send(message);
-            Transport transport = session.getTransport("smtp");
-            transport.connect();
-            transport.sendMessage(message, message.getAllRecipients());
-            transport.close();
+            dispatchWithLocalIpv4Fallback(session, primaryHost, message);
             
             try {
                 smartImportanceService.recordEmailSentOrReplied(fromEmail, request.getTo(), request.getSubject());
@@ -204,48 +196,31 @@ public class MailSendService {
         }
 
         try {
-            Properties props = new Properties();
-            props.put("mail.smtp.host", smtpHost);
-            props.put("mail.smtp.localhost", "mail.bnxmail.com");
-            props.put("mail.smtp.port", String.valueOf(smtpPort));
-            props.put("mail.smtp.auth", "false");
-            props.put("mail.smtp.starttls.enable", "false");
-            props.put("mail.smtp.timeout", "10000");
-
-            Session session = Session.getInstance(props);
+            String primaryHost = (smtpHost != null && !smtpHost.trim().isEmpty()) ? smtpHost.trim() : "localhost";
+            Session session = createSmtpSession(primaryHost);
 
             for (String recipient : request.getRecipients()) {
                 try {
                     MimeMessage message = new MimeMessage(session);
-                    // message.setHeader(
-                    //     "Message-ID",
-                    //     "<" + java.util.UUID.randomUUID() + "@mail.bnxmail.com>"
-                    // );
                     message.setFrom(new InternetAddress(fromEmail));
-                    message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(recipient));
-                    message.setSubject(request.getSubject());
+                    message.setRecipients(Message.RecipientType.TO, parseRecipientAddresses(recipient, true));
+                    message.setSubject(request.getSubject() != null ? request.getSubject() : "", "UTF-8");
 
                     if (request.getIsHtml() != null && request.getIsHtml()) {
-                        message.setContent(request.getBody(), "text/html; charset=utf-8");
+                        message.setContent(request.getBody() != null ? request.getBody() : "", "text/html; charset=utf-8");
                     } else {
-                        message.setText(request.getBody(), "utf-8");
+                        message.setText(request.getBody() != null ? request.getBody() : "", "utf-8");
                     }
 
-                message.saveChanges();
-                String messageId =
-                    "<" + UUID.randomUUID() + "@mail.bnxmail.com>";
-
+                    message.saveChanges();
+                    String messageId = "<" + UUID.randomUUID() + "@mail.bnxmail.com>";
                     message.setHeader("Message-ID", messageId);
 
                     log.info(
                         "Message-ID generated: {}",
                         message.getHeader("Message-ID", null)
                     );
-                    // Transport.send(message);
-                    Transport transport = session.getTransport("smtp");
-                    transport.connect();
-                    transport.sendMessage(message, message.getAllRecipients());
-                    transport.close();
+                    dispatchWithLocalIpv4Fallback(session, primaryHost, message);
                     log.info("✓ Bulk item sent to {}", recipient);
 
                 
@@ -258,6 +233,110 @@ public class MailSendService {
         } catch (Exception e) {
             log.error("Critical error in bulk send for {}: {}", fromEmail, e.getMessage());
         }
+    }
+
+    public void validateOutboundRecipients(SendMailRequest request) {
+        if (request == null) {
+            throw new MailException("Mail request cannot be null");
+        }
+        InternetAddress[] toAddresses = parseRecipientAddresses(request.getTo(), false);
+        InternetAddress[] ccAddresses = parseRecipientAddresses(request.getCc(), false);
+        InternetAddress[] bccAddresses = parseRecipientAddresses(request.getBcc(), false);
+
+        if (toAddresses.length == 0 && ccAddresses.length == 0 && bccAddresses.length == 0) {
+            throw new MailException("At least one valid recipient email address is required");
+        }
+    }
+
+    InternetAddress[] parseRecipientAddresses(String rawRecipients, boolean required) {
+        if (rawRecipients == null || rawRecipients.trim().isEmpty()) {
+            if (required) {
+                throw new MailException("Recipient email address is required");
+            }
+            return new InternetAddress[0];
+        }
+        try {
+            InternetAddress[] parsed = InternetAddress.parse(rawRecipients, false);
+            List<InternetAddress> valid = new ArrayList<>();
+            for (InternetAddress candidate : parsed) {
+                if (candidate == null || candidate.getAddress() == null) {
+                    continue;
+                }
+                String trimmed = candidate.getAddress().trim();
+                if (trimmed.isEmpty()) {
+                    continue;
+                }
+                candidate.setAddress(trimmed);
+                candidate.validate();
+                valid.add(candidate);
+            }
+            if (required && valid.isEmpty()) {
+                throw new MailException("At least one valid recipient email address is required");
+            }
+            return valid.toArray(new InternetAddress[0]);
+        } catch (AddressException e) {
+            throw new MailException("Invalid recipient email address: " + e.getMessage());
+        }
+    }
+
+    Session createSmtpSession(String host) {
+        Properties props = new Properties();
+        props.put("mail.smtp.host", host);
+        props.put("mail.smtp.localhost", "mail.bnxmail.com");
+        props.put("mail.smtp.port", String.valueOf(smtpPort));
+        props.put("mail.smtp.auth", "false");
+        props.put("mail.smtp.starttls.enable", "false");
+        props.put("mail.smtp.ssl.trust", "*");
+        props.put("mail.smtp.timeout", "10000");
+        props.put("mail.smtp.connectiontimeout", "10000");
+        props.put("mail.smtp.writetimeout", "10000");
+        return Session.getInstance(props);
+    }
+
+    void dispatchWithLocalIpv4Fallback(Session primarySession, String primaryHost, MimeMessage message) throws MessagingException {
+        try {
+            sendViaTransport(primarySession, message);
+        } catch (MessagingException primaryEx) {
+            if (!"localhost".equalsIgnoreCase(primaryHost) || !isLocalhostConnectFailure(primaryEx)) {
+                throw primaryEx;
+            }
+            log.warn("SMTP connection to localhost:{} failed ({}); retrying with 127.0.0.1", smtpPort, primaryEx.getMessage());
+            Session fallbackSession = createSmtpSession("127.0.0.1");
+            sendViaTransport(fallbackSession, message);
+        }
+    }
+
+    void sendViaTransport(Session session, MimeMessage message) throws MessagingException {
+        Transport transport = session.getTransport("smtp");
+        sendUsingTransport(transport, message);
+    }
+
+    void sendUsingTransport(Transport transport, MimeMessage message) throws MessagingException {
+        Address[] recipients = message.getAllRecipients();
+        if (recipients == null || recipients.length == 0) {
+            throw new MailException("No valid recipients specified for outbound message");
+        }
+        try {
+            transport.connect();
+            transport.sendMessage(message, recipients);
+        } finally {
+            try {
+                transport.close();
+            } catch (MessagingException closeEx) {
+                log.debug("Failed to close SMTP transport cleanly: {}", closeEx.getMessage());
+            }
+        }
+    }
+
+    private boolean isLocalhostConnectFailure(Throwable throwable) {
+        Throwable cursor = throwable;
+        while (cursor != null) {
+            if (cursor instanceof ConnectException || cursor instanceof UnknownHostException) {
+                return true;
+            }
+            cursor = cursor.getCause();
+        }
+        return false;
     }
 
     MimeMessage buildOutboundMimeMessage(
@@ -274,17 +353,27 @@ public class MailSendService {
             fromAddress = new InternetAddress(fromEmail);
         }
         message.setFrom(fromAddress);
-        message.setRecipients(Message.RecipientType.TO, InternetAddress.parse(request.getTo()));
 
-        if (request.getCc() != null && !request.getCc().isEmpty()) {
-            message.setRecipients(Message.RecipientType.CC, InternetAddress.parse(request.getCc()));
+        InternetAddress[] toAddresses = parseRecipientAddresses(request.getTo(), false);
+        if (toAddresses.length > 0) {
+            message.setRecipients(Message.RecipientType.TO, toAddresses);
         }
 
-        if (request.getBcc() != null && !request.getBcc().isEmpty()) {
-            message.setRecipients(Message.RecipientType.BCC, InternetAddress.parse(request.getBcc()));
+        InternetAddress[] ccAddresses = parseRecipientAddresses(request.getCc(), false);
+        if (ccAddresses.length > 0) {
+            message.setRecipients(Message.RecipientType.CC, ccAddresses);
         }
 
-        message.setSubject(request.getSubject(), "UTF-8");
+        InternetAddress[] bccAddresses = parseRecipientAddresses(request.getBcc(), false);
+        if (bccAddresses.length > 0) {
+            message.setRecipients(Message.RecipientType.BCC, bccAddresses);
+        }
+
+        if (toAddresses.length == 0 && ccAddresses.length == 0 && bccAddresses.length == 0) {
+            throw new MailException("At least one valid recipient email address is required");
+        }
+
+        message.setSubject(request.getSubject() != null ? request.getSubject() : "", "UTF-8");
 
         if (request.getInReplyTo() != null && !request.getInReplyTo().trim().isEmpty()) {
             message.setHeader("In-Reply-To", request.getInReplyTo().trim());

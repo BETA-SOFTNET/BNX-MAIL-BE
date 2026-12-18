@@ -120,6 +120,13 @@ public class MailSendController {
             int delaySeconds = request.getUndoDelay() != null ? request.getUndoDelay() : 5;
             boolean isStarred = Boolean.TRUE.equals(request.getIsStarred()) || Boolean.TRUE.equals(request.getStarred());
 
+            try {
+                mailSendService.validateOutboundRecipients(request);
+            } catch (MailException validationEx) {
+                return ResponseEntity.badRequest()
+                        .body(ApiResponse.error(validationEx.getMessage()));
+            }
+
             if (delaySeconds > 0) {
                 // Delayed delivery with 5-second Undo Send window
                 try {
