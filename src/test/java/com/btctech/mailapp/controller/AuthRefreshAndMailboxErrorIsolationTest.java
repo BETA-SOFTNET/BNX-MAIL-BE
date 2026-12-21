@@ -279,4 +279,78 @@ class AuthRefreshAndMailboxErrorIsolationTest {
         assertEquals(401, entityMissingRes.getStatusCode().value());
         assertEquals("REFRESH_TOKEN_INVALID", entityMissingRes.getBody().getErrorCode());
     }
+
+    @Test
+    @DisplayName("AuthController.login avoids outer @Transactional deadlock and redundant mailbox queries for healthy users")
+    void testLoginAvoidsOuterTransactionAndDuplicateMailboxQueries() throws Exception {
+        java.lang.reflect.Method loginMethod = AuthController.class.getMethod(
+                "login",
+                com.btctech.mailapp.dto.LoginRequest.class,
+                jakarta.servlet.http.HttpServletRequest.class
+        );
+        assertNull(
+                loginMethod.getAnnotation(org.springframework.transaction.annotation.Transactional.class),
+                "AuthController.login must not wrap REQUIRES_NEW session creation in an outer @Transactional block"
+        );
+
+        UserService userService = mock(UserService.class);
+        MailboxService mailboxService = mock(MailboxService.class);
+        SessionService sessionService = mock(SessionService.class);
+        AuthService authService = mock(AuthService.class);
+        SystemSettingRepository sysSettings = mock(SystemSettingRepository.class);
+        BusinessProfileRepository bpRepo = mock(BusinessProfileRepository.class);
+        UserRepository userRepo = mock(UserRepository.class);
+
+        AuthController controller = new AuthController(
+                userService, mailboxService, jwtUtil, sessionService, authService,
+                mock(TwoFactorService.class), sysSettings, bpRepo, userRepo
+        );
+
+        User healthyUser = new User();
+        healthyUser.setId(404L);
+        healthyUser.setUsername("fastuser");
+        healthyUser.setEmail("fastuser@bnxmail.com");
+        healthyUser.setActive(true);
+        healthyUser.setWelcomeEmailSent(true);
+        healthyUser.setTwoFactorEnabled(false);
+
+        com.btctech.mailapp.entity.MailAccount healthyBox = new com.btctech.mailapp.entity.MailAccount();
+        healthyBox.setId(909L);
+        healthyBox.setUserId(404L);
+        healthyBox.setEmail("fastuser@bnxmail.com");
+        healthyBox.setActive(true);
+        healthyBox.setIsPrimary(true);
+        healthyBox.setDomainId(2L);
+        healthyBox.setMaildirPath("/var/mail/vmail/bnxmail.com/fastuser");
+        healthyBox.setEncryptedPassword("ENC_PW");
+
+        when(sysSettings.findById("maintenance_mode")).thenReturn(java.util.Optional.empty());
+        when(userService.authenticate("fastuser@bnxmail.com", "Secret!123"))
+                .thenReturn(new UserService.LoginResult(healthyUser, false, null));
+        when(mailboxService.getUserEmails(404L)).thenReturn(java.util.List.of(healthyBox));
+        when(authService.createRefreshToken(eq(healthyUser), any(), any())).thenReturn("refresh-fast");
+        when(authService.buildLoginResponse(eq(healthyUser), eq(false), anyString(), eq("refresh-fast"), eq(java.util.List.of(healthyBox))))
+                .thenReturn(LoginResponseData.builder()
+                        .userId(404L)
+                        .email("fastuser@bnxmail.com")
+                        .accessToken("access-fast")
+                        .refreshToken("refresh-fast")
+                        .build());
+
+        com.btctech.mailapp.dto.LoginRequest req = new com.btctech.mailapp.dto.LoginRequest();
+        req.setEmail("fastuser@bnxmail.com");
+        req.setPassword("Secret!123");
+
+        MockHttpServletRequest httpReq = new MockHttpServletRequest();
+        httpReq.setRemoteAddr("127.0.0.1");
+
+        var res = controller.login(req, httpReq);
+        assertEquals(200, res.getStatusCode().value());
+
+        verify(mailboxService, times(1)).getUserEmails(404L);
+        verify(mailboxService, never()).provisionPrimaryMailboxForUser(any(), any(), any(), anyBoolean());
+        verify(authService, times(1)).buildLoginResponse(
+                eq(healthyUser), eq(false), anyString(), eq("refresh-fast"), eq(java.util.List.of(healthyBox))
+        );
+    }
 }

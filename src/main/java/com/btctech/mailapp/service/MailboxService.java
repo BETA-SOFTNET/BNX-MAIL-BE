@@ -397,7 +397,7 @@ public class MailboxService {
                     fullEmail, existing.getId(), existing.getDomainId());
         }
 
-        ensureMailboxProvisioned(fullEmail);
+        ensureMailboxProvisioned(fullEmail, existing);
 
         if (user.getEmail() == null || user.getEmail().trim().isEmpty()) {
             user.setEmail(fullEmail);
@@ -449,6 +449,10 @@ public class MailboxService {
                     : (user.getUsername() != null ? user.getUsername().trim().toLowerCase(java.util.Locale.ROOT) : "user#" + user.getId());
             try {
                 List<MailAccount> beforeBoxes = mailAccountRepository.findByUserId(user.getId());
+                if (isMailboxCollectionHealthy(beforeBoxes)) {
+                    alreadyHealthyCount++;
+                    continue;
+                }
                 boolean hadBox = beforeBoxes != null && !beforeBoxes.isEmpty();
                 String overrideDomain = (com.btctech.mailapp.entity.AccountType.BUSINESS.equals(user.getAccountType())
                         && user.getOrganization() != null
@@ -483,6 +487,33 @@ public class MailboxService {
                 skippedInactiveCount,
                 failedAccounts
         );
+    }
+
+    private boolean isMailboxCollectionHealthy(List<MailAccount> boxes) {
+        if (boxes == null || boxes.isEmpty()) {
+            return false;
+        }
+        MailAccount primaryHealthy = null;
+        for (MailAccount box : boxes) {
+            if (box == null) {
+                continue;
+            }
+            if (!Boolean.TRUE.equals(box.getActive())
+                    || box.getDomainId() == null
+                    || box.getEmail() == null
+                    || box.getEmail().isBlank()
+                    || box.getPassword() == null
+                    || box.getPassword().isBlank()
+                    || box.getMaildirPath() == null
+                    || box.getMaildirPath().isBlank()) {
+                return false;
+            }
+            if (Boolean.TRUE.equals(box.getIsPrimary())
+                    && hasMaildirStructure(new File(box.getMaildirPath().trim()))) {
+                primaryHealthy = box;
+            }
+        }
+        return primaryHealthy != null;
     }
     
     public boolean createMailboxDirectory(String emailName, String activeDomain) {
@@ -560,6 +591,10 @@ public class MailboxService {
      * or replacing an existing populated Maildir path.
      */
     public void ensureMailboxProvisioned(String email) {
+        ensureMailboxProvisioned(email, null);
+    }
+
+    private void ensureMailboxProvisioned(String email, MailAccount preloadedAccount) {
         if (email == null || email.trim().isEmpty() || !email.contains("@")) return;
         try {
             String cleanEmail = email.trim().toLowerCase(java.util.Locale.ROOT);
@@ -570,7 +605,9 @@ public class MailboxService {
             String expectedPath = storageBase + "/" + domain + "/" + emailName;
             File expectedDir = new File(expectedPath);
 
-            MailAccount existingAccount = findMailAccountIgnoreCase(cleanEmail);
+            MailAccount existingAccount = preloadedAccount != null
+                    ? preloadedAccount
+                    : findMailAccountIgnoreCase(cleanEmail);
             if (existingAccount != null && existingAccount.getMaildirPath() != null
                     && !existingAccount.getMaildirPath().trim().isEmpty()) {
                 String currentPath = existingAccount.getMaildirPath().trim();

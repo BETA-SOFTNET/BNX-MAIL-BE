@@ -1474,7 +1474,14 @@ public class AuthService {
      */
     public LoginResponseData buildLoginResponse(User user, boolean autoUpgraded, String accessToken,
             String refreshToken) {
-        List<MailAccount> userMailboxes = mailboxService.getUserEmails(user.getId());
+        return buildLoginResponse(user, autoUpgraded, accessToken, refreshToken, null);
+    }
+
+    public LoginResponseData buildLoginResponse(User user, boolean autoUpgraded, String accessToken,
+            String refreshToken, List<MailAccount> preloadedMailboxes) {
+        List<MailAccount> userMailboxes = preloadedMailboxes != null
+                ? preloadedMailboxes
+                : mailboxService.getUserEmails(user.getId());
 
         List<LoginResponseData.MailboxSummary> boxSummaries = userMailboxes != null ? userMailboxes.stream()
                 .map(box -> LoginResponseData.MailboxSummary.builder()

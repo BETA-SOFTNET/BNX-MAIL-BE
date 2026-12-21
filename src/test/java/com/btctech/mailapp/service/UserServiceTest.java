@@ -563,4 +563,31 @@ class UserServiceTest {
         assertEquals("/var/mail/vmail/btctech.shop/legacyholder", legacyBox.getMaildirPath(),
                 "Must preserve original maildir_path");
     }
+
+    @Test
+    @DisplayName("21. authenticate short-circuits via single Tier 1 lookup when direct MailAccount owner password matches")
+    void testAuthenticate_Tier1DirectOwnerFastPathSkipsFallbackQueries() {
+        User fastUser = new User();
+        fastUser.setId(95L);
+        fastUser.setUsername("quicklogin");
+        fastUser.setEmail("quicklogin@bnxmail.com");
+        fastUser.setPassword("$2a$10$fastHashValue");
+        fastUser.setActive(true);
+
+        when(userRepository.findAllByMailAccountEmailIgnoreCase("quicklogin@bnxmail.com"))
+                .thenReturn(List.of(fastUser));
+        when(passwordEncoder.matches("QuickPass!1", "$2a$10$fastHashValue")).thenReturn(true);
+
+        UserService.LoginResult result = userService.authenticate("QuickLogin@BNXMAIL.com", "QuickPass!1");
+
+        assertEquals(95L, result.getUser().getId());
+        verify(userRepository, times(1)).findAllByMailAccountEmailIgnoreCase("quicklogin@bnxmail.com");
+        verify(userRepository, never()).findByEmail(anyString());
+        verify(userRepository, never()).findByMailAccountEmailIgnoreCase(anyString());
+        verify(userRepository, never()).findByIdentifierIgnoreCase(anyString());
+        verify(userRepository, never()).findFirstByEmailIgnoreCase(anyString());
+        verify(userRepository, never()).findByUsernameIgnoreCase(anyString());
+        verify(userRepository, never()).findFirstByRecoveryEmailIgnoreCase(anyString());
+        verify(mailAccountRepository, never()).findByUserId(any());
+    }
 }

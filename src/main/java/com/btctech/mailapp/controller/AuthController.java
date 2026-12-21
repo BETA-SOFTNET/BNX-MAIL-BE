@@ -400,11 +400,11 @@ public class AuthController {
      * STEP 3: Login with EMAIL + password (Enterprise Version)
      */
     @PostMapping("/login")
-    @Transactional
     public ResponseEntity<?> login(
             @Valid @RequestBody LoginRequest request,
             jakarta.servlet.http.HttpServletRequest httpRequest) {
 
+        long loginStartNs = System.nanoTime();
         log.info("Enterprise Login request for: {}", request.getEmail());
 
         SystemSetting maintenanceSetting = systemSettingRepository.findById("maintenance_mode").orElse(null);
@@ -416,9 +416,11 @@ public class AuthController {
             }
         }
 
-        // 1. Authenticate & Detect Upgrade
+        // 1. Authenticate & Detect Upgrade (runs in its own short transaction so DB connection releases immediately)
+        long authStartNs = System.nanoTime();
         com.btctech.mailapp.service.UserService.LoginResult result = userService.authenticate(request.getEmail(),
                 request.getPassword());
+        long authenticateMs = (System.nanoTime() - authStartNs) / 1_000_000L;
         User user = result.getUser();
 
         // Mark existing user so they never receive duplicate welcome emails
@@ -469,11 +471,17 @@ public class AuthController {
             Map<String, Object> challengeData = new HashMap<>();
             challengeData.put("status", "2FA_REQUIRED");
             challengeData.put("tempToken", tempToken);
+            log.info("[LOGIN TIMING] identifier={} userId={} 2faChallenge=true totalMs={} authenticateMs={}",
+                    request.getEmail(), user.getId(), (System.nanoTime() - loginStartNs) / 1_000_000L, authenticateMs);
             return ResponseEntity.ok(ApiResponse.success(challengeData, "Two-factor authentication required"));
         }
 
-        // 4. Resolve or provision primary active mailbox account safely
-        MailAccount mailAccount = resolveOrProvisionLoginMailbox(user, request.getEmail(), request.getPassword());
+        // 4. Resolve or provision primary active mailbox account safely (reusing fetched mailboxes for response)
+        long mailboxStartNs = System.nanoTime();
+        ResolvedLoginMailbox resolvedMailbox = resolveOrProvisionLoginMailboxWithList(
+                user, request.getEmail(), request.getPassword(), result.getOrganizationDomain());
+        long mailboxMs = (System.nanoTime() - mailboxStartNs) / 1_000_000L;
+        MailAccount mailAccount = resolvedMailbox.primary();
 
         String identifier = (mailAccount != null && mailAccount.getEmail() != null)
                 ? mailAccount.getEmail().trim().toLowerCase()
@@ -481,6 +489,7 @@ public class AuthController {
                         : user.getUsername().trim().toLowerCase());
 
         // 5. Generate Dual Tokens with consistent identifier
+        long sessionStartNs = System.nanoTime();
         String accessToken = jwtUtil.generateTokenForUser(user, identifier);
         String refreshToken = authService.createRefreshToken(user, ipAddress, userAgent);
 
@@ -502,10 +511,22 @@ public class AuthController {
                 }
             }
         }
+        long sessionMs = (System.nanoTime() - sessionStartNs) / 1_000_000L;
 
         // 8. Build Rich SaaS Response
+        long responseStartNs = System.nanoTime();
         com.btctech.mailapp.dto.LoginResponseData data = authService.buildLoginResponse(user, result.isAutoUpgraded(),
-                accessToken, refreshToken);
+                accessToken, refreshToken, resolvedMailbox.mailboxes());
+        long responseMs = (System.nanoTime() - responseStartNs) / 1_000_000L;
+        long totalMs = (System.nanoTime() - loginStartNs) / 1_000_000L;
+
+        if (totalMs > 2000L) {
+            log.warn("[LOGIN SLOW] identifier={} userId={} totalMs={} authenticateMs={} mailboxMs={} sessionMs={} responseMs={}",
+                    identifier, user.getId(), totalMs, authenticateMs, mailboxMs, sessionMs, responseMs);
+        } else {
+            log.info("[LOGIN TIMING] identifier={} userId={} totalMs={} authenticateMs={} mailboxMs={} sessionMs={} responseMs={}",
+                    identifier, user.getId(), totalMs, authenticateMs, mailboxMs, sessionMs, responseMs);
+        }
 
         return ResponseEntity.ok(
                 ApiResponse.success(data, "Login successful"));
@@ -1070,15 +1091,19 @@ public class AuthController {
         }
     }
 
+    private record ResolvedLoginMailbox(MailAccount primary, List<MailAccount> mailboxes) {}
+
     private MailAccount resolveOrProvisionLoginMailbox(User user, String loginIdentifier, String plainPassword) {
+        return resolveOrProvisionLoginMailboxWithList(user, loginIdentifier, plainPassword, null).primary();
+    }
+
+    private ResolvedLoginMailbox resolveOrProvisionLoginMailboxWithList(
+            User user,
+            String loginIdentifier,
+            String plainPassword,
+            String preResolvedOrgDomain) {
         List<MailAccount> userMailboxes = mailboxService.getUserEmails(user.getId());
-        MailAccount mailAccount = userMailboxes != null ? userMailboxes.stream()
-                .filter(a -> a != null && !Boolean.FALSE.equals(a.getActive()) && Boolean.TRUE.equals(a.getIsPrimary()))
-                .findFirst()
-                .orElseGet(() -> userMailboxes.stream()
-                        .filter(a -> a != null && !Boolean.FALSE.equals(a.getActive()))
-                        .findFirst()
-                        .orElseGet(() -> !userMailboxes.isEmpty() ? userMailboxes.get(0) : null)) : null;
+        MailAccount mailAccount = pickPrimaryLoginMailbox(userMailboxes);
 
         if (mailAccount == null && loginIdentifier != null && !loginIdentifier.isBlank()) {
             try {
@@ -1097,17 +1122,44 @@ public class AuthController {
                 || mailAccount.getMaildirPath().isBlank();
 
         if (needsProvisionOrRepair) {
-            String overrideDomain = (com.btctech.mailapp.entity.AccountType.BUSINESS.equals(user.getAccountType())
-                    && user.getOrganization() != null
-                    && user.getOrganization().getDomain() != null
-                    && !user.getOrganization().getDomain().trim().isEmpty())
-                    ? user.getOrganization().getDomain().trim().toLowerCase(java.util.Locale.ROOT)
-                    : null;
+            String overrideDomain = preResolvedOrgDomain;
+            if ((overrideDomain == null || overrideDomain.isBlank())
+                    && com.btctech.mailapp.entity.AccountType.BUSINESS.equals(user.getAccountType())) {
+                try {
+                    if (user.getOrganization() != null
+                            && user.getOrganization().getDomain() != null
+                            && !user.getOrganization().getDomain().trim().isEmpty()) {
+                        overrideDomain = user.getOrganization().getDomain().trim().toLowerCase(java.util.Locale.ROOT);
+                    }
+                } catch (Exception ignored) {
+                }
+            }
             MailAccount provisioned = mailboxService.provisionPrimaryMailboxForUser(user, plainPassword, overrideDomain, false);
             if (provisioned != null) {
                 mailAccount = provisioned;
+                List<MailAccount> refreshedMailboxes = mailboxService.getUserEmails(user.getId());
+                if (refreshedMailboxes != null && !refreshedMailboxes.isEmpty()) {
+                    userMailboxes = refreshedMailboxes;
+                } else {
+                    userMailboxes = java.util.List.of(provisioned);
+                }
             }
         }
-        return mailAccount;
+        return new ResolvedLoginMailbox(
+                mailAccount,
+                userMailboxes != null ? userMailboxes : java.util.Collections.emptyList());
+    }
+
+    private MailAccount pickPrimaryLoginMailbox(List<MailAccount> userMailboxes) {
+        if (userMailboxes == null || userMailboxes.isEmpty()) {
+            return null;
+        }
+        return userMailboxes.stream()
+                .filter(a -> a != null && !Boolean.FALSE.equals(a.getActive()) && Boolean.TRUE.equals(a.getIsPrimary()))
+                .findFirst()
+                .orElseGet(() -> userMailboxes.stream()
+                        .filter(a -> a != null && !Boolean.FALSE.equals(a.getActive()))
+                        .findFirst()
+                        .orElseGet(() -> userMailboxes.get(0)));
     }
 }
