@@ -4,3 +4,10 @@ spring:
       enabled: true
       max-file-size: ${MAIL_MAX_ATTACHMENT_SIZE:25MB}
       max-request-size: ${MAIL_MAX_REQUEST_SIZE:30MB}
+
+mastersindia:
+  api-base-url: ${MASTERS_INDIA_API_BASE_URL:${MASTERSINDIA_API_BASE_URL:https://commonapi.mastersindia.co}}
+  client-id: ${MASTERS_INDIA_CLIENT_ID:${MASTERSINDIA_CLIENT_ID:}}
+  client-secret: ${MASTERS_INDIA_CLIENT_SECRET:${MASTERSINDIA_CLIENT_SECRET:}}
+  username: ${MASTERS_INDIA_USERNAME:${MASTERSINDIA_USERNAME:}}
+  password: ${MASTERS_INDIA_PASSWORD:${MASTERSINDIA_PASSWORD:}}

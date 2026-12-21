@@ -471,4 +471,39 @@ class MastersIndiaGstVerificationTest {
 
         mockServer.verify();
     }
+
+    @Test
+    @DisplayName("Masters India AutoTax API contract: auth JSON body, headers, query param, tradeNam parsing, and no upgrade/promotion before Active check")
+    void apiContractRegressionTestMatchesDocumentedSpecExactly() {
+        mockServer.expect(once(), requestTo(BASE_URL + "/oauth/access_token"))
+                .andExpect(method(HttpMethod.POST))
+                .andExpect(header("Content-Type", MediaType.APPLICATION_JSON_VALUE))
+                .andExpect(jsonPath("$.username").value("test-user"))
+                .andExpect(jsonPath("$.password").value("test-pass"))
+                .andExpect(jsonPath("$.client_id").value("test-client-id"))
+                .andExpect(jsonPath("$.client_secret").value("test-client-secret"))
+                .andExpect(jsonPath("$.grant_type").value("password"))
+                .andRespond(withSuccess(
+                        "{\"access_token\":\"contract-tok-1\",\"expires_in\":14400,\"token_type\":\"bearer\"}",
+                        MediaType.APPLICATION_JSON));
+
+        mockServer.expect(once(), requestTo(BASE_URL + "/commonapis/searchgstin?gstin=24AAAAA0000A1Z8"))
+                .andExpect(method(HttpMethod.GET))
+                .andExpect(header("Content-Type", MediaType.APPLICATION_JSON_VALUE))
+                .andExpect(header("Authorization", "Bearer contract-tok-1"))
+                .andExpect(header("client_id", "test-client-id"))
+                .andRespond(withSuccess(
+                        "{\"error\":false,\"data\":{\"gstin\":\"24AAAAA0000A1Z8\",\"lgnm\":\"Sample Legal Name\",\"tradeNam\":\"Sample Trade Name\",\"sts\":\"Active\"}}",
+                        MediaType.APPLICATION_JSON));
+
+        MastersIndiaGstResponse parsed = gstService.verifyGstin("24aaaaa0000a1z8");
+        assertEquals(Boolean.FALSE, parsed.getError());
+        assertNotNull(parsed.getData());
+        assertEquals("24AAAAA0000A1Z8", parsed.getData().getGstin());
+        assertEquals("Sample Legal Name", parsed.getData().getLgnm());
+        assertEquals("Sample Trade Name", parsed.getData().getTradeNam());
+        assertEquals("Active", parsed.getData().getSts());
+
+        mockServer.verify();
+    }
 }
