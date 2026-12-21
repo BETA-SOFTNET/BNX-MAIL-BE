@@ -371,4 +371,104 @@ class MastersIndiaGstVerificationTest {
         assertFalse(sanitized.contains("abc.def.ghi"));
         assertTrue(sanitized.contains("[REDACTED]"));
     }
+
+    @Test
+    @DisplayName("AuthController.verifyBusiness preserves 503 provider errorCode cleanly and verifies GSTIN & LARGE_BUSINESS registration flows")
+    void verifyBusinessPreserves503AndHandlesValidInvalidAndInactiveGstins() {
+        com.btctech.mailapp.repository.SystemSettingRepository sysSettings =
+                mock(com.btctech.mailapp.repository.SystemSettingRepository.class);
+        com.btctech.mailapp.controller.AuthController authController =
+                new com.btctech.mailapp.controller.AuthController(
+                        userService,
+                        mailboxService,
+                        jwtUtil,
+                        mock(SessionService.class),
+                        mock(AuthService.class),
+                        mock(TwoFactorService.class),
+                        sysSettings,
+                        businessProfileRepository,
+                        userRepository
+                );
+        org.springframework.test.util.ReflectionTestUtils.setField(authController, "mastersIndiaGstService", gstService);
+
+        when(businessProfileRepository.existsByGstin(anyString())).thenReturn(false);
+        when(userRepository.findByGstin(anyString())).thenReturn(Optional.empty());
+
+        // 1. Provider auth failure during registration -> MUST return HTTP 503 with safe errorCode (not 400 "Verification failed: ...")
+        mockServer.expect(once(), requestTo(BASE_URL + "/oauth/access_token"))
+                .andRespond(withStatus(HttpStatus.UNAUTHORIZED)
+                        .body("{\"error\":\"invalid_client\",\"error_description\":\"Bad secret\"}")
+                        .contentType(MediaType.APPLICATION_JSON));
+
+        com.btctech.mailapp.dto.VerifyBusinessRequest smallReq = new com.btctech.mailapp.dto.VerifyBusinessRequest();
+        smallReq.setType("GSTIN");
+        smallReq.setGstin("22AAAAA0000A1Z5");
+
+        ResponseEntity<ApiResponse<?>> providerFailResp = authController.verifyBusiness(smallReq);
+        assertEquals(HttpStatus.SERVICE_UNAVAILABLE, providerFailResp.getStatusCode());
+        assertNotNull(providerFailResp.getBody());
+        assertFalse(providerFailResp.getBody().isSuccess());
+        assertEquals("GST_AUTH_FAILED", providerFailResp.getBody().getErrorCode());
+        assertEquals(MastersIndiaGstService.MSG_SERVICE_UNAVAILABLE, providerFailResp.getBody().getMessage());
+        mockServer.verify();
+        mockServer.reset();
+
+        // 2. Active GSTIN succeeds for both GSTIN (small) and LARGE_BUSINESS flows (normalizing whitespace/lowercase)
+        mockServer.expect(once(), requestTo(BASE_URL + "/oauth/access_token"))
+                .andRespond(withSuccess("{\"access_token\":\"mi-reg-tok\",\"expires_in\":14400}", MediaType.APPLICATION_JSON));
+        mockServer.expect(once(), requestTo(BASE_URL + "/commonapis/searchgstin?gstin=22AAAAA0000A1Z5"))
+                .andRespond(withSuccess(
+                        "{\"error\":false,\"data\":{\"gstin\":\"22AAAAA0000A1Z5\",\"lgnm\":\"Acme Corp\",\"sts\":\"Active\"}}",
+                        MediaType.APPLICATION_JSON));
+        mockServer.expect(once(), requestTo(BASE_URL + "/commonapis/searchgstin?gstin=27BBBBB0000B1Z6"))
+                .andRespond(withSuccess(
+                        "{\"error\":false,\"data\":{\"gstin\":\"27BBBBB0000B1Z6\",\"lgnm\":\"Enterprise Ltd\",\"sts\":\"Active\"}}",
+                        MediaType.APPLICATION_JSON));
+
+        smallReq.setGstin("  22aaaaa0000a1z5 ");
+        ResponseEntity<ApiResponse<?>> smallOkResp = authController.verifyBusiness(smallReq);
+        assertEquals(HttpStatus.OK, smallOkResp.getStatusCode());
+        assertTrue(smallOkResp.getBody().isSuccess());
+
+        com.btctech.mailapp.dto.VerifyBusinessRequest largeReq = new com.btctech.mailapp.dto.VerifyBusinessRequest();
+        largeReq.setType("LARGE_BUSINESS");
+        largeReq.setPan("BBBBB0000B");
+        largeReq.setGstin("27BBBBB0000B1Z6");
+        ResponseEntity<ApiResponse<?>> largeOkResp = authController.verifyBusiness(largeReq);
+        assertEquals(HttpStatus.OK, largeOkResp.getStatusCode());
+        assertTrue(largeOkResp.getBody().isSuccess());
+        mockServer.verify();
+        mockServer.reset();
+
+        // 3. Inactive/Cancelled GSTIN returns HTTP 400 INVALID_GSTIN
+        mockServer.expect(once(), requestTo(BASE_URL + "/commonapis/searchgstin?gstin=29CCCCC0000C1Z7"))
+                .andRespond(withSuccess(
+                        "{\"error\":false,\"data\":{\"gstin\":\"29CCCCC0000C1Z7\",\"lgnm\":\"Closed Co\",\"sts\":\"Cancelled\"}}",
+                        MediaType.APPLICATION_JSON));
+
+        com.btctech.mailapp.dto.VerifyBusinessRequest cancelledReq = new com.btctech.mailapp.dto.VerifyBusinessRequest();
+        cancelledReq.setType("GSTIN");
+        cancelledReq.setGstin("29CCCCC0000C1Z7");
+        ResponseEntity<ApiResponse<?>> cancelledResp = authController.verifyBusiness(cancelledReq);
+        assertEquals(HttpStatus.BAD_REQUEST, cancelledResp.getStatusCode());
+        assertEquals("INVALID_GSTIN", cancelledResp.getBody().getErrorCode());
+
+        // 4. Malformed GSTIN and duplicate registered GSTIN return HTTP 400 without calling provider
+        com.btctech.mailapp.dto.VerifyBusinessRequest badFormatReq = new com.btctech.mailapp.dto.VerifyBusinessRequest();
+        badFormatReq.setType("GSTIN");
+        badFormatReq.setGstin("BAD_FORMAT");
+        ResponseEntity<ApiResponse<?>> badFormatResp = authController.verifyBusiness(badFormatReq);
+        assertEquals(HttpStatus.BAD_REQUEST, badFormatResp.getStatusCode());
+        assertEquals("INVALID_GSTIN", badFormatResp.getBody().getErrorCode());
+
+        when(userRepository.findByGstin("22AAAAA0000A1Z5")).thenReturn(Optional.of(new User()));
+        com.btctech.mailapp.dto.VerifyBusinessRequest dupReq = new com.btctech.mailapp.dto.VerifyBusinessRequest();
+        dupReq.setType("GSTIN");
+        dupReq.setGstin("  22aaaaa0000a1z5 ");
+        ResponseEntity<ApiResponse<?>> dupResp = authController.verifyBusiness(dupReq);
+        assertEquals(HttpStatus.BAD_REQUEST, dupResp.getStatusCode());
+        assertEquals("GSTIN_ALREADY_REGISTERED", dupResp.getBody().getErrorCode());
+
+        mockServer.verify();
+    }
 }

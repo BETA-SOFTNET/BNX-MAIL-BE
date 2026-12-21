@@ -51,6 +51,9 @@ public class AuthController {
     @org.springframework.beans.factory.annotation.Autowired(required = false)
     private com.btctech.mailapp.service.AccountLifecyclePolicyService accountLifecyclePolicyService;
 
+    @org.springframework.beans.factory.annotation.Autowired(required = false)
+    private com.btctech.mailapp.service.MastersIndiaGstService mastersIndiaGstService;
+
     @PostMapping("/request-account-deletion")
     public ResponseEntity<ApiResponse<Void>> requestAccountDeletion(
             @RequestBody java.util.Map<String, String> body) {
@@ -239,105 +242,103 @@ public class AuthController {
     }
 
     /**
-     * Public endpoint to verify business details (CIN or GSTIN) before registration
+     * Public endpoint to verify business details (GSTIN or LARGE_BUSINESS) before registration
      */
     @PostMapping("/verify-business")
-    public ResponseEntity<ApiResponse<?>> verifyBusiness(@RequestBody VerifyBusinessRequest request) {
-        log.info("Verifying business type: {}", request.getType());
+    public ResponseEntity<ApiResponse<?>> verifyBusiness(@RequestBody(required = false) VerifyBusinessRequest request) {
+        if (request == null || request.getType() == null || request.getType().trim().isEmpty()) {
+            return ResponseEntity.badRequest()
+                    .body(ApiResponse.error("Invalid verification type", "INVALID_VERIFICATION_TYPE"));
+        }
+
+        String verifyType = request.getType().trim();
+        log.info("Verifying business type: {}", verifyType);
+
         try {
-            if ("GSTIN".equalsIgnoreCase(request.getType())) {
-                if (request.getGstin() == null || request.getGstin().trim().isEmpty()) {
-                    return ResponseEntity.badRequest().body(ApiResponse.error("GSTIN is required"));
-                }
-
-                // Fail fast if GSTIN already registered in business profile
-                if (businessProfileRepository.existsByGstin(request.getGstin())) {
+            if ("GSTIN".equalsIgnoreCase(verifyType)) {
+                return verifyBusinessByActiveGstin(request.getGstin(), "GSTIN verified successfully");
+            } else if ("LARGE_BUSINESS".equalsIgnoreCase(verifyType)) {
+                if (request.getPan() == null || request.getPan().trim().isEmpty()
+                        || request.getGstin() == null || request.getGstin().trim().isEmpty()) {
                     return ResponseEntity.badRequest()
-                            .body(ApiResponse.error("This GSTIN is already verified with another business"));
+                            .body(ApiResponse.error("PAN and GSTIN are required", "INVALID_BUSINESS_REQUEST"));
                 }
-                // Fail fast if GSTIN already registered in User table
-                com.btctech.mailapp.repository.UserRepository userRepository = com.btctech.mailapp.repository.UserRepository.class
-                        .cast(
-                                org.springframework.web.context.support.WebApplicationContextUtils
-                                        .getRequiredWebApplicationContext(
-                                                ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder
-                                                        .currentRequestAttributes()).getRequest().getServletContext())
-                                        .getBean(com.btctech.mailapp.repository.UserRepository.class));
-                if (userRepository.findByGstin(request.getGstin()).isPresent()) {
-                    return ResponseEntity.badRequest()
-                            .body(ApiResponse.error("This GSTIN is already registered to another account"));
-                }
-
-                // Fetch GSTIN details via Masters India API
-                com.btctech.mailapp.service.MastersIndiaGstService mastersIndiaGstService = com.btctech.mailapp.service.MastersIndiaGstService.class
-                        .cast(
-                                org.springframework.web.context.support.WebApplicationContextUtils
-                                        .getRequiredWebApplicationContext(
-                                                ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder
-                                                        .currentRequestAttributes()).getRequest().getServletContext())
-                                        .getBean(com.btctech.mailapp.service.MastersIndiaGstService.class));
-
-                com.btctech.mailapp.dto.mastersindia.MastersIndiaGstResponse gstinResponse = mastersIndiaGstService
-                        .verifyGstin(request.getGstin());
-
-                if (gstinResponse != null && gstinResponse.getData() != null
-                        && "Active".equalsIgnoreCase(gstinResponse.getData().getSts())) {
-                    return ResponseEntity.ok(ApiResponse.success(gstinResponse, "GSTIN verified successfully"));
-                } else {
-                    return ResponseEntity.badRequest()
-                            .body(ApiResponse.error("Failed to verify GSTIN or GSTIN is invalid/inactive"));
-                }
-            } else if ("LARGE_BUSINESS".equalsIgnoreCase(request.getType())) {
-                if (request.getPan() == null || request.getGstin() == null) {
-                    return ResponseEntity.badRequest().body(ApiResponse.error("PAN and GSTIN are required"));
-                }
-
-                // Fail fast if GSTIN already registered in business profile
-                if (businessProfileRepository.existsByGstin(request.getGstin())) {
-                    return ResponseEntity.badRequest()
-                            .body(ApiResponse.error("This GSTIN is already verified with another business"));
-                }
-                com.btctech.mailapp.repository.UserRepository userRepository = com.btctech.mailapp.repository.UserRepository.class
-                        .cast(
-                                org.springframework.web.context.support.WebApplicationContextUtils
-                                        .getRequiredWebApplicationContext(
-                                                ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder
-                                                        .currentRequestAttributes()).getRequest().getServletContext())
-                                        .getBean(com.btctech.mailapp.repository.UserRepository.class));
-                if (userRepository.findByGstin(request.getGstin()).isPresent()) {
-                    return ResponseEntity.badRequest()
-                            .body(ApiResponse.error("This GSTIN is already registered to another account"));
-                }
-
-                // Allow a strict test bypass if the sandbox is broken
-                if ("TESTPAN123".equals(request.getPan()) && "TESTGSTIN123456".equals(request.getGstin())) {
-                    return ResponseEntity.ok(ApiResponse.success(null, "Business verified successfully (TEST BYPASS)"));
-                }
-
-                com.btctech.mailapp.service.MastersIndiaGstService mastersIndiaGstService = com.btctech.mailapp.service.MastersIndiaGstService.class
-                        .cast(
-                                org.springframework.web.context.support.WebApplicationContextUtils
-                                        .getRequiredWebApplicationContext(
-                                                ((org.springframework.web.context.request.ServletRequestAttributes) org.springframework.web.context.request.RequestContextHolder
-                                                        .currentRequestAttributes()).getRequest().getServletContext())
-                                        .getBean(com.btctech.mailapp.service.MastersIndiaGstService.class));
-
-                com.btctech.mailapp.dto.mastersindia.MastersIndiaGstResponse gstinResponse = mastersIndiaGstService
-                        .verifyGstin(request.getGstin());
-
-                if (gstinResponse != null && gstinResponse.getData() != null
-                        && "Active".equalsIgnoreCase(gstinResponse.getData().getSts())) {
-                    return ResponseEntity.ok(ApiResponse.success(gstinResponse, "Business verified successfully"));
-                } else {
-                    return ResponseEntity.badRequest()
-                            .body(ApiResponse.error("Failed to verify GSTIN or GSTIN is invalid/inactive"));
-                }
+                return verifyBusinessByActiveGstin(request.getGstin(), "Business verified successfully");
             } else {
-                return ResponseEntity.badRequest().body(ApiResponse.error("Invalid verification type"));
+                return ResponseEntity.badRequest()
+                        .body(ApiResponse.error("Invalid verification type", "INVALID_VERIFICATION_TYPE"));
             }
+        } catch (com.btctech.mailapp.exception.GstVerificationException ex) {
+            log.warn("Business GSTIN verification rejected (type={}, status={}, code={}): {}",
+                    verifyType, ex.getStatus().value(), ex.getErrorCode(), ex.getMessage());
+            return ResponseEntity.status(ex.getStatus())
+                    .body(ApiResponse.error(ex.getMessage(), ex.getErrorCode()));
         } catch (Exception e) {
-            log.error("Business verification failed: {}", e.getMessage());
-            return ResponseEntity.badRequest().body(ApiResponse.error("Verification failed: " + e.getMessage()));
+            log.error("Unexpected business verification failure (type={}): {}",
+                    verifyType, e.getClass().getSimpleName());
+            return ResponseEntity.status(org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE)
+                    .body(ApiResponse.error(
+                            com.btctech.mailapp.service.MastersIndiaGstService.MSG_SERVICE_UNAVAILABLE,
+                            "GST_SERVICE_UNAVAILABLE"));
+        }
+    }
+
+    private ResponseEntity<ApiResponse<?>> verifyBusinessByActiveGstin(String rawGstin, String successMessage) {
+        if (rawGstin == null || rawGstin.trim().isEmpty()) {
+            return ResponseEntity.badRequest()
+                    .body(ApiResponse.error(
+                            com.btctech.mailapp.service.MastersIndiaGstService.MSG_INVALID_GSTIN,
+                            "INVALID_GSTIN"));
+        }
+
+        String cleanGstin = com.btctech.mailapp.service.MastersIndiaGstService.normalizeAndValidateGstin(rawGstin);
+
+        // Fail fast if GSTIN is already registered in BusinessProfile or User
+        if (businessProfileRepository.existsByGstin(cleanGstin)) {
+            return ResponseEntity.badRequest()
+                    .body(ApiResponse.error(
+                            "This GSTIN is already verified with another business",
+                            "GSTIN_ALREADY_REGISTERED"));
+        }
+        if (userRepository.findByGstin(cleanGstin).isPresent()) {
+            return ResponseEntity.badRequest()
+                    .body(ApiResponse.error(
+                            "This GSTIN is already registered to another account",
+                            "GSTIN_ALREADY_REGISTERED"));
+        }
+
+        com.btctech.mailapp.service.MastersIndiaGstService gstService = resolveMastersIndiaGstService();
+        com.btctech.mailapp.dto.mastersindia.MastersIndiaGstResponse gstinResponse =
+                gstService.verifyGstin(cleanGstin);
+
+        if (gstinResponse != null
+                && !Boolean.TRUE.equals(gstinResponse.getError())
+                && gstinResponse.getData() != null
+                && "Active".equalsIgnoreCase(gstinResponse.getData().getSts())) {
+            return ResponseEntity.ok(ApiResponse.success(gstinResponse, successMessage));
+        }
+
+        throw new com.btctech.mailapp.exception.GstVerificationException(
+                org.springframework.http.HttpStatus.BAD_REQUEST,
+                "INVALID_GSTIN",
+                com.btctech.mailapp.service.MastersIndiaGstService.MSG_INVALID_GSTIN);
+    }
+
+    private com.btctech.mailapp.service.MastersIndiaGstService resolveMastersIndiaGstService() {
+        if (mastersIndiaGstService != null) {
+            return mastersIndiaGstService;
+        }
+        try {
+            var attrs = (org.springframework.web.context.request.ServletRequestAttributes)
+                    org.springframework.web.context.request.RequestContextHolder.currentRequestAttributes();
+            return org.springframework.web.context.support.WebApplicationContextUtils
+                    .getRequiredWebApplicationContext(attrs.getRequest().getServletContext())
+                    .getBean(com.btctech.mailapp.service.MastersIndiaGstService.class);
+        } catch (Exception ex) {
+            throw new com.btctech.mailapp.exception.GstVerificationException(
+                    org.springframework.http.HttpStatus.SERVICE_UNAVAILABLE,
+                    "GST_SERVICE_UNCONFIGURED",
+                    com.btctech.mailapp.service.MastersIndiaGstService.MSG_SERVICE_UNAVAILABLE);
         }
     }
 
