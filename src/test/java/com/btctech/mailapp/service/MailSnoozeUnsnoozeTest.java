@@ -289,5 +289,101 @@ class MailSnoozeUnsnoozeTest {
                 "46", futureIso, "INBOX", false, null, "Bearer tok", auth);
         assertTrue(r5.getStatusCode().is2xxSuccessful());
         verify(service).snoozeEmail(eq("user@example.com"), eq("pass"), eq("INBOX"), eq("46"), any(LocalDateTime.class));
+
+        // 6. Offset timestamp (+05:30) converts to UTC LocalDateTime accurately
+        java.time.OffsetDateTime futureOffset = java.time.OffsetDateTime.now(java.time.ZoneOffset.ofHoursMinutes(5, 30)).plusHours(2);
+        LocalDateTime expectedUtc = futureOffset.withOffsetSameInstant(java.time.ZoneOffset.UTC).toLocalDateTime();
+        ResponseEntity<ApiResponse<Void>> r6 = controller.snoozeEmail(
+                "47", futureOffset.toString(), "STARRED", false, null, "Bearer tok", auth);
+        assertTrue(r6.getStatusCode().is2xxSuccessful());
+        verify(service).snoozeEmail("user@example.com", "pass", "STARRED", "47", expectedUtc);
+    }
+
+    @Test
+    @DisplayName("snoozeEmail from STARRED resolves originalFolderName to actual IMAP folder (INBOX) and prevents duplicates")
+    void snoozeEmail_fromStarredResolvesOriginalFolder() throws Exception {
+        String email = "user@example.com";
+        String inboxUid = "21";
+
+        Store store = mock(Store.class);
+        mockSessionWithStore(store);
+
+        Folder defaultFolder = mock(Folder.class);
+        when(store.getDefaultFolder()).thenReturn(defaultFolder);
+        when(defaultFolder.list()).thenReturn(new Folder[0]);
+
+        UidMockFolder inboxFolder = mock(UidMockFolder.class);
+        when(inboxFolder.getFullName()).thenReturn("INBOX");
+        when(inboxFolder.exists()).thenReturn(true);
+        when(store.getFolder("INBOX")).thenReturn(inboxFolder);
+
+        UidMockFolder snoozedFolder = mock(UidMockFolder.class);
+        when(snoozedFolder.getFullName()).thenReturn("Snoozed");
+        when(snoozedFolder.exists()).thenReturn(true);
+        when(store.getFolder("Snoozed")).thenReturn(snoozedFolder);
+
+        Message inboxMsg = mock(Message.class);
+        when(inboxFolder.getMessageByUID(21L)).thenReturn(inboxMsg);
+
+        Message copiedSnoozedMsg = mock(Message.class);
+        when(snoozedFolder.getMessageCount()).thenReturn(1);
+        when(snoozedFolder.getMessage(1)).thenReturn(copiedSnoozedMsg);
+        when(snoozedFolder.getUID(copiedSnoozedMsg)).thenReturn(200L);
+
+        StarredEmail star = StarredEmail.builder().userEmail(email).uid(inboxUid).folderName("INBOX").build();
+        when(starredRepo.findByUserEmailAndUid(email, inboxUid)).thenReturn(List.of(star));
+        when(labelRepo.findByUserEmailAndEmailUid(email, inboxUid)).thenReturn(Collections.emptyList());
+        when(importantRepo.findByUserEmailAndUid(email, inboxUid)).thenReturn(Collections.emptyList());
+
+        SnoozedEmail oldDuplicate = SnoozedEmail.builder().id(5L).userEmail(email).uid(inboxUid).build();
+        when(snoozedRepo.findByUserEmailAndUid(email, inboxUid)).thenReturn(List.of(oldDuplicate));
+        when(snoozedRepo.findByUserEmailAndUid(email, "200")).thenReturn(Collections.emptyList());
+
+        LocalDateTime wakeUpUtc = LocalDateTime.now(java.time.ZoneOffset.UTC).plusHours(4);
+        mailReceiveService.snoozeEmail(email, "pass", "STARRED", inboxUid, wakeUpUtc);
+
+        verify(snoozedRepo).deleteAll(List.of(oldDuplicate));
+        verify(snoozedRepo).saveAndFlush(argThat(se ->
+                email.equals(se.getUserEmail())
+                        && "200".equals(se.getUid())
+                        && "INBOX".equals(se.getOriginalFolderName())
+                        && !se.isProcessed()
+                        && wakeUpUtc.equals(se.getWakeUpAt())
+        ));
+    }
+
+    @Test
+    @DisplayName("SnoozeScheduler uses UTC now and sanitizes legacy virtual originalFolderName (STARRED -> INBOX)")
+    void scheduler_usesUtcAndSanitizesVirtualFolder() {
+        SnoozedEmailRepository repo = mock(SnoozedEmailRepository.class);
+        com.btctech.mailapp.repository.UserRepository userRepo = mock(com.btctech.mailapp.repository.UserRepository.class);
+        SessionService sessionSvc = mock(SessionService.class);
+        MailReceiveService mailSvc = mock(MailReceiveService.class);
+
+        com.btctech.mailapp.scheduler.SnoozeScheduler scheduler =
+                new com.btctech.mailapp.scheduler.SnoozeScheduler(repo, userRepo, sessionSvc, mailSvc);
+
+        com.btctech.mailapp.entity.User user = new com.btctech.mailapp.entity.User();
+        user.setId(1L);
+        user.setEmail("user@example.com");
+
+        SnoozedEmail legacyStarredSnooze = SnoozedEmail.builder()
+                .id(10L)
+                .userEmail("user@example.com")
+                .uid("200")
+                .originalFolderName("STARRED")
+                .wakeUpAt(LocalDateTime.now(java.time.ZoneOffset.UTC).minusMinutes(1))
+                .processed(false)
+                .build();
+
+        when(repo.findByProcessedFalseAndWakeUpAtBefore(any(LocalDateTime.class))).thenReturn(List.of(legacyStarredSnooze));
+        when(userRepo.findByEmail("user@example.com")).thenReturn(java.util.Optional.of(user));
+        when(sessionSvc.getPasswordByUserId(1L)).thenReturn("pass");
+
+        scheduler.processSnoozedEmails();
+
+        verify(mailSvc).moveMessage("user@example.com", "pass", "Snoozed", "200", "INBOX");
+        assertTrue(legacyStarredSnooze.isProcessed());
+        verify(repo).save(legacyStarredSnooze);
     }
 }

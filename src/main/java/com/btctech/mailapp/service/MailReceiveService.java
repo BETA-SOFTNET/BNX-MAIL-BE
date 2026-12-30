@@ -1543,16 +1543,50 @@ public class MailReceiveService {
         restoreFromFolder(email, password, uid, "Archive");
     }
 
+    private String resolveActualSourceFolderForMove(String email, String sourceFolder, String uid) {
+        if (sourceFolder == null || sourceFolder.isBlank()) {
+            return "INBOX";
+        }
+        String upper = sourceFolder.trim().toUpperCase();
+        if (upper.contains("STARRED")) {
+            var list = starredEmailRepository.findByUserEmailAndUid(email, uid);
+            if (!list.isEmpty() && list.get(0).getFolderName() != null && !list.get(0).getFolderName().isBlank()) {
+                return getStaticNormalizedFolderName(list.get(0).getFolderName());
+            }
+            return "INBOX";
+        }
+        if (upper.contains("IMPORTANT")) {
+            var list = importantEmailRepository.findByUserEmailAndUid(email, uid);
+            if (!list.isEmpty() && list.get(0).getFolderName() != null && !list.get(0).getFolderName().isBlank()) {
+                return getStaticNormalizedFolderName(list.get(0).getFolderName());
+            }
+            return "INBOX";
+        }
+        if (upper.contains("ALLMAIL") || upper.contains("ALL-MAIL")) {
+            return "INBOX";
+        }
+        if (upper.contains("LABEL")) {
+            var list = labelMappingRepository.findByUserEmailAndEmailUid(email, uid);
+            if (!list.isEmpty() && list.get(0).getFolderName() != null && !list.get(0).getFolderName().isBlank()) {
+                return getStaticNormalizedFolderName(list.get(0).getFolderName());
+            }
+            return "INBOX";
+        }
+        return getStaticNormalizedFolderName(sourceFolder);
+    }
+
     @Transactional
     public void snoozeEmail(String email, String password, String sourceFolder, String uid, java.time.LocalDateTime wakeUpAt) {
-        log.info("Snoozing email UID {} from {} until {}", uid, sourceFolder, wakeUpAt);
+        log.info("Snoozing email UID {} from {} until {} UTC", uid, sourceFolder, wakeUpAt);
 
         String normalizedSource = getStaticNormalizedFolderName(sourceFolder);
         if ("Snoozed".equalsIgnoreCase(normalizedSource)) {
             List<SnoozedEmail> existing = snoozedEmailRepository.findByUserEmailAndUid(email, uid);
             String originalFolder = existing.stream()
                     .map(SnoozedEmail::getOriginalFolderName)
-                    .filter(f -> f != null && !f.isBlank() && !"Snoozed".equalsIgnoreCase(getStaticNormalizedFolderName(f)))
+                    .filter(f -> f != null && !f.isBlank()
+                            && !"Snoozed".equalsIgnoreCase(getStaticNormalizedFolderName(f))
+                            && !f.toUpperCase().contains("STARRED"))
                     .findFirst()
                     .orElse("INBOX");
             if (!existing.isEmpty()) {
@@ -1570,18 +1604,26 @@ public class MailReceiveService {
             sourceFolder = originalFolder;
         }
 
-        String newUid = moveMessage(email, password, sourceFolder, uid, "Snoozed");
+        String actualOriginalFolder = resolveActualSourceFolderForMove(email, sourceFolder, uid);
+        String newUid = moveMessage(email, password, actualOriginalFolder, uid, "Snoozed");
 
-        List<SnoozedEmail> stale = snoozedEmailRepository.findByUserEmailAndUid(email, newUid);
-        if (!stale.isEmpty()) {
-            snoozedEmailRepository.deleteAll(stale);
+        List<SnoozedEmail> staleNew = snoozedEmailRepository.findByUserEmailAndUid(email, newUid);
+        if (!staleNew.isEmpty()) {
+            snoozedEmailRepository.deleteAll(staleNew);
+        }
+        if (!newUid.equals(uid)) {
+            List<SnoozedEmail> staleOld = snoozedEmailRepository.findByUserEmailAndUid(email, uid);
+            if (!staleOld.isEmpty()) {
+                snoozedEmailRepository.deleteAll(staleOld);
+            }
         }
 
         SnoozedEmail snooze = SnoozedEmail.builder()
             .userEmail(email)
             .uid(newUid)
-            .originalFolderName(sourceFolder)
+            .originalFolderName(actualOriginalFolder)
             .wakeUpAt(wakeUpAt)
+            .processed(false)
             .build();
 
         snoozedEmailRepository.saveAndFlush(snooze);
@@ -2791,7 +2833,7 @@ public class MailReceiveService {
                         .findFirst()
                         .ifPresent(se -> {
                             if (se.getWakeUpAt() != null) {
-                                dto.setWakeUpAt(se.getWakeUpAt().atZone(ZoneId.systemDefault()).toInstant().toString());
+                                dto.setWakeUpAt(se.getWakeUpAt().atZone(java.time.ZoneOffset.UTC).toInstant().toString());
                             }
                             dto.setOriginalFolderName(se.getOriginalFolderName());
                         });

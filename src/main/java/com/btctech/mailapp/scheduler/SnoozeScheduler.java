@@ -12,6 +12,7 @@ import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
 import java.time.LocalDateTime;
+import java.time.ZoneOffset;
 import java.util.List;
 
 @Slf4j
@@ -29,7 +30,7 @@ public class SnoozeScheduler {
      */
     @Scheduled(fixedRate = 60000)
     public void processSnoozedEmails() {
-        LocalDateTime now = LocalDateTime.now();
+        LocalDateTime now = LocalDateTime.now(ZoneOffset.UTC);
         List<SnoozedEmail> pendingWakeups = snoozedEmailRepository.findByProcessedFalseAndWakeUpAtBefore(now);
 
         if (pendingWakeups.isEmpty()) {
@@ -64,8 +65,17 @@ public class SnoozeScheduler {
             return;
         }
 
-        // 3. Move message back to original folder (usually INBOX)
-        mailReceiveService.moveMessage(email, password, "Snoozed", snooze.getUid(), snooze.getOriginalFolderName());
+        // 3. Move message back to original folder (fallback to INBOX for virtual/invalid folder names)
+        String targetFolder = snooze.getOriginalFolderName();
+        if (targetFolder == null || targetFolder.isBlank()
+                || targetFolder.toUpperCase().contains("STARRED")
+                || targetFolder.toUpperCase().contains("ALLMAIL")
+                || targetFolder.toUpperCase().contains("ALL-MAIL")
+                || targetFolder.toUpperCase().contains("LABEL")
+                || targetFolder.toUpperCase().contains("SNOOZE")) {
+            targetFolder = "INBOX";
+        }
+        mailReceiveService.moveMessage(email, password, "Snoozed", snooze.getUid(), targetFolder);
 
         // 4. Mark as processed
         snooze.setProcessed(true);

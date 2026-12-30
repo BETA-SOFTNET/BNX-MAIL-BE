@@ -1031,20 +1031,30 @@ public class MailReceiveController {
             java.time.LocalDateTime wakeTime;
             try {
                 if (effectiveWakeUpAt.endsWith("Z")) {
-                    wakeTime = java.time.Instant.parse(effectiveWakeUpAt).atZone(java.time.ZoneId.systemDefault()).toLocalDateTime();
+                    wakeTime = java.time.Instant.parse(effectiveWakeUpAt)
+                            .atZone(java.time.ZoneOffset.UTC)
+                            .toLocalDateTime();
                 } else if (effectiveWakeUpAt.contains("+") || (effectiveWakeUpAt.contains("-") && effectiveWakeUpAt.lastIndexOf('-') > effectiveWakeUpAt.indexOf('T'))) {
-                    wakeTime = java.time.ZonedDateTime.parse(effectiveWakeUpAt).toLocalDateTime();
+                    wakeTime = java.time.OffsetDateTime.parse(effectiveWakeUpAt)
+                            .withOffsetSameInstant(java.time.ZoneOffset.UTC)
+                            .toLocalDateTime();
                 } else {
-                    wakeTime = java.time.LocalDateTime.parse(effectiveWakeUpAt);
+                    wakeTime = java.time.LocalDateTime.parse(effectiveWakeUpAt)
+                            .atZone(java.time.ZoneId.systemDefault())
+                            .withZoneSameInstant(java.time.ZoneOffset.UTC)
+                            .toLocalDateTime();
                 }
             } catch (Exception parseEx) {
                 log.warn("Failed to parse wakeUpAt with standard format, attempting fallback for: {}", effectiveWakeUpAt, parseEx);
                 String clean = effectiveWakeUpAt.replace("Z", "");
-                wakeTime = java.time.LocalDateTime.parse(clean);
+                wakeTime = java.time.LocalDateTime.parse(clean)
+                        .atZone(java.time.ZoneId.systemDefault())
+                        .withZoneSameInstant(java.time.ZoneOffset.UTC)
+                        .toLocalDateTime();
             }
 
             boolean isSnoozedFolder = effectiveFolder != null && effectiveFolder.toUpperCase().contains("SNOOZE");
-            if (isSnoozedFolder && !wakeTime.isAfter(java.time.LocalDateTime.now().plusSeconds(5))) {
+            if (isSnoozedFolder && !wakeTime.isAfter(java.time.LocalDateTime.now(java.time.ZoneOffset.UTC).plusSeconds(5))) {
                 mailReceiveService.unsnoozeEmail(email, password, uid);
                 return ResponseEntity.ok(
                         ApiResponse.success(null, "Email unsnoozed successfully"));
