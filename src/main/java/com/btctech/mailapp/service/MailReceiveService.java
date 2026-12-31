@@ -1633,9 +1633,24 @@ public class MailReceiveService {
     public void unsnoozeEmail(String email, String password, String uid) {
         log.info("Unsnoozing email UID {} for {}", uid, email);
 
-        restoreFromFolder(email, password, uid, "Snoozed", true);
-
         List<SnoozedEmail> snoozedRecords = snoozedEmailRepository.findByUserEmailAndUid(email, uid);
+        String originalFolder = snoozedRecords.stream()
+                .map(SnoozedEmail::getOriginalFolderName)
+                .filter(f -> f != null && !f.isBlank()
+                        && !"Snoozed".equalsIgnoreCase(getStaticNormalizedFolderName(f))
+                        && !f.toUpperCase().contains("STARRED")
+                        && !f.toUpperCase().contains("ALLMAIL")
+                        && !f.toUpperCase().contains("ALL-MAIL")
+                        && !f.toUpperCase().contains("LABEL"))
+                .findFirst()
+                .orElse(null);
+
+        if (originalFolder != null && !"INBOX".equalsIgnoreCase(originalFolder)) {
+            moveMessage(email, password, "Snoozed", uid, originalFolder);
+        } else {
+            restoreFromFolder(email, password, uid, "Snoozed", originalFolder != null);
+        }
+
         if (!snoozedRecords.isEmpty()) {
             snoozedEmailRepository.deleteAll(snoozedRecords);
             snoozedEmailRepository.flush();
@@ -2764,6 +2779,8 @@ public class MailReceiveService {
             Folder f = message.getFolder();
             if (f != null) {
                 actualFolderName = f.getFullName();
+            } else if (uidFolder instanceof Folder uf) {
+                actualFolderName = uf.getFullName();
             }
         } catch (Exception e) {
             log.debug("Could not determine folder for message: {}", e.getMessage());
