@@ -1977,7 +1977,7 @@ public class MailReceiveService {
 
     public void restoreFromSpam(String email, String password, String uid) {
         log.info("Restoring email UID {} from Spam to Inbox for {}", uid, email);
-        restoreFromFolder(email, password, uid, "Spam");
+        restoreFromFolder(email, password, uid, "Spam", true);
     }
 
     public void clearSpam(String email, String password) {
@@ -2120,6 +2120,50 @@ public class MailReceiveService {
                 }
                 inbox = store.getFolder(targetFolderName);
                 if (!inbox.exists()) inbox.create(Folder.HOLDS_MESSAGES);
+
+                if ("Spam".equalsIgnoreCase(sourceAlias)) {
+                    try {
+                        Address[] fromAddrs = message.getFrom();
+                        if (fromAddrs != null && fromAddrs.length > 0) {
+                            String cleanSender = extractEmailAddress(fromAddrs[0].toString());
+                            if (cleanSender != null && !cleanSender.isEmpty() && !email.equalsIgnoreCase(cleanSender)) {
+                                spamClassifierService.markSenderAsNotSpam(email, cleanSender);
+                                log.info("✓ Sender {} marked as NOT SPAM for user {}", cleanSender, email);
+                            }
+                        }
+                    } catch (Exception ex) {
+                        log.warn("Could not extract sender for not-spam update: {}", ex.getMessage());
+                    }
+                    try {
+                        String msgId = getMessageIdentifier(message, email);
+                        if (msgId != null) {
+                            processedEmailRepository.findByUserEmailAndMessageIdentifier(email, msgId).ifPresent(pe -> {
+                                pe.setFolder("INBOX");
+                                pe.setProcessedAt(LocalDateTime.now());
+                                processedEmailRepository.save(pe);
+                            });
+                        }
+                    } catch (Exception ex) {
+                        log.warn("Notice updating processed email to INBOX: {}", ex.getMessage());
+                    }
+                    try {
+                        String msgId = extractMessageId(message);
+                        if (msgId != null && !msgId.isEmpty()) {
+                            Message[] allInSource = source.getMessages();
+                            for (Message otherMsg : allInSource) {
+                                if (otherMsg != message && !otherMsg.isSet(Flags.Flag.DELETED)) {
+                                    String otherId = extractMessageId(otherMsg);
+                                    if (msgId.equals(otherId)) {
+                                        otherMsg.setFlag(Flags.Flag.DELETED, true);
+                                        log.info("Marking duplicate copy of [{}] as DELETED in Spam", msgId);
+                                    }
+                                }
+                            }
+                        }
+                    } catch (Exception dupEx) {
+                        log.debug("Spam duplicate cleanup notice: {}", dupEx.getMessage());
+                    }
+                }
 
                 source.copyMessages(new Message[]{message}, inbox);
 
